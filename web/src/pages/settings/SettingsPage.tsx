@@ -1,0 +1,308 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState, type FormEvent } from "react";
+import { PageHeader } from "@/features/voice/PageHeader";
+import { errMessage } from "@/features/voice/err";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { api } from "@/lib/api";
+
+type VoiceSettings = {
+  persona_name: string;
+  voice: string;
+  language: string;
+  market: string;
+  timezone: string;
+  time_format: string;
+  vad_silence_ms: number;
+  vad_end_sensitivity: string;
+  vad_prefix_padding_ms: number;
+};
+
+type SettingsPayload = {
+  settings: VoiceSettings;
+  voices: { id: string; label: string }[];
+  slot_value_usd: number | null;
+  gates: {
+    bangla_unlocked: boolean;
+    gates?: unknown[];
+  };
+};
+
+const selectClass =
+  "flex h-10 w-full border border-line bg-white px-3 py-2 text-sm text-ink outline-none transition focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20";
+
+const TIMEZONES = [
+  { id: "America/New_York", label: "Eastern (America/New_York)" },
+  { id: "America/Chicago", label: "Central (America/Chicago)" },
+  { id: "America/Denver", label: "Mountain (America/Denver)" },
+  { id: "America/Los_Angeles", label: "Pacific (America/Los_Angeles)" },
+  { id: "Asia/Dhaka", label: "Bangladesh (Asia/Dhaka)" },
+];
+
+export function SettingsPage() {
+  const qc = useQueryClient();
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+
+  const settings = useQuery({
+    queryKey: ["settings"],
+    queryFn: () => api<SettingsPayload>("/api/settings"),
+  });
+
+  const save = useMutation({
+    mutationFn: (body: Record<string, unknown>) =>
+      api<SettingsPayload>("/api/settings", { method: "POST", body }),
+    onSuccess: (data) => {
+      qc.setQueryData(["settings"], data);
+      setMessage("Saved for the next call");
+      setError("");
+    },
+    onError: (err) => {
+      setError(errMessage(err));
+      setMessage("");
+    },
+  });
+
+  const current = settings.data?.settings;
+  const voices = settings.data?.voices || [];
+  const unlocked = Boolean(settings.data?.gates?.bangla_unlocked);
+  const [market, setMarket] = useState("us");
+
+  useEffect(() => {
+    if (current?.market) setMarket(current.market);
+  }, [current?.market]);
+
+  function onSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!current) return;
+    const form = new FormData(event.currentTarget);
+    const slotRaw = String(form.get("slot_value_usd") || "").trim();
+    let slot_value_usd: number | null = null;
+    if (slotRaw) {
+      const n = Number(slotRaw);
+      slot_value_usd = Number.isFinite(n) && n > 0 ? n : null;
+    }
+    save.mutate({
+      persona_name: String(form.get("persona_name") || "").trim(),
+      voice: String(form.get("voice") || ""),
+      language: String(form.get("language") || "").trim(),
+      market: String(form.get("market") || ""),
+      timezone: String(form.get("timezone") || "").trim(),
+      time_format: String(form.get("time_format") || ""),
+      vad_silence_ms: Number(form.get("vad_silence_ms")),
+      vad_end_sensitivity: String(form.get("vad_end_sensitivity") || "").toUpperCase(),
+      vad_prefix_padding_ms: Number(form.get("vad_prefix_padding_ms")),
+      slot_value_usd,
+    });
+  }
+
+  const zones = TIMEZONES.some((z) => z.id === current?.timezone)
+    ? TIMEZONES
+    : current?.timezone
+      ? [{ id: current.timezone, label: current.timezone }, ...TIMEZONES]
+      : TIMEZONES;
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        eyebrow="Settings"
+        title="Voice runtime"
+        description="GET/POST /api/settings — persona, voice, market, VAD. Session cookie auth."
+      />
+
+      {settings.isLoading ? <p className="text-sm text-ink/50">Loading settings…</p> : null}
+      {settings.isError ? (
+        <p className="text-sm text-danger">{errMessage(settings.error)}</p>
+      ) : null}
+
+      {current ? (
+        <div className="grid gap-4 lg:grid-cols-[1fr_280px]">
+          <Card className="reveal">
+            <CardHeader>
+              <CardTitle>Persona and voice</CardTitle>
+              <CardDescription>Changes apply on the next outbound call.</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <form className="space-y-4" onSubmit={onSubmit} key={JSON.stringify(current)}>
+                <div className="space-y-1.5">
+                  <Label htmlFor="persona_name">Persona name</Label>
+                  <Input
+                    id="persona_name"
+                    name="persona_name"
+                    defaultValue={current.persona_name}
+                    required
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="voice">Voice</Label>
+                  <select
+                    id="voice"
+                    name="voice"
+                    className={selectClass}
+                    defaultValue={current.voice}
+                  >
+                    {voices.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="market">Market</Label>
+                    <select
+                      id="market"
+                      name="market"
+                      className={selectClass}
+                      defaultValue={unlocked ? current.market : "us"}
+                      onChange={(e) => {
+                        setMarket(e.target.value);
+                        const zone = document.getElementById("timezone") as HTMLSelectElement | null;
+                        if (zone) {
+                          zone.value =
+                            e.target.value === "bd" ? "Asia/Dhaka" : "America/New_York";
+                        }
+                      }}
+                    >
+                      <option value="us">United States</option>
+                      <option value="bd" disabled={!unlocked}>
+                        {unlocked ? "Bangladesh" : "Bangladesh — locked"}
+                      </option>
+                    </select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="language">Language</Label>
+                    <select
+                      id="language"
+                      name="language"
+                      className={selectClass}
+                      defaultValue={unlocked ? current.language : "en-US"}
+                    >
+                      <option value="en-US">English (US)</option>
+                      <option value="bn-IN" disabled={!unlocked}>
+                        {unlocked ? "Bangla" : "Bangla — locked"}
+                      </option>
+                    </select>
+                  </div>
+                </div>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="timezone">Timezone</Label>
+                    <select
+                      id="timezone"
+                      name="timezone"
+                      className={selectClass}
+                      defaultValue={current.timezone}
+                    >
+                      {zones.map((z) => (
+                        <option key={z.id} value={z.id}>
+                          {z.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="time_format">Clock</Label>
+                    <select
+                      id="time_format"
+                      name="time_format"
+                      className={selectClass}
+                      defaultValue={current.time_format}
+                    >
+                      <option value="12h">12-hour</option>
+                      <option value="24h">24-hour</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="grid gap-4 sm:grid-cols-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="vad_silence_ms">VAD silence (ms)</Label>
+                    <Input
+                      id="vad_silence_ms"
+                      name="vad_silence_ms"
+                      type="number"
+                      min={300}
+                      max={2000}
+                      step={50}
+                      defaultValue={current.vad_silence_ms}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="vad_end_sensitivity">End sensitivity</Label>
+                    <select
+                      id="vad_end_sensitivity"
+                      name="vad_end_sensitivity"
+                      className={selectClass}
+                      defaultValue={current.vad_end_sensitivity}
+                    >
+                      <option value="HIGH">HIGH — faster turns</option>
+                      <option value="LOW">LOW — waits longer</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="vad_prefix_padding_ms">Prefix padding (ms)</Label>
+                    <Input
+                      id="vad_prefix_padding_ms"
+                      name="vad_prefix_padding_ms"
+                      type="number"
+                      min={100}
+                      max={800}
+                      step={50}
+                      defaultValue={current.vad_prefix_padding_ms}
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="slot_value_usd">Slot value (USD)</Label>
+                  <Input
+                    id="slot_value_usd"
+                    name="slot_value_usd"
+                    type="number"
+                    min={0}
+                    step={1}
+                    defaultValue={settings.data?.slot_value_usd ?? ""}
+                    placeholder="—"
+                  />
+                  <p className="text-xs text-ink/45">
+                    Optional ROI input. Leave empty to clear. Agent does not read this.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <Button type="submit" variant="accent" disabled={save.isPending}>
+                    {save.isPending ? "Saving…" : "Save for next call"}
+                  </Button>
+                  {message ? <span className="text-sm text-ok">{message}</span> : null}
+                  {error ? <span className="text-sm text-danger">{error}</span> : null}
+                </div>
+                <p className="text-xs text-ink/45">
+                  Market now: {market}
+                  {unlocked ? "" : " · Bangla locked until English hello and booking pass"}
+                </p>
+              </form>
+            </CardContent>
+          </Card>
+
+          <Card className="reveal reveal-delay-1 h-fit">
+            <CardHeader>
+              <CardTitle className="text-base">Gates</CardTitle>
+              <CardDescription>Unlock state for Bangla market/voices.</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <Badge variant={unlocked ? "ok" : "outline"}>
+                {unlocked ? "Bangla unlocked" : "Bangla locked"}
+              </Badge>
+              <p className="text-xs text-ink/50">
+                Voice catalog size: {voices.length}. Session cookie is enough for this desk —
+                machine Bearer is only required to create call tasks (Scout handoff).
+              </p>
+            </CardContent>
+          </Card>
+        </div>
+      ) : null}
+    </div>
+  );
+}

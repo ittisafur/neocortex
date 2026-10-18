@@ -22,12 +22,9 @@ node_modules/
 python_modules/
 pylock.toml
 
-# Frontend (Phase 0 ships a committed placeholder under web/dist/ — the
-# `dist/` pattern above was Python-only and previously, silently, also
-# matched web/dist/, so this placeholder never actually made it into any
-# commit. Fixed 2026-10-18.)
+# Frontend SPA (Vite build; CI / `pnpm web:build` produce web/dist for ASSETS)
 web/node_modules/
-# Once Phase 4's real Vite build + CI build step land, ignore web/dist/ here.
+web/dist/
 
 # Env / secrets
 .env

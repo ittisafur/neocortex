@@ -36,6 +36,11 @@ jobs:
       - name: Install Node deps (wrangler)
         run: pnpm install --frozen-lockfile
 
+      - name: Install + build dashboard SPA
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
+
       - name: Install Python deps
         run: uv sync --group dev
 
@@ -51,6 +56,9 @@ jobs:
       # workflow did, which silently created a *second*, orphaned Worker
       # (`neocortex-production`) sharing the same D1/KV/R2 bindings. Deleted
       # 2026-10-18.
+      #
+      # Dashboard assets: `web/dist` (Vite build above) is served via
+      # wrangler.jsonc `assets.directory`. Always build web before deploy.
       - name: Apply D1 migrations + deploy (pywrangler)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
