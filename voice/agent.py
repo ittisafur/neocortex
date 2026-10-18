@@ -229,8 +229,23 @@ def _build_vad(settings: dict[str, Any]):
 
 def _build_llm():
     # gemini-2.5-flash returns 404 for new API keys; prefer 3.8 flash.
+    # 3.8 defaults to heavy thinking → multi-second voids / 504 DEADLINE_EXCEEDED
+    # on live calls. Voice needs the lowest supported level (minimal errors on 3.8).
     model = (os.getenv("GEMINI_LLM_MODEL") or "gemini-3.8-flash").strip() or "gemini-3.8-flash"
-    return google.LLM(**_filter_kwargs(google.LLM.__init__, {"model": model}))
+    level = (os.getenv("GEMINI_THINKING_LEVEL") or "low").strip().lower() or "low"
+    if level not in ("low", "medium", "high"):
+        level = "low"
+    base = {"model": model}
+    with_think = {**base, "thinking_config": {"thinking_level": level}}
+    filtered = _filter_kwargs(google.LLM.__init__, with_think)
+    if "thinking_config" not in filtered:
+        logger.warning("google.LLM signature dropped thinking_config — upgrade livekit-plugins-google")
+        return google.LLM(**_filter_kwargs(google.LLM.__init__, base))
+    try:
+        return google.LLM(**filtered)
+    except TypeError:
+        logger.warning("google.LLM rejected thinking_config — falling back to model-only")
+        return google.LLM(**_filter_kwargs(google.LLM.__init__, base))
 
 
 def _room_start_kwargs(*, telephony: bool = False):
@@ -350,12 +365,12 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             return "Line dropped — Jake was alone after the phone left"
         return default
 
-    async def _flush_recordings() -> None:
+        async def _flush_recordings() -> None:
         rec = getattr(agent, "recorder", None) if agent else None
         if rec is None:
             return
         try:
-            uploaded = await rec.flush_and_upload()
+            uploaded = await asyncio.wait_for(rec.flush_and_upload(), timeout=20)
             await _log("info", f"uploaded {uploaded} recording files")
         except Exception as exc:
             await _log("warning", f"recorder upload failed: {exc}")
@@ -760,7 +775,12 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         await _log(
             "info",
             "Agent session started",
-            f"voice={settings.get('voice')} vad={settings.get('vad_silence_ms')}ms end={settings.get('vad_end_sensitivity')} {_pipeline_label(settings)}",
+            (
+                f"voice={settings.get('voice')} vad={settings.get('vad_silence_ms')}ms "
+                f"end={settings.get('vad_end_sensitivity')} {_pipeline_label(settings)} "
+                f"llm={os.getenv('GEMINI_LLM_MODEL') or 'gemini-3.8-flash'} "
+                f"think={os.getenv('GEMINI_THINKING_LEVEL') or 'low'}"
+            ),
         )
 
         opening = opening_line(
@@ -884,10 +904,8 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             await _interrupt_speech()
             await asyncio.sleep(OPERATOR_DROP_DRAIN_SECONDS)
         await _log("info", "Session ending")
-        await _flush_recordings()
-        heard = bool(agent.recorder and agent.recorder.jake_voiced())
-        if heard and getattr(agent, "_booked_at", None) and not _is_bangla(settings):
-            await _report_gate("en_booking", True)
+        # Persist transcript before slow R2 upload / aclose — entrypoint cancel
+        # was leaving call_logs stuck on reason=dialing with empty transcript.
         if not getattr(agent, "_logged", False):
             try:
                 duration = int(time.time() - agent._call_start_time)
@@ -905,6 +923,10 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 agent._logged = True
             except Exception as exc:
                 await _log("warning", f"hangup log failed: {exc}")
+        await _flush_recordings()
+        heard = bool(agent.recorder and agent.recorder.jake_voiced())
+        if heard and getattr(agent, "_booked_at", None) and not _is_bangla(settings):
+            await _report_gate("en_booking", True)
         if dropped:
             try:
                 await ctx.room.disconnect()
@@ -917,7 +939,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         if solo_killed and not had_remote and not dropped:
             await _request_redial()
         try:
-            await session.aclose()
+            await asyncio.wait_for(session.aclose(), timeout=8)
         except Exception:
             try:
                 session.shutdown(drain=True)

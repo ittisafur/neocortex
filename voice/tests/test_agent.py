@@ -318,7 +318,8 @@ class AgentSourceTests(unittest.TestCase):
         self.assertIn("Operator dropped — saving tape", source)
         self.assertIn("operator dropped the room", source)
         drop_block = source[source.index("Operator dropped — saving tape") :]
-        self.assertLess(drop_block.index("await _flush_recordings()"), drop_block.index("operator_dropped"))
+        # Transcript must hit D1 before R2 flush — entrypoint cancel left dialing stubs.
+        self.assertLess(drop_block.index("await log_call("), drop_block.index("await _flush_recordings()"))
         self.assertIn('outcome = "operator_dropped" if dropped else "disconnected"', source)
         self.assertIn("try_e164", source)
         self.assertNotIn("Native-audio model — skipping generate_reply", source)
@@ -327,6 +328,8 @@ class AgentSourceTests(unittest.TestCase):
         self.assertNotIn("agent.speak_text(opening, allow_interruptions=True)", source)
         self.assertNotIn("opening_in_progress", source)
         self.assertIn("gemini-3.8-flash", source)
+        self.assertIn('thinking_level', source)
+        self.assertIn("GEMINI_THINKING_LEVEL", source)
         self.assertIn("Lead heard:", source)
         user_state_block = source[
             source.index("def _on_user_state") : source.index("def _on_agent_state")
