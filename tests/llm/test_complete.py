@@ -140,7 +140,7 @@ async def test_chat_complete_prefers_openrouter_when_keyed(usage_env, monkeypatc
         assert "openrouter.ai" in url
         assert headers["Authorization"] == "Bearer sk-or-test"
         payload = json.loads(body)
-        assert payload["model"].endswith(":free") or payload["model"]
+        assert payload["model"] == "deepseek/deepseek-chat-v3"
         return _FakeFetchResponse(
             200,
             {"choices": [{"message": {"content": "from openrouter"}}]},

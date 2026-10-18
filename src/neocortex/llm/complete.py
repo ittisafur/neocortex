@@ -167,7 +167,16 @@ async def chat_complete(
         try:
             text = await _dispatch(env, plan, messages, max_tokens)
         except Exception as exc:
-            errors.append(f"{plan.provider}/{plan.model}: {exc}")
+            msg = f"{plan.provider}/{plan.model}: {exc}"
+            errors.append(msg)
+            log_event(
+                "llm_provider_failed",
+                task=task,
+                operation=op,
+                provider=plan.provider,
+                model=plan.model,
+                error=str(exc),
+            )
             continue
 
         await record_usage(

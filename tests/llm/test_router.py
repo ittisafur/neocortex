@@ -11,7 +11,7 @@ from neocortex.llm.types import Tier
 def test_analysis_default_chain_order_and_content():
     chain = route("analysis")
 
-    assert [plan.tier for plan in chain] == [Tier.NONE, Tier.FREE, Tier.FREE, Tier.CHEAP]
+    assert [plan.tier for plan in chain] == [Tier.NONE, Tier.CHEAP, Tier.FREE, Tier.CHEAP]
     assert [plan.provider for plan in chain] == [
         "rules",
         "openrouter",
@@ -22,7 +22,7 @@ def test_analysis_default_chain_order_and_content():
     rules, openrouter, workers_ai, deepseek = chain
     assert rules.model == "deterministic-scoring"
     assert rules.daily_cap_credits is None
-    assert openrouter.model.endswith(":free")
+    assert openrouter.model == "deepseek/deepseek-chat-v3"
     assert workers_ai.model == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
     assert deepseek.model == "deepseek-chat"
 
@@ -37,9 +37,8 @@ def test_analysis_quality_floor_free_drops_rules_tier():
 def test_analysis_quality_floor_cheap_keeps_only_cheap_tier():
     chain = route("analysis", quality_floor=Tier.CHEAP)
 
-    assert len(chain) == 1
-    assert chain[0].tier is Tier.CHEAP
-    assert chain[0].provider == "deepseek"
+    assert [plan.provider for plan in chain] == ["openrouter", "deepseek"]
+    assert all(plan.tier is Tier.CHEAP for plan in chain)
 
 
 def test_embedding_chain_is_single_free_workers_ai_entry():
@@ -66,7 +65,8 @@ def test_dossier_and_icp_chains_have_no_deterministic_rules_step(task):
     chain = route(task)
 
     assert all(plan.provider != "rules" for plan in chain)
-    assert chain[0].tier is Tier.FREE
+    assert chain[0].provider == "openrouter"
+    assert chain[0].tier is Tier.CHEAP
     assert chain[-1].tier is Tier.CHEAP
 
 

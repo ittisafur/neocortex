@@ -7,5 +7,5 @@ SEED_ADMIN_PASSWORD=change-me-now
 # LLM — OpenRouter preferred for analysis / dossier / ICP (Workers AI fallback).
 # Prod: `echo "$KEY" | npx wrangler secret put OPENROUTER_API_KEY`
 OPENROUTER_API_KEY=
-# Optional model override (default: deepseek/deepseek-chat-v3:free from router)
+# Optional model override (default: deepseek/deepseek-chat-v3 from router)
 # OPENROUTER_MODEL=openai/gpt-4o-mini

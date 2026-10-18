@@ -46,11 +46,14 @@ _WORKERS_AI_EMBEDDING = ProviderPlan(
     daily_cap_credits=1000.0,
 )
 
-_OPENROUTER_FREE = ProviderPlan(
-    tier=Tier.FREE,
+# Paid DeepSeek via OpenRouter — `:free` slugs are frequently 404/deprecated
+# (verified 2026-10-18: deepseek-chat-v3:free unavailable). Override with
+# OPENROUTER_MODEL secret/var when you want a different slug.
+_OPENROUTER_CHEAP = ProviderPlan(
+    tier=Tier.CHEAP,
     provider="openrouter",
-    model="deepseek/deepseek-chat-v3:free",
-    daily_cap_credits=50.0,  # OpenRouter free-model request/day rate limit
+    model="deepseek/deepseek-chat-v3",
+    daily_cap_credits=200.0,
 )
 
 _DEEPSEEK_CHEAP = ProviderPlan(
@@ -81,24 +84,24 @@ _REGISTRY: dict[str, tuple[ProviderPlan, ...]] = {
     # falls through to Workers AI). Embeddings stay Workers AI only.
     "classification": (
         _RULES,
-        _OPENROUTER_FREE,
+        _OPENROUTER_CHEAP,
         _WORKERS_AI_SMALL,
         _DEEPSEEK_CHEAP,
     ),
     "analysis": (
         _RULES,
-        _OPENROUTER_FREE,
+        _OPENROUTER_CHEAP,
         _WORKERS_AI_LARGE,
         _DEEPSEEK_CHEAP,
     ),
     "dossier": (
-        _OPENROUTER_FREE,
+        _OPENROUTER_CHEAP,
         _WORKERS_AI_LARGE,
         _GEMINI_FLASH_CHEAP,
         _DEEPSEEK_CHEAP,
     ),
     "icp_generation": (
-        _OPENROUTER_FREE,
+        _OPENROUTER_CHEAP,
         _WORKERS_AI_LARGE,
         _DEEPSEEK_CHEAP,
     ),
