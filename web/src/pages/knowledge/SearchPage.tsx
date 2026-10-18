@@ -6,6 +6,8 @@ import { api } from "@/lib/api";
 import { PageHeader } from "@/features/knowledge/PageHeader";
 import { ProfileSelect } from "@/features/knowledge/ProfileSelect";
 
+const NO_COMPANY_INFO = "NO_COMPANY_INFO";
+
 type SearchHit = {
   document_id?: string;
   chunk_id?: string;
@@ -16,9 +18,30 @@ type SearchHit = {
 
 type SearchResponse = {
   ok: boolean;
-  snippets: string[];
+  /** Backend joins chunks with `\n\n`; may also arrive as string[]. */
+  snippets: string | string[];
   hits: SearchHit[];
 };
+
+/** Normalize API snippets into displayable chunks; treat sentinel as empty. */
+function normalizeSnippets(raw: string | string[] | null | undefined): string[] {
+  if (raw == null) return [];
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === NO_COMPANY_INFO) return [];
+    return trimmed
+      .split(/\n\n+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  if (Array.isArray(raw)) {
+    return raw
+      .filter((s): s is string => typeof s === "string")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && s !== NO_COMPANY_INFO);
+  }
+  return [];
+}
 
 export function SearchPage() {
   const [profileId, setProfileId] = useState("");
@@ -28,6 +51,7 @@ export function SearchPage() {
   const [error, setError] = useState<string | null>(null);
   const [snippets, setSnippets] = useState<string[]>([]);
   const [hits, setHits] = useState<SearchHit[]>([]);
+  const [searched, setSearched] = useState(false);
 
   async function runSearch(event: React.FormEvent) {
     event.preventDefault();
@@ -40,16 +64,20 @@ export function SearchPage() {
         question: question.trim(),
         top_k: topK,
       });
-      setSnippets(res.snippets ?? []);
-      setHits(res.hits ?? []);
+      setSnippets(normalizeSnippets(res.snippets));
+      setHits(Array.isArray(res.hits) ? res.hits : []);
+      setSearched(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Search failed");
       setSnippets([]);
       setHits([]);
+      setSearched(false);
     } finally {
       setBusy(false);
     }
   }
+
+  const hasResults = snippets.length > 0 || hits.length > 0;
 
   return (
     <div className="space-y-8">
@@ -102,7 +130,7 @@ export function SearchPage() {
             <h3 className="font-display text-lg font-semibold text-ink">Snippets</h3>
             <ul className="mt-3 space-y-3">
               {snippets.map((snippet, i) => (
-                <li key={i} className="border-l-2 border-accent/40 pl-3 text-sm text-ink/80">
+                <li key={i} className="border-l-2 border-accent/40 pl-3 text-sm text-ink/80 whitespace-pre-wrap">
                   {snippet}
                 </li>
               ))}
@@ -135,8 +163,12 @@ export function SearchPage() {
           </div>
         ) : null}
 
-        {!busy && !error && snippets.length === 0 && hits.length === 0 ? (
-          <p className="text-sm text-ink/50">Run a search to see results.</p>
+        {!busy && !error && !hasResults ? (
+          <p className="text-sm text-ink/50">
+            {searched
+              ? "No company info found for this question."
+              : "Run a search to see results."}
+          </p>
         ) : null}
       </div>
     </div>

@@ -1,18 +1,18 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Source Sans 3", ui-sans-serif, system-ui, sans-serif;
-  --font-display: "Syne", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, monospace;
-  --color-ink: #0b1220;
-  --color-surface: #e8edf2;
-  --color-panel: #f7f9fb;
-  --color-accent: #0f766e;
-  --color-signal: #d97706;
-  --color-line: #c5ced9;
-  --color-ok: #0f766e;
-  --color-warn: #d97706;
-  --color-danger: #b42318;
+  --font-sans: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Outfit", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Fira Code", ui-monospace, monospace;
+  --color-ink: #dbede4;
+  --color-surface: #05070d;
+  --color-panel: #0b0e16;
+  --color-accent: #1463ff;
+  --color-signal: #8bb8ff;
+  --color-line: rgba(219, 237, 228, 0.18);
+  --color-ok: #5eead4;
+  --color-warn: #fbbf24;
+  --color-danger: #ffb4ab;
 }
 
 html,
@@ -27,22 +27,9 @@ body {
   color: var(--color-ink);
   background-color: var(--color-surface);
   background-image:
-    radial-gradient(ellipse 80% 50% at 0% 0%, rgba(15, 118, 110, 0.1), transparent 55%),
-    radial-gradient(ellipse 60% 40% at 100% 0%, rgba(217, 119, 6, 0.06), transparent 50%),
-    repeating-linear-gradient(
-      0deg,
-      transparent,
-      transparent 23px,
-      rgba(11, 18, 32, 0.035) 23px,
-      rgba(11, 18, 32, 0.035) 24px
-    ),
-    repeating-linear-gradient(
-      90deg,
-      transparent,
-      transparent 23px,
-      rgba(11, 18, 32, 0.035) 23px,
-      rgba(11, 18, 32, 0.035) 24px
-    );
+    radial-gradient(ellipse 70% 45% at 8% -5%, rgba(20, 99, 255, 0.14), transparent 55%),
+    radial-gradient(ellipse 50% 35% at 100% 0%, rgba(139, 184, 255, 0.06), transparent 50%),
+    radial-gradient(ellipse 60% 40% at 50% 100%, rgba(11, 14, 22, 0.9), transparent 60%);
   background-attachment: fixed;
 }
 

@@ -101,7 +101,7 @@ export function IcpsPage() {
             required
             rows={3}
             placeholder="Describe the ideal customer…"
-            className="flex w-full border border-line bg-white px-3 py-2 text-sm text-ink outline-none focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20"
+            className="flex w-full border border-line bg-panel px-3 py-2 text-sm text-ink outline-none focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20"
           />
         </div>
         <div className="flex justify-end md:col-span-2">

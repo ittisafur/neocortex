@@ -19,9 +19,10 @@ export function ProfileSelect({ value, onChange, className, label = "Profile" }:
     void api
       .get<{ ok: boolean; profiles: Profile[] }>("/api/profiles")
       .then((res) => {
-        setProfiles(res.profiles ?? []);
-        if (!value && res.profiles?.[0]?.id) {
-          onChange(res.profiles[0].id);
+        const list = Array.isArray(res.profiles) ? res.profiles : [];
+        setProfiles(list);
+        if (!value && list[0]?.id) {
+          onChange(list[0].id);
         }
       })
       .catch((err: unknown) =>
@@ -36,7 +37,7 @@ export function ProfileSelect({ value, onChange, className, label = "Profile" }:
       <Label htmlFor="profile-select">{label}</Label>
       <select
         id="profile-select"
-        className="flex h-10 w-full border border-line bg-white px-3 text-sm text-ink outline-none focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20"
+        className="flex h-10 w-full border border-line bg-panel px-3 text-sm text-ink outline-none focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20"
         value={value}
         onChange={(e) => onChange(e.target.value)}
       >

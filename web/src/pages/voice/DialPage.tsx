@@ -1,5 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
+import { toast } from "sonner";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { PageHeader } from "@/features/voice/PageHeader";
 import { errMessage } from "@/features/voice/err";
 import { Badge } from "@/components/ui/badge";
@@ -55,12 +57,13 @@ type CallProgress = {
 };
 
 const selectClass =
-  "flex h-10 w-full border border-line bg-white px-3 py-2 text-sm text-ink outline-none transition focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20";
+  "flex h-10 w-full border border-line bg-panel px-3 py-2 text-sm text-ink outline-none transition focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20";
 
 export function DialPage() {
   const qc = useQueryClient();
   const [formError, setFormError] = useState("");
   const [focusRoom, setFocusRoom] = useState<string | null>(null);
+  const [pendingDropRoom, setPendingDropRoom] = useState<string | null>(null);
 
   const profiles = useQuery({
     queryKey: ["profiles"],
@@ -95,6 +98,7 @@ export function DialPage() {
     onSuccess: (data) => {
       setFocusRoom(data.room);
       setFormError("");
+      toast.success("Dialing …");
       void qc.invalidateQueries({ queryKey: ["calls"] });
     },
     onError: (err) => setFormError(errMessage(err)),
@@ -108,10 +112,20 @@ export function DialPage() {
       }),
     onSuccess: (_data, room) => {
       if (focusRoom === room) setFocusRoom(null);
+      setPendingDropRoom(null);
+      toast.success("Call dropped");
       void qc.invalidateQueries({ queryKey: ["calls"] });
       void qc.invalidateQueries({ queryKey: ["call-progress"] });
     },
+    onError: (err) => {
+      toast.error(errMessage(err));
+    },
   });
+
+  const pendingDrop =
+    pendingDropRoom != null
+      ? rooms.find((r) => r.room === pendingDropRoom) || focused
+      : null;
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -248,17 +262,10 @@ export function DialPage() {
                   type="button"
                   variant="outline"
                   disabled={drop.isPending || focused.operator_drop}
-                  onClick={() => {
-                    if (window.confirm(`Drop call ${focused.phone || focused.room}?`)) {
-                      drop.mutate(focused.room);
-                    }
-                  }}
+                  onClick={() => setPendingDropRoom(focused.room)}
                 >
                   {drop.isPending && drop.variables === focused.room ? "Cancelling…" : "Cancel call"}
                 </Button>
-                {drop.isError ? (
-                  <p className="text-sm text-danger">{errMessage(drop.error)}</p>
-                ) : null}
               </>
             ) : (
               <p className="text-sm text-ink/50">
@@ -292,7 +299,7 @@ export function DialPage() {
               return (
                 <li
                   key={row.room}
-                  className={`flex flex-wrap items-center gap-3 px-3 py-2.5 ${selected ? "bg-accent/5" : "bg-white"}`}
+                  className={`flex flex-wrap items-center gap-3 px-3 py-2.5 ${selected ? "bg-accent/15" : "bg-panel"}`}
                 >
                   <button
                     type="button"
@@ -318,11 +325,7 @@ export function DialPage() {
                     size="sm"
                     variant="outline"
                     disabled={drop.isPending || row.operator_drop}
-                    onClick={() => {
-                      if (window.confirm(`Cancel dial to ${row.phone || row.room}?`)) {
-                        drop.mutate(row.room);
-                      }
-                    }}
+                    onClick={() => setPendingDropRoom(row.room)}
                   >
                     {drop.isPending && drop.variables === row.room ? "…" : "Cancel"}
                   </Button>
@@ -332,6 +335,25 @@ export function DialPage() {
           </ul>
         </CardContent>
       </Card>
+
+      <ConfirmDialog
+        open={pendingDropRoom != null}
+        onOpenChange={(open) => {
+          if (!open && !drop.isPending) setPendingDropRoom(null);
+        }}
+        title="Drop this call?"
+        description={
+          pendingDrop
+            ? `Hang up ${pendingDrop.phone || pendingDrop.room}. The agent will leave the room and the dial attempt will end.`
+            : "Hang up this call. The agent will leave the room and the dial attempt will end."
+        }
+        confirmLabel="Drop call"
+        confirmVariant="destructive"
+        loading={drop.isPending}
+        onConfirm={() => {
+          if (pendingDropRoom) drop.mutate(pendingDropRoom);
+        }}
+      />
     </div>
   );
 }

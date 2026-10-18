@@ -32,7 +32,7 @@ type SettingsPayload = {
 };
 
 const selectClass =
-  "flex h-10 w-full border border-line bg-white px-3 py-2 text-sm text-ink outline-none transition focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20";
+  "flex h-10 w-full border border-line bg-panel px-3 py-2 text-sm text-ink outline-none transition focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20";
 
 const TIMEZONES = [
   { id: "America/New_York", label: "Eastern (America/New_York)" },

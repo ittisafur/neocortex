@@ -14,14 +14,16 @@ type AppSidebarProps = {
 
 export function AppSidebar({ user, onLogout, loggingOut }: AppSidebarProps) {
   return (
-    <aside className="flex h-svh w-60 shrink-0 flex-col border-r border-line bg-panel/90">
+    <aside className="flex h-svh w-60 shrink-0 flex-col border-r border-line bg-panel">
       <div className="flex items-center gap-2.5 px-4 py-5">
         <div className="flex size-8 items-center justify-center bg-accent text-xs font-bold text-white">
           N
         </div>
         <div className="min-w-0 leading-tight">
-          <p className="font-display truncate text-sm font-semibold tracking-tight">Neocortex</p>
-          <p className="truncate text-[0.65rem] uppercase tracking-[0.12em] text-ink/45">
+          <p className="font-display truncate text-sm font-semibold tracking-tight text-ink">
+            Neocortex
+          </p>
+          <p className="truncate text-[0.65rem] uppercase tracking-[0.12em] text-ink/55">
             Neocortex
           </p>
         </div>
@@ -46,7 +48,7 @@ export function AppSidebar({ user, onLogout, loggingOut }: AppSidebarProps) {
 
         {navGroups.map((group) => (
           <div key={group.title} className="mb-4">
-            <p className="mb-1.5 px-2.5 text-[0.65rem] font-semibold uppercase tracking-[0.1em] text-ink/40">
+            <p className="mb-1.5 px-2.5 text-[0.65rem] font-semibold uppercase tracking-[0.1em] text-ink/50">
               {group.title}
             </p>
             <ul className="space-y-0.5">
@@ -78,7 +80,7 @@ export function AppSidebar({ user, onLogout, loggingOut }: AppSidebarProps) {
         {user ? (
           <div className="mb-2 px-1">
             <p className="truncate text-sm font-medium text-ink">{user.name || user.email}</p>
-            <p className="truncate text-xs text-ink/45">{user.email}</p>
+            <p className="truncate text-xs text-ink/55">{user.email}</p>
           </div>
         ) : null}
         <Button
