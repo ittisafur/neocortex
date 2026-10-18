@@ -323,8 +323,13 @@ class AgentSourceTests(unittest.TestCase):
         self.assertIn("try_e164", source)
         self.assertNotIn("Native-audio model — skipping generate_reply", source)
         self.assertNotIn("status_file", source)
-        self.assertIn("agent.speak_text(opening, allow_interruptions=False)", source)
-        self.assertNotIn("agent.speak_text(opening, allow_interruptions=True)", source)
+        self.assertIn("agent.speak_text(opening, allow_interruptions=True)", source)
+        self.assertNotIn("agent.speak_text(opening, allow_interruptions=False)", source)
+        user_state_block = source[
+            source.index("def _on_user_state") : source.index("def _on_agent_state")
+        ]
+        self.assertIn("Lead speaking", user_state_block)
+        self.assertIn("asyncio.create_task(_interrupt_speech())", user_state_block)
         self.assertIn("set_audio_enabled", source)
         self.assertIn("_mute_lead", source)
         self.assertIn("_attach_recorder", source)

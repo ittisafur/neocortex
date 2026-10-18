@@ -214,7 +214,7 @@ def _make_session(_system_prompt: str, settings: dict[str, Any]) -> AgentSession
 
 
 def _build_vad(settings: dict[str, Any]):
-    silence_ms = int(settings.get("vad_silence_ms") or 1800)
+    silence_ms = int(settings.get("vad_silence_ms") or 800)
     prefix_ms = int(settings.get("vad_prefix_padding_ms") or 300)
     end_name = str(settings.get("vad_end_sensitivity") or "LOW").upper()
     min_silence = max(0.3, silence_ms / 1000.0)
@@ -536,6 +536,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             try:
                 if getattr(ev, "new_state", None) == "speaking":
                     asyncio.create_task(_log("info", "Lead speaking"))
+                    asyncio.create_task(_interrupt_speech())
                 if getattr(ev, "old_state", None) == "speaking" and getattr(ev, "new_state", None) == "listening":
                     quiet_at["ts"] = event_ts(ev)
             except Exception as exc:
@@ -753,7 +754,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 await _fresh_session("start failed")
             except Exception as exc2:
                 await _log("error", f"Gemini restart failed: {exc2}")
-        await _mute_lead(session, False)
+        await _mute_lead(session, True)
         await _log(
             "info",
             "Agent session started",
@@ -790,16 +791,14 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         async def _speak_opening() -> None:
             spoken = False
             started = time.time()
-            await _mute_lead(session, False)
+            await _mute_lead(session, True)
             try:
                 spoken = await asyncio.wait_for(
-                    agent.speak_text(opening, allow_interruptions=False),
+                    agent.speak_text(opening, allow_interruptions=True),
                     timeout=OPENING_SAY_TIMEOUT,
                 )
             except Exception as exc:
                 await _log("warning", f"opening say error: {exc}")
-            finally:
-                await _mute_lead(session, True)
             heard = await _jake_heard()
             if spoken and heard:
                 if not any(line.startswith("Jake:") for line in agent._turns):

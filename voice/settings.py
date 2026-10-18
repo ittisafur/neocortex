@@ -13,8 +13,8 @@ DEFAULTS: dict[str, Any] = {
     "market": "us",
     "timezone": "America/Chicago",
     "time_format": "12h",
-    "vad_silence_ms": 1800,
-    "vad_end_sensitivity": "LOW",
+    "vad_silence_ms": 800,
+    "vad_end_sensitivity": "HIGH",
     "vad_prefix_padding_ms": 300,
 }
 
@@ -30,9 +30,9 @@ def env_settings() -> dict[str, Any]:
     out["timezone"] = os.getenv("AGENT_TIMEZONE", "Asia/Dhaka" if out["market"] == "bd" else "America/Chicago")
     out["time_format"] = "24h" if os.getenv("TIME_FORMAT", out["time_format"]).lower() == "24h" else "12h"
     if os.getenv("VAD_SILENCE_MS"):
-        out["vad_silence_ms"] = int(os.getenv("VAD_SILENCE_MS", "1800"))
+        out["vad_silence_ms"] = int(os.getenv("VAD_SILENCE_MS", "800"))
     if os.getenv("VAD_END_SENSITIVITY"):
-        out["vad_end_sensitivity"] = os.getenv("VAD_END_SENSITIVITY", "LOW").upper()
+        out["vad_end_sensitivity"] = os.getenv("VAD_END_SENSITIVITY", "HIGH").upper()
     if os.getenv("VAD_PREFIX_PADDING_MS"):
         out["vad_prefix_padding_ms"] = int(os.getenv("VAD_PREFIX_PADDING_MS", "300"))
     return out
