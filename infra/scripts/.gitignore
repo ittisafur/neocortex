@@ -1,0 +1,8 @@
+# D1 dump SQL / JSON stay local — never commit real data
+dumps/*.sql
+dumps/*.json
+!dumps/.gitkeep
+
+# Generated neocortex-compatible INSERT batches
+out/
+!out/.gitkeep

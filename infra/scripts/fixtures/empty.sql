@@ -1,0 +1,1 @@
+-- Empty dump fixture (no INSERT rows).
