@@ -152,12 +152,12 @@ def default_settings(env: Any) -> dict[str, Any]:
         "market": market,
         "timezone": getattr(env, "AGENT_TIMEZONE", None) or _default_timezone(market),
         "time_format": _normalize_time_format(getattr(env, "TIME_FORMAT", None)),
-        "vad_silence_ms": int(getattr(env, "VAD_SILENCE_MS", None) or 800),
+        "vad_silence_ms": int(getattr(env, "VAD_SILENCE_MS", None) or 400),
         "vad_end_sensitivity": str(
             getattr(env, "VAD_END_SENSITIVITY", None) or "HIGH"
         ).upper(),
         "vad_prefix_padding_ms": int(
-            getattr(env, "VAD_PREFIX_PADDING_MS", None) or 300
+            getattr(env, "VAD_PREFIX_PADDING_MS", None) or 200
         ),
     }
 

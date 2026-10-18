@@ -327,9 +327,10 @@ class AgentSourceTests(unittest.TestCase):
         self.assertIn("agent.speak_text(opening, allow_interruptions=False)", source)
         self.assertNotIn("agent.speak_text(opening, allow_interruptions=True)", source)
         self.assertNotIn("opening_in_progress", source)
-        self.assertIn("gemini-3.8-flash", source)
-        self.assertIn('thinking_level', source)
+        self.assertIn("gemini-3.5-flash-lite", source)
+        self.assertIn("preemptive_generation", source)
         self.assertIn("GEMINI_THINKING_LEVEL", source)
+        self.assertIn("_session_turn_kwargs", source)
         self.assertIn("Lead heard:", source)
         user_state_block = source[
             source.index("def _on_user_state") : source.index("def _on_agent_state")

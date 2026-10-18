@@ -204,22 +204,43 @@ def _pipeline_label(settings: dict[str, Any]) -> str:
     return "stt=deepgram tts=cartesia"
 
 
+def _session_turn_kwargs() -> dict[str, Any]:
+    """Bias LiveKit toward sub-second replies after the lead stops talking."""
+    turn_handling = {
+        "endpointing": {"min_delay": 0.2, "max_delay": 1.2},
+        "preemptive_generation": {"enabled": True, "preemptive_tts": True},
+    }
+    # Prefer turn_handling (1.6+); fall back to deprecated flat kwargs.
+    probe = _filter_kwargs(AgentSession.__init__, {"turn_handling": turn_handling})
+    if "turn_handling" in probe:
+        return probe
+    return _filter_kwargs(
+        AgentSession.__init__,
+        {
+            "preemptive_generation": True,
+            "min_endpointing_delay": 0.2,
+            "max_endpointing_delay": 1.2,
+        },
+    )
+
+
 def _make_session(_system_prompt: str, settings: dict[str, Any]) -> AgentSession:
     return AgentSession(
         stt=_build_stt(settings),
         llm=_build_llm(),
         tts=_build_tts(settings),
         vad=_build_vad(settings),
+        **_session_turn_kwargs(),
     )
 
 
 def _build_vad(settings: dict[str, Any]):
-    silence_ms = int(settings.get("vad_silence_ms") or 800)
-    prefix_ms = int(settings.get("vad_prefix_padding_ms") or 300)
-    end_name = str(settings.get("vad_end_sensitivity") or "LOW").upper()
-    min_silence = max(0.3, silence_ms / 1000.0)
+    silence_ms = int(settings.get("vad_silence_ms") or 400)
+    prefix_ms = int(settings.get("vad_prefix_padding_ms") or 200)
+    end_name = str(settings.get("vad_end_sensitivity") or "HIGH").upper()
+    min_silence = max(0.2, silence_ms / 1000.0)
     if end_name != "LOW":
-        min_silence = max(0.3, min_silence * 0.5)
+        min_silence = max(0.2, min_silence * 0.5)
     kwargs = {
         "min_silence_duration": min_silence,
         "prefix_padding_duration": max(0.1, prefix_ms / 1000.0),
@@ -228,24 +249,25 @@ def _build_vad(settings: dict[str, Any]):
 
 
 def _build_llm():
-    # gemini-2.5-flash returns 404 for new API keys; prefer 3.8 flash.
-    # 3.8 defaults to heavy thinking → multi-second voids / 504 DEADLINE_EXCEEDED
-    # on live calls. Voice needs the lowest supported level (minimal errors on 3.8).
-    model = (os.getenv("GEMINI_LLM_MODEL") or "gemini-3.8-flash").strip() or "gemini-3.8-flash"
-    level = (os.getenv("GEMINI_THINKING_LEVEL") or "low").strip().lower() or "low"
-    if level not in ("low", "medium", "high"):
-        level = "low"
-    base = {"model": model}
-    with_think = {**base, "thinking_config": {"thinking_level": level}}
-    filtered = _filter_kwargs(google.LLM.__init__, with_think)
-    if "thinking_config" not in filtered:
-        logger.warning("google.LLM signature dropped thinking_config — upgrade livekit-plugins-google")
-        return google.LLM(**_filter_kwargs(google.LLM.__init__, base))
-    try:
-        return google.LLM(**filtered)
-    except TypeError:
-        logger.warning("google.LLM rejected thinking_config — falling back to model-only")
-        return google.LLM(**_filter_kwargs(google.LLM.__init__, base))
+    # Voice needs sub-second TTFT. Benchmarks on this key:
+    #   gemini-3.5-flash-lite ~0.8s | gemini-3.8-flash ~5s (thinking-heavy).
+    # gemini-2.5-flash 404s for new keys.
+    model = (os.getenv("GEMINI_LLM_MODEL") or "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+    base: dict[str, Any] = {"model": model, "temperature": 0.4}
+    # Only pin thinking on 3.x flash (not lite) — lite rejects thinkingConfig.
+    wants_think = "flash-lite" not in model.lower() and "3." in model
+    if wants_think:
+        level = (os.getenv("GEMINI_THINKING_LEVEL") or "low").strip().lower() or "low"
+        if level not in ("low", "medium", "high"):
+            level = "low"
+        with_think = {**base, "thinking_config": {"thinking_level": level}}
+        filtered = _filter_kwargs(google.LLM.__init__, with_think)
+        if "thinking_config" in filtered:
+            try:
+                return google.LLM(**filtered)
+            except TypeError:
+                logger.warning("google.LLM rejected thinking_config — model-only")
+    return google.LLM(**_filter_kwargs(google.LLM.__init__, base))
 
 
 def _room_start_kwargs(*, telephony: bool = False):
@@ -778,8 +800,8 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             (
                 f"voice={settings.get('voice')} vad={settings.get('vad_silence_ms')}ms "
                 f"end={settings.get('vad_end_sensitivity')} {_pipeline_label(settings)} "
-                f"llm={os.getenv('GEMINI_LLM_MODEL') or 'gemini-3.8-flash'} "
-                f"think={os.getenv('GEMINI_THINKING_LEVEL') or 'low'}"
+                f"llm={os.getenv('GEMINI_LLM_MODEL') or 'gemini-3.5-flash-lite'} "
+                f"think={os.getenv('GEMINI_THINKING_LEVEL') or 'n/a'}"
             ),
         )
 
