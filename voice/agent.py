@@ -387,7 +387,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             return "Line dropped — Jake was alone after the phone left"
         return default
 
-        async def _flush_recordings() -> None:
+    async def _flush_recordings() -> None:
         rec = getattr(agent, "recorder", None) if agent else None
         if rec is None:
             return
