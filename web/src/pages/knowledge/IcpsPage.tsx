@@ -81,7 +81,7 @@ export function IcpsPage() {
         onSubmit={handleGenerate}
         className="reveal reveal-delay-1 grid gap-4 border border-line bg-panel p-5 md:grid-cols-2"
       >
-        <ProfileSelect value={profileId} onChange={setProfileId} />
+        <ProfileSelect value={profileId} onChange={setProfileId} allowEmpty />
         <div className="space-y-1.5">
           <Label htmlFor="icp-title">Title (optional)</Label>
           <Input
@@ -178,7 +178,11 @@ export function IcpsPage() {
               );
             })}
             {icps.length === 0 ? (
-              <p className="text-sm text-ink/50">No ICPs yet. Generate one above.</p>
+              <p className="text-sm text-ink/50">
+                {profileId
+                  ? "No ICPs for this profile. Switch to another profile or choose “All profiles”, or generate one above."
+                  : "No ICPs yet. Generate one above."}
+              </p>
             ) : null}
           </>
         )}

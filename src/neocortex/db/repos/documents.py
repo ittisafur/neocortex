@@ -87,6 +87,57 @@ class DocumentsRepo:
             document_id,
         )
 
+    async def update_meta(
+        self,
+        document_id: str,
+        *,
+        filename: str | None = None,
+        profile_id: str | None = None,
+        content_type: str | None = None,
+        byte_size: int | None = None,
+        r2_key: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Patch mutable document columns. When ``byte_size`` is supplied
+        (content replace), reset status to ``pending``, clear ``error``, and
+        increment ``version``."""
+        existing = await self.get(document_id)
+        if existing is None:
+            return None
+
+        sets: list[str] = []
+        params: list[Any] = []
+
+        if filename is not None:
+            sets.append("filename = ?")
+            params.append(filename)
+        if profile_id is not None:
+            sets.append("profile_id = ?")
+            params.append(profile_id)
+        if content_type is not None:
+            sets.append("content_type = ?")
+            params.append(content_type)
+        if byte_size is not None:
+            sets.append("byte_size = ?")
+            params.append(byte_size)
+            sets.append("status = ?")
+            params.append("pending")
+            sets.append("error = ?")
+            params.append("")
+            sets.append("version = version + 1")
+        if r2_key is not None:
+            sets.append("r2_key = ?")
+            params.append(r2_key)
+
+        if not sets:
+            return existing
+
+        params.append(document_id)
+        await self._db.run(
+            f"UPDATE knowledge_documents SET {', '.join(sets)} WHERE id = ?",
+            *params,
+        )
+        return await self.get(document_id)
+
     async def set_r2_key(self, document_id: str, r2_key: str) -> None:
         """Re-key a document's R2 object pointer after upload.
 

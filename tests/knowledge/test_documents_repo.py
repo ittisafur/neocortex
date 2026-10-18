@@ -69,6 +69,25 @@ class FakeD1:
             self.rows[document_id]["active"] = active
             return {"changes": 1, "last_row_id": None}
 
+        if normalized.startswith("UPDATE KNOWLEDGE_DOCUMENTS SET R2_KEY"):
+            r2_key, document_id = params
+            self.rows[document_id]["r2_key"] = r2_key
+            return {"changes": 1, "last_row_id": None}
+
+        if normalized.startswith("UPDATE KNOWLEDGE_DOCUMENTS SET"):
+            document_id = params[-1]
+            row = self.rows[document_id]
+            i = 0
+            parts = normalized.removeprefix("UPDATE KNOWLEDGE_DOCUMENTS SET ").split(" WHERE ")[0]
+            for clause in [c.strip() for c in parts.split(",")]:
+                col = clause.split("=")[0].strip().lower()
+                if col == "version":
+                    row["version"] = row.get("version", 1) + 1
+                    continue
+                row[col] = params[i]
+                i += 1
+            return {"changes": 1, "last_row_id": None}
+
         if normalized.startswith("DELETE FROM KNOWLEDGE_CHUNKS"):
             (document_id,) = params
             self.chunks = [c for c in self.chunks if c["document_id"] != document_id]
@@ -203,6 +222,46 @@ async def test_delete_removes_document_and_its_chunks():
 
     assert await repo.get(created["id"]) is None
     assert db.chunks == []
+
+
+@pytest.mark.asyncio
+async def test_update_meta_content_replace_resets_status_and_bumps_version():
+    db = FakeD1()
+    repo = DocumentsRepo(db)
+    created = await repo.create(
+        profile_id="prof_1", filename="a.pdf", r2_key="k/a", byte_size=10
+    )
+    await repo.update_status(created["id"], status="ready", error="old", processed_at="t")
+
+    updated = await repo.update_meta(
+        created["id"],
+        content_type="text/plain",
+        byte_size=20,
+        r2_key="k/a-new",
+    )
+
+    assert updated is not None
+    assert updated["status"] == "pending"
+    assert updated["error"] == ""
+    assert updated["version"] == 2
+    assert updated["byte_size"] == 20
+    assert updated["content_type"] == "text/plain"
+    assert updated["r2_key"] == "k/a-new"
+
+
+@pytest.mark.asyncio
+async def test_update_meta_filename_only_leaves_status_and_version():
+    db = FakeD1()
+    repo = DocumentsRepo(db)
+    created = await repo.create(profile_id="prof_1", filename="a.pdf", r2_key="k/a")
+    await repo.update_status(created["id"], status="ready")
+
+    updated = await repo.update_meta(created["id"], filename="renamed.pdf", r2_key="k/renamed")
+
+    assert updated is not None
+    assert updated["filename"] == "renamed.pdf"
+    assert updated["status"] == "ready"
+    assert updated["version"] == 1
 
 
 @pytest.mark.asyncio

@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import type { Profile } from "@/lib/types";
 import { Label } from "@/components/ui/label";
@@ -9,28 +10,41 @@ type Props = {
   onChange: (profileId: string) => void;
   className?: string;
   label?: string;
+  /** When true, do not auto-select the first profile; empty value is valid. */
+  allowEmpty?: boolean;
+  /** Label for the empty option when allowEmpty is true. */
+  emptyLabel?: string;
 };
 
-export function ProfileSelect({ value, onChange, className, label = "Profile" }: Props) {
-  const [profiles, setProfiles] = useState<Profile[]>([]);
-  const [error, setError] = useState<string | null>(null);
+export function ProfileSelect({
+  value,
+  onChange,
+  className,
+  label = "Profile",
+  allowEmpty = false,
+  emptyLabel = "All profiles",
+}: Props) {
+  const profilesQuery = useQuery({
+    queryKey: ["profiles"],
+    queryFn: async () => {
+      const res = await api.get<{ ok: boolean; profiles: Profile[] }>("/api/profiles");
+      return Array.isArray(res.profiles) ? res.profiles : [];
+    },
+  });
+
+  const profiles = profilesQuery.data ?? [];
+  const error =
+    profilesQuery.error instanceof Error
+      ? profilesQuery.error.message
+      : profilesQuery.isError
+        ? "Failed to load profiles"
+        : null;
 
   useEffect(() => {
-    void api
-      .get<{ ok: boolean; profiles: Profile[] }>("/api/profiles")
-      .then((res) => {
-        const list = Array.isArray(res.profiles) ? res.profiles : [];
-        setProfiles(list);
-        if (!value && list[0]?.id) {
-          onChange(list[0].id);
-        }
-      })
-      .catch((err: unknown) =>
-        setError(err instanceof Error ? err.message : "Failed to load profiles"),
-      );
-    // intentionally mount-only; parent owns value
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (allowEmpty || value) return;
+    const first = profiles[0]?.id;
+    if (first) onChange(first);
+  }, [allowEmpty, profiles, value, onChange]);
 
   return (
     <div className={cn("space-y-1.5", className)}>
@@ -41,7 +55,7 @@ export function ProfileSelect({ value, onChange, className, label = "Profile" }:
         value={value}
         onChange={(e) => onChange(e.target.value)}
       >
-        <option value="">Select a profile…</option>
+        <option value="">{allowEmpty ? emptyLabel : "Select a profile…"}</option>
         {profiles.map((p) => (
           <option key={p.id} value={p.id}>
             {p.name}

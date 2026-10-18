@@ -167,6 +167,19 @@ class FakeD1:
             r2_key, document_id = params
             self.documents[document_id]["r2_key"] = r2_key
             return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
+        if n.startswith("UPDATE KNOWLEDGE_DOCUMENTS SET"):
+            document_id = params[-1]
+            row = self.documents[document_id]
+            i = 0
+            parts = n.split("UPDATE KNOWLEDGE_DOCUMENTS SET ", 1)[1].split(" WHERE ")[0]
+            for clause in [c.strip() for c in parts.split(",")]:
+                col = clause.split("=")[0].strip().lower()
+                if col == "version":
+                    row["version"] = row.get("version", 1) + 1
+                    continue
+                row[col] = params[i]
+                i += 1
+            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
 
         if n.startswith("INSERT INTO JOBS"):
             (
@@ -275,15 +288,36 @@ class FakeD1:
         raise NotImplementedError(f"FakeD1._first doesn't know how to handle: {sql!r}")
 
 
+class _FakeR2Object:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    async def blob(self) -> "_FakeR2Blob":
+        return _FakeR2Blob(self._data)
+
+
+class _FakeR2Blob:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    async def bytes(self) -> bytes:
+        return self._data
+
+
 class FakeR2Bucket:
-    """Fake for `env.KNOWLEDGE` — just enough of the R2 `.put()` surface
-    for `_handle_upload_document` to write the uploaded bytes against."""
+    """Fake for `env.KNOWLEDGE` — `.put()` / `.get()` for upload and patch."""
 
     def __init__(self) -> None:
         self.objects: dict[str, bytes] = {}
 
     async def put(self, key: str, value: bytes, **_kwargs) -> None:
         self.objects[key] = value
+
+    async def get(self, key: str) -> _FakeR2Object | None:
+        data = self.objects.get(key)
+        if data is None:
+            return None
+        return _FakeR2Object(data)
 
 
 class FakeWorkflowInstance:
@@ -782,3 +816,177 @@ async def test_upload_document_works_without_a_live_workflow_binding():
     job_row = db.jobs[payload["job_id"]]
     assert job_row["status"] == "queued"
     assert job_row["workflow_instance_id"] == ""
+
+
+# ---------------------------------------------------------------------------
+# PATCH /api/documents/{id}
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_patch_document_replaces_content_and_reindexes():
+    db = FakeD1()
+    workflow = FakeWorkflowBinding()
+    env = FakeEnv(db, workflow=workflow)
+    created = json.loads(
+        (await handle(FakeRequest(body={"name": "Acme"}), env, "/api/profiles", "POST")).body
+    )["profile"]
+    profile_id = created["id"]
+    old_key = f"knowledge/{profile_id}/doc_1/old.pdf"
+    db.documents["doc_1"] = {
+        "id": "doc_1",
+        "profile_id": profile_id,
+        "filename": "old.pdf",
+        "r2_key": old_key,
+        "content_type": "application/pdf",
+        "byte_size": 3,
+        "status": "ready",
+        "version": 1,
+        "active": 1,
+        "error": "",
+        "uploaded_at": "2026-01-01T00:00:00+00:00",
+        "processed_at": "",
+    }
+    env.KNOWLEDGE.objects[old_key] = b"old"
+
+    new_bytes = b"hello txt"
+    resp = await handle(
+        FakeRequest(
+            body={
+                "filename": "notes.txt",
+                "content_base64": base64.b64encode(new_bytes).decode("ascii"),
+                "content_type": "text/plain",
+            }
+        ),
+        env,
+        "/api/documents/doc_1",
+        "PATCH",
+    )
+
+    assert resp.status == 200
+    payload = json.loads(resp.body)
+    doc = payload["document"]
+    assert doc["filename"] == "notes.txt"
+    assert doc["status"] == "pending"
+    assert doc["version"] == 2
+    assert doc["byte_size"] == len(new_bytes)
+    new_key = f"knowledge/{profile_id}/doc_1/notes.txt"
+    assert doc["r2_key"] == new_key
+    assert env.KNOWLEDGE.objects[new_key] == new_bytes
+    assert payload["job_id"] in db.jobs
+    assert workflow.create_calls[-1] == {"params": {"document_id": "doc_1"}}
+
+
+@pytest.mark.asyncio
+async def test_patch_document_moves_profile_and_copies_r2_object():
+    db = FakeD1()
+    env = FakeEnv(db)
+    prof_a = json.loads(
+        (await handle(FakeRequest(body={"name": "A"}), env, "/api/profiles", "POST")).body
+    )["profile"]["id"]
+    prof_b = json.loads(
+        (await handle(FakeRequest(body={"name": "B"}), env, "/api/profiles", "POST")).body
+    )["profile"]["id"]
+    old_key = f"knowledge/{prof_a}/doc_1/file.pdf"
+    payload_bytes = b"%PDF-bytes"
+    env.KNOWLEDGE.objects[old_key] = payload_bytes
+    db.documents["doc_1"] = {
+        "id": "doc_1",
+        "profile_id": prof_a,
+        "filename": "file.pdf",
+        "r2_key": old_key,
+        "content_type": "application/pdf",
+        "byte_size": len(payload_bytes),
+        "status": "ready",
+        "version": 1,
+        "active": 1,
+        "error": "",
+        "uploaded_at": "2026-01-01T00:00:00+00:00",
+        "processed_at": "",
+    }
+
+    resp = await handle(
+        FakeRequest(body={"profile_id": prof_b, "reindex": True}),
+        env,
+        "/api/documents/doc_1",
+        "PATCH",
+    )
+
+    assert resp.status == 200
+    body = json.loads(resp.body)
+    doc = body["document"]
+    assert doc["profile_id"] == prof_b
+    new_key = f"knowledge/{prof_b}/doc_1/file.pdf"
+    assert doc["r2_key"] == new_key
+    assert env.KNOWLEDGE.objects[new_key] == payload_bytes
+    assert "job_id" in body
+
+
+@pytest.mark.asyncio
+async def test_patch_document_404_for_missing_document_or_profile():
+    db = FakeD1()
+    env = FakeEnv(db)
+    prof = json.loads(
+        (await handle(FakeRequest(body={"name": "A"}), env, "/api/profiles", "POST")).body
+    )["profile"]["id"]
+    db.documents["doc_1"] = {
+        "id": "doc_1",
+        "profile_id": prof,
+        "filename": "a.pdf",
+        "r2_key": "k/a",
+        "content_type": "application/pdf",
+        "byte_size": 1,
+        "status": "ready",
+        "version": 1,
+        "active": 1,
+        "error": "",
+        "uploaded_at": "2026-01-01T00:00:00+00:00",
+        "processed_at": "",
+    }
+    env.KNOWLEDGE.objects["k/a"] = b"x"
+
+    missing_doc = await handle(
+        FakeRequest(body={"reindex": True}), env, "/api/documents/nope", "PATCH"
+    )
+    assert missing_doc.status == 404
+
+    bad_profile = await handle(
+        FakeRequest(body={"profile_id": "prof_missing"}), env, "/api/documents/doc_1", "PATCH"
+    )
+    assert bad_profile.status == 404
+
+
+@pytest.mark.asyncio
+async def test_patch_document_reindex_only_without_meta_change():
+    db = FakeD1()
+    workflow = FakeWorkflowBinding()
+    env = FakeEnv(db, workflow=workflow)
+    prof = json.loads(
+        (await handle(FakeRequest(body={"name": "A"}), env, "/api/profiles", "POST")).body
+    )["profile"]["id"]
+    key = f"knowledge/{prof}/doc_1/a.pdf"
+    env.KNOWLEDGE.objects[key] = b"data"
+    db.documents["doc_1"] = {
+        "id": "doc_1",
+        "profile_id": prof,
+        "filename": "a.pdf",
+        "r2_key": key,
+        "content_type": "application/pdf",
+        "byte_size": 4,
+        "status": "ready",
+        "version": 3,
+        "active": 1,
+        "error": "",
+        "uploaded_at": "2026-01-01T00:00:00+00:00",
+        "processed_at": "",
+    }
+
+    resp = await handle(
+        FakeRequest(body={"reindex": True}), env, "/api/documents/doc_1", "PATCH"
+    )
+
+    assert resp.status == 200
+    payload = json.loads(resp.body)
+    assert payload["document"]["version"] == 3
+    assert payload["document"]["status"] == "ready"
+    assert "job_id" in payload

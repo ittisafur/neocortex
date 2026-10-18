@@ -1,8 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ListSkeleton } from "@/components/ui/skeleton";
 import {
@@ -32,12 +33,21 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
+type EditDraft = {
+  documentId: string;
+  originalProfileId: string;
+  filename: string;
+  profileId: string;
+  replaceFile: File | null;
+};
+
 export function DocumentsPage() {
   const qc = useQueryClient();
   const [params, setParams] = useSearchParams();
   const profileId = params.get("profile_id") ?? "";
   const [file, setFile] = useState<File | null>(null);
   const [jobId, setJobId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<EditDraft | null>(null);
 
   const setProfileId = (id: string) => {
     const next = new URLSearchParams(params);
@@ -101,6 +111,32 @@ export function DocumentsPage() {
     },
   });
 
+  const patchDocument = useMutation({
+    mutationFn: async (draft: EditDraft) => {
+      const body: Record<string, unknown> = {
+        filename: draft.filename.trim(),
+        profile_id: draft.profileId,
+      };
+      if (draft.replaceFile) {
+        body.content_base64 = await fileToBase64(draft.replaceFile);
+        body.content_type = draft.replaceFile.type || "application/octet-stream";
+      } else {
+        body.reindex = true;
+      }
+      return api<{ ok: boolean; document: KnowledgeDocument; job_id?: string }>(
+        `/api/documents/${draft.documentId}`,
+        { method: "PATCH", body },
+      );
+    },
+    onSuccess: (res, draft) => {
+      if (res.job_id) setJobId(res.job_id);
+      setEditDraft(null);
+      void qc.invalidateQueries({ queryKey: ["documents", draft.originalProfileId] });
+      void qc.invalidateQueries({ queryKey: ["documents", draft.profileId] });
+      if (profileId) void qc.invalidateQueries({ queryKey: ["documents", profileId] });
+    },
+  });
+
   const documents = documentsQuery.data ?? [];
 
   function handleUpload(event: React.FormEvent) {
@@ -108,6 +144,24 @@ export function DocumentsPage() {
     if (!profileId || !file) return;
     upload.mutate(file);
   }
+
+  function startEdit(doc: KnowledgeDocument) {
+    setEditDraft({
+      documentId: doc.id,
+      originalProfileId: doc.profile_id,
+      filename: doc.filename,
+      profileId: doc.profile_id,
+      replaceFile: null,
+    });
+  }
+
+  function handleSaveEdit(event: React.FormEvent) {
+    event.preventDefault();
+    if (!editDraft || !editDraft.filename.trim() || !editDraft.profileId) return;
+    patchDocument.mutate(editDraft);
+  }
+
+  const tableColSpan = 6;
 
   return (
     <div className="space-y-8">
@@ -145,6 +199,11 @@ export function DocumentsPage() {
             {errMessage(documentsQuery.error)}
           </p>
         ) : null}
+        {patchDocument.isError ? (
+          <p className="text-sm text-danger md:col-span-2">
+            {errMessage(patchDocument.error)}
+          </p>
+        ) : null}
         {job ? (
           <p className="font-mono text-xs text-ink/50 md:col-span-2">
             Index job {job.id}: {job.status}
@@ -165,38 +224,115 @@ export function DocumentsPage() {
                 <TableHead>Size</TableHead>
                 <TableHead>Status</TableHead>
                 <TableHead>Uploaded</TableHead>
+                <TableHead className="w-[100px]">Actions</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {!profileId ? (
                 <TableRow>
-                  <TableCell colSpan={5} className="py-8 text-center text-ink/50">
+                  <TableCell colSpan={tableColSpan} className="py-8 text-center text-ink/50">
                     Select a profile to view documents.
                   </TableCell>
                 </TableRow>
               ) : documents.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={5} className="py-8 text-center text-ink/50">
+                  <TableCell colSpan={tableColSpan} className="py-8 text-center text-ink/50">
                     No documents yet.
                   </TableCell>
                 </TableRow>
               ) : (
                 documents.map((doc) => (
-                  <TableRow key={doc.id}>
-                    <TableCell className="font-medium">{doc.filename}</TableCell>
-                    <TableCell className="font-mono text-xs text-ink/60">
-                      {doc.content_type || "—"}
-                    </TableCell>
-                    <TableCell className="font-mono text-xs">
-                      {doc.byte_size?.toLocaleString() ?? "—"} B
-                    </TableCell>
-                    <TableCell>
-                      <Badge variant="outline">{doc.status || "—"}</Badge>
-                    </TableCell>
-                    <TableCell className="font-mono text-xs text-ink/50">
-                      {doc.uploaded_at?.slice(0, 19) || "—"}
-                    </TableCell>
-                  </TableRow>
+                  <Fragment key={doc.id}>
+                    <TableRow>
+                      <TableCell className="font-medium">{doc.filename}</TableCell>
+                      <TableCell className="font-mono text-xs text-ink/60">
+                        {doc.content_type || "—"}
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">
+                        {doc.byte_size?.toLocaleString() ?? "—"} B
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant="outline">{doc.status || "—"}</Badge>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs text-ink/50">
+                        {doc.uploaded_at?.slice(0, 19) || "—"}
+                      </TableCell>
+                      <TableCell>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={Boolean(editDraft && editDraft.documentId !== doc.id)}
+                          onClick={() => startEdit(doc)}
+                        >
+                          Edit
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                    {editDraft?.documentId === doc.id ? (
+                      <TableRow key={`${doc.id}-edit`}>
+                        <TableCell colSpan={tableColSpan} className="bg-panel/80 p-4">
+                          <form onSubmit={handleSaveEdit} className="grid gap-4 md:grid-cols-2">
+                            <div className="space-y-1.5">
+                              <Label htmlFor={`edit-filename-${doc.id}`}>Filename</Label>
+                              <Input
+                                id={`edit-filename-${doc.id}`}
+                                value={editDraft.filename}
+                                onChange={(e) =>
+                                  setEditDraft({ ...editDraft, filename: e.target.value })
+                                }
+                                required
+                              />
+                            </div>
+                            <ProfileSelect
+                              value={editDraft.profileId}
+                              onChange={(id) =>
+                                setEditDraft({ ...editDraft, profileId: id })
+                              }
+                            />
+                            <div className="space-y-1.5 md:col-span-2">
+                              <Label htmlFor={`edit-file-${doc.id}`}>
+                                Replace file (optional)
+                              </Label>
+                              <input
+                                id={`edit-file-${doc.id}`}
+                                type="file"
+                                accept=".pdf,.txt,application/pdf,text/plain"
+                                className="block w-full text-sm text-ink/70 file:mr-3 file:border file:border-line file:bg-panel file:px-3 file:py-1.5 file:text-sm"
+                                onChange={(e) =>
+                                  setEditDraft({
+                                    ...editDraft,
+                                    replaceFile: e.target.files?.[0] ?? null,
+                                  })
+                                }
+                              />
+                            </div>
+                            <div className="flex flex-wrap gap-2 md:col-span-2">
+                              <Button
+                                type="submit"
+                                variant="accent"
+                                disabled={
+                                  patchDocument.isPending ||
+                                  !editDraft.filename.trim() ||
+                                  !editDraft.profileId
+                                }
+                              >
+                                {patchDocument.isPending ? "Saving…" : "Save & re-index"}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                disabled={patchDocument.isPending}
+                                onClick={() => setEditDraft(null)}
+                              >
+                                Cancel
+                              </Button>
+                            </div>
+                          </form>
+                        </TableCell>
+                      </TableRow>
+                    ) : null}
+                  </Fragment>
                 ))
               )}
             </TableBody>

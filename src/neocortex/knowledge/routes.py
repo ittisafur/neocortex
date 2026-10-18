@@ -35,7 +35,7 @@ from neocortex.db.repos.documents import DocumentsRepo
 from neocortex.db.repos.icps import VALID_STATUSES, IcpsRepo
 from neocortex.db.repos.jobs import JobsRepo
 from neocortex.db.repos.profiles import ProfilesRepo
-from neocortex.knowledge.ingestion import document_object_key
+from neocortex.knowledge.ingestion import _read_r2_object_bytes, document_object_key
 
 # Port of `MAX_DOC_BYTES` in `atlas-legacy/src/services/knowledge.ts`.
 MAX_DOC_BYTES = 4 * 1024 * 1024
@@ -45,6 +45,31 @@ def _json_response(body: dict[str, Any], status: int = 200) -> Response:
     return Response(
         json.dumps(body), status=status, headers={"content-type": "application/json"}
     )
+
+
+async def _put_knowledge_object(env: Any, key: str, raw: bytes, content_type: str) -> None:
+    try:
+        await env.KNOWLEDGE.put(key, raw, httpMetadata={"contentType": content_type})
+    except TypeError:
+        await env.KNOWLEDGE.put(key, raw)
+
+
+async def _kickoff_knowledge_index(env: Any, document_id: str) -> str:
+    jobs = JobsRepo(D1(env.DB))
+    job_id = await jobs.create(
+        type="knowledge_index",
+        entity_type="document",
+        entity_id=document_id,
+        payload={"document_id": document_id},
+    )
+    if hasattr(env, "KNOWLEDGE_INDEX_WORKFLOW"):
+        instance = await env.KNOWLEDGE_INDEX_WORKFLOW.create(
+            {"params": {"document_id": document_id}}
+        )
+        instance_id = str(getattr(instance, "id", instance))
+        await jobs.set_workflow_instance(job_id, instance_id)
+        await jobs.update_status(job_id, "running")
+    return job_id
 
 
 async def _read_json_body(request: Any) -> dict[str, Any]:
@@ -122,6 +147,8 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
             return None
         if method == "DELETE":
             return await _handle_delete_document(env, rest)
+        if method == "PATCH":
+            return await _handle_patch_document(request, env, rest)
         return None
 
     if path == "/api/icps" and method == "GET":
@@ -290,38 +317,109 @@ async def _handle_upload_document(request: Any, env: Any, profile_id: str) -> Re
     # this repo to confirm the exact Python call shape against. Flagged
     # for live-deploy verification (same category as the other binding
     # guesses in `neocortex.knowledge.ingestion`).
-    try:
-        await env.KNOWLEDGE.put(final_key, raw, httpMetadata={"contentType": content_type})
-    except TypeError:
-        # Binding may not accept `httpMetadata` as a kwarg in this exact
-        # shape — fall back to the two-positional-arg form rather than
-        # fail the whole upload over a content-type hint.
-        await env.KNOWLEDGE.put(final_key, raw)
+    await _put_knowledge_object(env, final_key, raw, content_type)
 
-    jobs = JobsRepo(D1(env.DB))
-    job_id = await jobs.create(
-        type="knowledge_index",
-        entity_type="document",
-        entity_id=doc["id"],
-        payload={"document_id": doc["id"]},
-    )
-
-    # UNVERIFIED BINDING CALL SHAPE: whether `.create()` takes
-    # `{"params": {...}}` as shown, vs. some other params-passing
-    # convention — `SpikeWorkflow`'s `.create()` (jobs/routes.py) takes no
-    # args at all, so there's no in-repo precedent for a parameterized
-    # Workflow `.create()` call either. Flagged for live-deploy
-    # verification.
-    if hasattr(env, "KNOWLEDGE_INDEX_WORKFLOW"):
-        instance = await env.KNOWLEDGE_INDEX_WORKFLOW.create(
-            {"params": {"document_id": doc["id"]}}
-        )
-        instance_id = str(getattr(instance, "id", instance))
-        await jobs.set_workflow_instance(job_id, instance_id)
-        await jobs.update_status(job_id, "running")
+    job_id = await _kickoff_knowledge_index(env, doc["id"])
 
     refreshed = await documents.get(doc["id"])
     return _json_response({"ok": True, "document": refreshed, "job_id": job_id}, status=201)
+
+
+async def _handle_patch_document(request: Any, env: Any, document_id: str) -> Response:
+    """`PATCH /api/documents/{id}` — edit metadata, move profile, replace bytes."""
+    documents = DocumentsRepo(D1(env.DB))
+    doc = await documents.get(document_id)
+    if doc is None:
+        return _json_response({"ok": False, "error": "not found"}, status=404)
+
+    try:
+        body = await _read_json_body(request)
+    except (ValueError, TypeError):
+        return _json_response({"ok": False, "error": "invalid json body"}, status=400)
+
+    body = body or {}
+    old_profile_id = doc["profile_id"]
+
+    new_filename = body.get("filename") if "filename" in body else doc["filename"]
+    if "filename" in body and not new_filename:
+        return _json_response({"ok": False, "error": "filename must be non-empty"}, status=400)
+
+    target_profile_id = body.get("profile_id") if "profile_id" in body else doc["profile_id"]
+    if target_profile_id != doc["profile_id"]:
+        profiles = ProfilesRepo(D1(env.DB))
+        if await profiles.get(target_profile_id) is None:
+            return _json_response({"ok": False, "error": "profile not found"}, status=404)
+
+    content_base64 = body.get("content_base64")
+    content_changed = content_base64 is not None
+    raw: bytes | None = None
+    content_type = doc["content_type"]
+    byte_size: int | None = None
+
+    if content_changed:
+        try:
+            raw = base64.b64decode(content_base64)
+        except (ValueError, TypeError):
+            return _json_response(
+                {"ok": False, "error": "content_base64 is not valid base64"}, status=400
+            )
+        if len(raw) > MAX_DOC_BYTES:
+            return _json_response(
+                {"ok": False, "error": f"file exceeds {MAX_DOC_BYTES} bytes"}, status=400
+            )
+        content_type = body.get("content_type") or doc["content_type"] or "application/octet-stream"
+        byte_size = len(raw)
+
+    new_r2_key = document_object_key(target_profile_id, document_id, new_filename)
+    r2_key_changed = new_r2_key != doc["r2_key"]
+
+    meta_changed = (
+        new_filename != doc["filename"]
+        or target_profile_id != doc["profile_id"]
+        or content_changed
+        or r2_key_changed
+    )
+
+    if "reindex" in body:
+        do_reindex = bool(body["reindex"])
+    else:
+        do_reindex = content_changed
+
+    if not meta_changed and not do_reindex:
+        return _json_response({"ok": False, "error": "no updates"}, status=400)
+
+    if content_changed:
+        assert raw is not None
+        await _put_knowledge_object(env, new_r2_key, raw, content_type)
+    elif r2_key_changed:
+        obj = await env.KNOWLEDGE.get(doc["r2_key"])
+        if obj is None:
+            return _json_response(
+                {"ok": False, "error": "document missing from storage"}, status=400
+            )
+        existing_bytes = await _read_r2_object_bytes(obj)
+        await _put_knowledge_object(env, new_r2_key, existing_bytes, content_type)
+
+    update_kwargs: dict[str, Any] = {}
+    if new_filename != doc["filename"]:
+        update_kwargs["filename"] = new_filename
+    if target_profile_id != doc["profile_id"]:
+        update_kwargs["profile_id"] = target_profile_id
+    if content_changed:
+        update_kwargs["content_type"] = content_type
+        update_kwargs["byte_size"] = byte_size
+    if r2_key_changed or content_changed:
+        update_kwargs["r2_key"] = new_r2_key
+
+    updated = doc
+    if update_kwargs:
+        updated = await documents.update_meta(document_id, **update_kwargs)
+        assert updated is not None
+
+    response: dict[str, Any] = {"ok": True, "document": updated}
+    if do_reindex:
+        response["job_id"] = await _kickoff_knowledge_index(env, document_id)
+    return _json_response(response)
 
 
 async def _handle_delete_document(env: Any, document_id: str) -> Response:

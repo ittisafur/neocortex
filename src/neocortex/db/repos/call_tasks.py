@@ -100,11 +100,19 @@ class CallTasksRepo:
         room: str | None = None,
         outcome: str | None = None,
         error: str | None = None,
+        phone: str | None = None,
+        lead_name: str | None = None,
+        company_name: str | None = None,
+        company_profile_id: str | None = None,
+        call_opener: str | None = None,
+        messaging_angle: str | None = None,
+        pain_points: list | None = None,
+        qualification_questions: list | None = None,
     ) -> dict[str, Any] | None:
-        """Partial update of status/room/outcome/error (mirrors
-        `updateCallTask`). Returns the refreshed row, or None if missing.
-        Keyword absences keep the existing DB value — callers must not
-        pass `None` intending "clear the field"; pass `""` instead.
+        """Partial update (mirrors `updateCallTask`). Returns the refreshed
+        row, or None if missing. Keyword absences keep the existing DB value
+        — callers must not pass `None` intending "clear the field"; pass
+        `""` instead (lists: pass `[]` to clear).
         """
         existing = await self.get(task_id)
         if existing is None:
@@ -114,18 +122,56 @@ class CallTasksRepo:
             "room": room if room is not None else existing["room"],
             "outcome": outcome if outcome is not None else existing["outcome"],
             "error": error if error is not None else existing["error"],
+            "phone": phone if phone is not None else existing["phone"],
+            "lead_name": lead_name if lead_name is not None else existing["lead_name"],
+            "company_name": (
+                company_name if company_name is not None else existing["company_name"]
+            ),
+            "company_profile_id": (
+                company_profile_id
+                if company_profile_id is not None
+                else existing["company_profile_id"]
+            ),
+            "call_opener": (
+                call_opener if call_opener is not None else existing["call_opener"]
+            ),
+            "messaging_angle": (
+                messaging_angle
+                if messaging_angle is not None
+                else existing["messaging_angle"]
+            ),
+            "pain_points": (
+                pain_points if pain_points is not None else existing["pain_points"]
+            ),
+            "qualification_questions": (
+                qualification_questions
+                if qualification_questions is not None
+                else existing["qualification_questions"]
+            ),
         }
         now = datetime.now(timezone.utc).isoformat()
         await self._db.run(
             """
             UPDATE call_tasks
-            SET status = ?, room = ?, outcome = ?, error = ?, updated_at = ?
+            SET status = ?, room = ?, outcome = ?, error = ?,
+                phone = ?, lead_name = ?, company_name = ?,
+                company_profile_id = ?, call_opener = ?, messaging_angle = ?,
+                pain_points_json = ?, qualification_questions_json = ?,
+                updated_at = ?
             WHERE id = ?
             """,
             patch["status"],
             patch["room"],
             patch["outcome"],
             patch["error"],
+            patch["phone"],
+            patch["lead_name"],
+            patch["company_name"],
+            patch["company_profile_id"],
+            patch["call_opener"],
+            patch["messaging_angle"],
+            json.dumps(patch["pain_points"]),
+            json.dumps(patch["qualification_questions"]),
             now,
             task_id,
         )

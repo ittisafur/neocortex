@@ -66,6 +66,8 @@ from neocortex.voice.phone import to_e164, to_e164_loose
 
 _SESSION_COOKIE = "session"
 _LIVE_ROOM = re.compile(r"^(call-|sandbox-)")
+_CALL_TASK_EDITABLE = frozenset({"queued", "failed"})
+
 _FINAL_OUTCOMES = frozenset(
     {
         "booked",
@@ -654,6 +656,15 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
     if path.startswith("/api/call-tasks/") and method == "POST" and path.endswith("/dial"):
         return await _handle_dial_call_task(env, db, path.split("/")[3] or "")
 
+    if path.startswith("/api/call-tasks/") and method == "PATCH":
+        task_id = _call_task_id_from_path(path)
+        if task_id and "/" not in path[len("/api/call-tasks/") :]:
+            return await _handle_patch_call_task(request, db, task_id)
+
+    if path.startswith("/api/call-tasks/") and method == "POST" and path.endswith("/cancel"):
+        task_id = path.split("/")[3] or ""
+        return await _handle_cancel_call_task(db, task_id)
+
     if path == "/api/call" and method == "POST":
         return await _handle_dispatch_call(request, env)
 
@@ -889,6 +900,12 @@ def _owns(path: str, method: str) -> bool:
         return True
     if path.startswith("/api/call-tasks/") and method == "POST" and path.endswith("/dial"):
         return True
+    if path.startswith("/api/call-tasks/") and method == "POST" and path.endswith("/cancel"):
+        return True
+    if path.startswith("/api/call-tasks/") and method == "PATCH":
+        rest = path[len("/api/call-tasks/") :]
+        if rest and "/" not in rest:
+            return True
     if path == "/api/calls" and method == "GET":
         return True
     if path == "/api/calls/live" and method == "GET":
@@ -912,6 +929,66 @@ def _owns(path: str, method: str) -> bool:
     if path == "/api/sandbox/token" and method == "POST":
         return True
     return False
+
+
+def _call_task_id_from_path(path: str) -> str:
+    return path[len("/api/call-tasks/") :].split("/")[0]
+
+
+async def _handle_patch_call_task(request: Any, db: D1, task_id: str) -> Response:
+    repo = CallTasksRepo(db)
+    task = await repo.get(task_id)
+    if not task:
+        return _fail("not found", 404)
+    if task["status"] not in _CALL_TASK_EDITABLE:
+        return _fail("only queued or failed tasks can be edited")
+    try:
+        body = await _read_json_body(request)
+    except (ValueError, TypeError):
+        return _fail("invalid json body")
+
+    patch: dict[str, Any] = {}
+    if "phone" in body:
+        phone_parsed = to_e164(str(body.get("phone") or ""))
+        if not phone_parsed["ok"]:
+            return _fail(phone_parsed["error"])
+        patch["phone"] = phone_parsed["phone"]
+    if "lead_name" in body:
+        patch["lead_name"] = str(body.get("lead_name") or "")
+    if "company_name" in body:
+        patch["company_name"] = str(body.get("company_name") or "")
+    if "company_profile_id" in body:
+        profile_id = str(body.get("company_profile_id") or "").strip()
+        if not profile_id:
+            return _fail("company_profile_id cannot be empty")
+        profile = await ProfilesRepo(db).get(profile_id)
+        if not profile:
+            return _fail("unknown company profile")
+        patch["company_profile_id"] = profile["id"]
+    if "call_opener" in body:
+        patch["call_opener"] = str(body.get("call_opener") or "")
+    if "messaging_angle" in body:
+        patch["messaging_angle"] = str(body.get("messaging_angle") or "")
+    if "pain_points" in body:
+        raw = body.get("pain_points")
+        patch["pain_points"] = raw if isinstance(raw, list) else []
+    if "qualification_questions" in body:
+        raw = body.get("qualification_questions")
+        patch["qualification_questions"] = raw if isinstance(raw, list) else []
+
+    updated = await repo.update(task_id, **patch)
+    return _json({"task": updated or task})
+
+
+async def _handle_cancel_call_task(db: D1, task_id: str) -> Response:
+    repo = CallTasksRepo(db)
+    task = await repo.get(task_id)
+    if not task:
+        return _fail("not found", 404)
+    if task["status"] not in _CALL_TASK_EDITABLE:
+        return _fail("only queued or failed tasks can be cancelled")
+    updated = await repo.update(task_id, status="cancelled")
+    return _json({"task": updated or task})
 
 
 async def _handle_create_call_task(request: Any, env: Any, db: D1) -> Response:

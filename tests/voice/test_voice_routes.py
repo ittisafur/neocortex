@@ -439,6 +439,65 @@ async def test_list_call_tasks():
 
 
 @pytest.mark.asyncio
+async def test_patch_call_task_queued():
+    env = _Env()
+    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
+    task = await CallTasksRepo(D1(env.DB)).create(
+        phone="+15551234567",
+        company_profile_id=profile["id"],
+        lead_name="Before",
+    )
+    res = await handle(
+        _FakeRequest(
+            body={"lead_name": "After", "messaging_angle": "ROI"},
+            headers=_bearer(env),
+        ),
+        env,
+        f"/api/call-tasks/{task['id']}",
+        "PATCH",
+    )
+    assert res.status == 200
+    body = json.loads(res.body)
+    assert body["task"]["lead_name"] == "After"
+    assert body["task"]["messaging_angle"] == "ROI"
+    assert body["task"]["phone"] == "+15551234567"
+
+
+@pytest.mark.asyncio
+async def test_cancel_call_task():
+    env = _Env()
+    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
+    task = await CallTasksRepo(D1(env.DB)).create(
+        phone="+1555", company_profile_id=profile["id"]
+    )
+    res = await handle(
+        _FakeRequest(headers=_bearer(env)),
+        env,
+        f"/api/call-tasks/{task['id']}/cancel",
+        "POST",
+    )
+    assert res.status == 200
+    assert json.loads(res.body)["task"]["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_patch_call_task_rejects_dialing():
+    env = _Env()
+    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
+    task = await CallTasksRepo(D1(env.DB)).create(
+        phone="+1555", company_profile_id=profile["id"]
+    )
+    await CallTasksRepo(D1(env.DB)).update(task["id"], status="dialing")
+    res = await handle(
+        _FakeRequest(body={"lead_name": "Nope"}, headers=_bearer(env)),
+        env,
+        f"/api/call-tasks/{task['id']}",
+        "PATCH",
+    )
+    assert res.status == 400
+
+
+@pytest.mark.asyncio
 async def test_appointments_errors_texts_recordings():
     env = _Env()
     headers = _bearer(env)

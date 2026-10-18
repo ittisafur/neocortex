@@ -1,9 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
 import { PageHeader } from "@/features/voice/PageHeader";
 import { errMessage } from "@/features/voice/err";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { ListSkeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import type { CallTask } from "@/lib/types";
@@ -13,7 +17,222 @@ function statusVariant(status: string): "accent" | "ok" | "warn" | "danger" | "o
   if (status === "dialing") return "warn";
   if (status === "completed" || status === "booked") return "ok";
   if (status === "failed") return "danger";
+  if (status === "cancelled") return "outline";
   return "outline";
+}
+
+type EditDraft = {
+  phone: string;
+  lead_name: string;
+  company_name: string;
+  call_opener: string;
+  messaging_angle: string;
+};
+
+function TaskCard({
+  task,
+  onDial,
+  dialPending,
+  dialError,
+  dialTaskId,
+}: {
+  task: CallTask;
+  onDial: (id: string) => void;
+  dialPending: boolean;
+  dialError: unknown;
+  dialTaskId: string | undefined;
+}) {
+  const qc = useQueryClient();
+  const [editing, setEditing] = useState(false);
+  const [cancelOpen, setCancelOpen] = useState(false);
+  const [draft, setDraft] = useState<EditDraft>(() => ({
+    phone: task.phone,
+    lead_name: task.lead_name || "",
+    company_name: task.company_name || "",
+    call_opener: task.call_opener || "",
+    messaging_angle: task.messaging_angle || "",
+  }));
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  const patch = useMutation({
+    mutationFn: (body: EditDraft) =>
+      api<{ task: CallTask }>(`/api/call-tasks/${task.id}`, {
+        method: "PATCH",
+        body,
+      }),
+    onSuccess: () => {
+      setSaveError(null);
+      setEditing(false);
+      qc.invalidateQueries({ queryKey: ["call-tasks"] });
+    },
+    onError: (err) => setSaveError(errMessage(err)),
+  });
+
+  const cancelTask = useMutation({
+    mutationFn: () =>
+      api<{ task: CallTask }>(`/api/call-tasks/${task.id}/cancel`, { method: "POST" }),
+    onSuccess: () => {
+      setCancelOpen(false);
+      qc.invalidateQueries({ queryKey: ["call-tasks"] });
+    },
+  });
+
+  const editable = task.status === "queued" || task.status === "failed";
+  const muted = task.status === "cancelled";
+
+  const startEdit = () => {
+    setDraft({
+      phone: task.phone,
+      lead_name: task.lead_name || "",
+      company_name: task.company_name || "",
+      call_opener: task.call_opener || "",
+      messaging_angle: task.messaging_angle || "",
+    });
+    setSaveError(null);
+    setEditing(true);
+  };
+
+  return (
+    <>
+      <Card
+        key={task.id}
+        className={`reveal ${muted ? "opacity-60 border-ink/10" : ""}`}
+      >
+        <CardHeader className="pb-2">
+          <div className="flex items-start justify-between gap-2">
+            <CardTitle className="text-base">
+              {task.lead_name || task.company_name || "Lead"}
+            </CardTitle>
+            <Badge variant={statusVariant(task.status)}>{task.status}</Badge>
+          </div>
+          {!editing ? (
+            <CardDescription className="font-mono">{task.phone}</CardDescription>
+          ) : null}
+        </CardHeader>
+        <CardContent className="space-y-2 text-sm">
+          {editing ? (
+            <form
+              className="space-y-3"
+              onSubmit={(e) => {
+                e.preventDefault();
+                patch.mutate(draft);
+              }}
+            >
+              <div className="space-y-1">
+                <Label htmlFor={`phone-${task.id}`}>Phone</Label>
+                <Input
+                  id={`phone-${task.id}`}
+                  value={draft.phone}
+                  onChange={(ev) => setDraft((d) => ({ ...d, phone: ev.target.value }))}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor={`lead-${task.id}`}>Lead name</Label>
+                <Input
+                  id={`lead-${task.id}`}
+                  value={draft.lead_name}
+                  onChange={(ev) => setDraft((d) => ({ ...d, lead_name: ev.target.value }))}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor={`company-${task.id}`}>Company</Label>
+                <Input
+                  id={`company-${task.id}`}
+                  value={draft.company_name}
+                  onChange={(ev) => setDraft((d) => ({ ...d, company_name: ev.target.value }))}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor={`angle-${task.id}`}>Messaging angle</Label>
+                <Input
+                  id={`angle-${task.id}`}
+                  value={draft.messaging_angle}
+                  onChange={(ev) =>
+                    setDraft((d) => ({ ...d, messaging_angle: ev.target.value }))
+                  }
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor={`opener-${task.id}`}>Call opener</Label>
+                <Input
+                  id={`opener-${task.id}`}
+                  value={draft.call_opener}
+                  onChange={(ev) => setDraft((d) => ({ ...d, call_opener: ev.target.value }))}
+                />
+              </div>
+              {saveError ? <p className="text-xs text-danger">{saveError}</p> : null}
+              <div className="flex flex-wrap gap-2">
+                <Button type="submit" size="sm" variant="accent" disabled={patch.isPending}>
+                  Save
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={patch.isPending}
+                  onClick={() => setEditing(false)}
+                >
+                  Cancel edit
+                </Button>
+              </div>
+            </form>
+          ) : (
+            <>
+              {task.company_name ? <p>{task.company_name}</p> : null}
+              {task.messaging_angle ? (
+                <p className="text-ink/55">Angle: {task.messaging_angle}</p>
+              ) : null}
+              {task.call_opener ? (
+                <p className="font-mono text-xs text-ink/60 line-clamp-3">{task.call_opener}</p>
+              ) : null}
+              {task.room ? (
+                <p className="font-mono text-xs text-ink/40">room {task.room}</p>
+              ) : null}
+              {task.outcome ? <p>Outcome: {task.outcome}</p> : null}
+              {task.error ? <p className="text-danger">{task.error}</p> : null}
+              {editable ? (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="accent"
+                    disabled={dialPending}
+                    onClick={() => onDial(task.id)}
+                  >
+                    Dial now
+                  </Button>
+                  <Button type="button" size="sm" variant="outline" onClick={startEdit}>
+                    Edit
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setCancelOpen(true)}
+                  >
+                    Cancel task
+                  </Button>
+                </div>
+              ) : null}
+              {dialError && dialTaskId === task.id ? (
+                <p className="text-xs text-danger">{errMessage(dialError)}</p>
+              ) : null}
+            </>
+          )}
+        </CardContent>
+      </Card>
+
+      <ConfirmDialog
+        open={cancelOpen}
+        onOpenChange={setCancelOpen}
+        title="Cancel queued call?"
+        description={`Remove ${task.lead_name || task.phone} from the queue. The task stays in history as cancelled.`}
+        confirmLabel="Cancel task"
+        loading={cancelTask.isPending}
+        onConfirm={() => cancelTask.mutate()}
+      />
+    </>
+  );
 }
 
 export function QueuePage() {
@@ -54,45 +273,14 @@ export function QueuePage() {
       <>
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         {(tasks.data || []).map((task) => (
-          <Card key={task.id} className="reveal">
-            <CardHeader className="pb-2">
-              <div className="flex items-start justify-between gap-2">
-                <CardTitle className="text-base">
-                  {task.lead_name || task.company_name || "Lead"}
-                </CardTitle>
-                <Badge variant={statusVariant(task.status)}>{task.status}</Badge>
-              </div>
-              <CardDescription className="font-mono">{task.phone}</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-2 text-sm">
-              {task.company_name ? <p>{task.company_name}</p> : null}
-              {task.messaging_angle ? (
-                <p className="text-ink/55">Angle: {task.messaging_angle}</p>
-              ) : null}
-              {task.call_opener ? (
-                <p className="font-mono text-xs text-ink/60 line-clamp-3">{task.call_opener}</p>
-              ) : null}
-              {task.room ? (
-                <p className="font-mono text-xs text-ink/40">room {task.room}</p>
-              ) : null}
-              {task.outcome ? <p>Outcome: {task.outcome}</p> : null}
-              {task.error ? <p className="text-danger">{task.error}</p> : null}
-              {(task.status === "queued" || task.status === "failed") && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="accent"
-                  disabled={dial.isPending}
-                  onClick={() => dial.mutate(task.id)}
-                >
-                  Dial now
-                </Button>
-              )}
-              {dial.isError && dial.variables === task.id ? (
-                <p className="text-xs text-danger">{errMessage(dial.error)}</p>
-              ) : null}
-            </CardContent>
-          </Card>
+          <TaskCard
+            key={task.id}
+            task={task}
+            onDial={(id) => dial.mutate(id)}
+            dialPending={dial.isPending}
+            dialError={dial.isError ? dial.error : null}
+            dialTaskId={dial.variables}
+          />
         ))}
       </div>
 
