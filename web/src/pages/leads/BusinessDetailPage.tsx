@@ -4,18 +4,8 @@ import { useParams, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { DetailGridSkeleton, Skeleton } from "@/components/ui/skeleton";
-
-function PageHeaderSkeleton() {
-  return (
-    <div className="space-y-3">
-      <Skeleton className="h-3 w-24" />
-      <Skeleton className="h-8 w-64" />
-      <Skeleton className="h-4 w-48" />
-    </div>
-  );
-}
 import { api } from "@/lib/api";
-import type { Business, Job } from "@/lib/types";
+import type { Business, Job, Profile } from "@/lib/types";
 import { PageHeader } from "@/features/leads/PageHeader";
 import { JobStatusBanner } from "@/features/leads/JobStatusBanner";
 import type {
@@ -26,6 +16,16 @@ import type {
   ResearchDto,
   SourceDto,
 } from "@/features/leads/types";
+
+function PageHeaderSkeleton() {
+  return (
+    <div className="space-y-3">
+      <Skeleton className="h-3 w-24" />
+      <Skeleton className="h-8 w-64" />
+      <Skeleton className="h-4 w-48" />
+    </div>
+  );
+}
 
 function isTerminal(status?: string) {
   const s = (status || "").toLowerCase();
@@ -63,6 +63,21 @@ export function BusinessDetailPage() {
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [jobSeed, setJobSeed] = useState<Job | null>(null);
   const [jobLabel, setJobLabel] = useState("Job");
+  const [profileId, setProfileId] = useState("");
+
+  const profiles = useQuery({
+    queryKey: ["profiles"],
+    queryFn: async () => {
+      const res = await api.get<{ ok: boolean; profiles: Profile[] }>("/api/profiles");
+      return res.profiles ?? [];
+    },
+  });
+
+  useEffect(() => {
+    if (profileId) return;
+    const first = profiles.data?.[0]?.id;
+    if (first) setProfileId(first);
+  }, [profiles.data, profileId]);
 
   const detail = useQuery({
     queryKey: ["business-detail", id],
@@ -239,9 +254,13 @@ export function BusinessDetailPage() {
   const explanation = score?.explanation ?? [];
 
   function handoff() {
+    if (!profileId) {
+      setActionError("Select a knowledge profile for voice handoff.");
+      return;
+    }
     handoffMutation.mutate({
       campaign_id: campaignId,
-      company_profile_id: "",
+      company_profile_id: profileId,
       phone: business.phone || "",
       lead_name: business.name,
       company_name: business.name,
@@ -319,10 +338,26 @@ export function BusinessDetailPage() {
             >
               {busy === "dossier" ? "Generating…" : "Dossier"}
             </Button>
+            <select
+              aria-label="Knowledge profile for handoff"
+              className="h-9 border border-line bg-panel px-2 text-sm text-ink"
+              value={profileId}
+              disabled={profiles.isPending || actionPending}
+              onChange={(e) => setProfileId(e.target.value)}
+            >
+              <option value="" disabled>
+                Voice profile…
+              </option>
+              {(profiles.data || []).map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
             <Button
               type="button"
               variant="outline"
-              disabled={actionPending}
+              disabled={actionPending || !profileId}
               onClick={() => handoff()}
             >
               {busy === "handoff" ? "Handing off…" : "Handoff to voice"}
@@ -330,6 +365,16 @@ export function BusinessDetailPage() {
           </>
         }
       />
+
+      {handoffMutation.isSuccess ? (
+        <p className="text-sm text-ok">
+          Queued for voice — open{" "}
+          <a href="/voice/queue" className="underline decoration-line underline-offset-2">
+            Voice queue
+          </a>
+          .
+        </p>
+      ) : null}
 
       {actionError ? <p className="text-sm text-danger">{actionError}</p> : null}
 

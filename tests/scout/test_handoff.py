@@ -150,6 +150,21 @@ async def test_handoff_rejects_missing_company_profile():
 
 
 @pytest.mark.asyncio
+async def test_handoff_falls_back_to_first_knowledge_profile():
+    conn = _conn_with_voice()
+    env = _FakeEnv(conn, company_profile_id="")
+    db = D1(env.DB)
+    from neocortex.db.repos.profiles import ProfilesRepo
+
+    profile = await ProfilesRepo(db).create(name="Default Co")
+    biz = await BusinessesRepo(db).create(name="Lead Co", phone="+15551111")
+
+    result = await handoff_to_voice(env, business_id=biz["id"])
+
+    assert result["ok"] is True
+    assert result["call_task"]["company_profile_id"] == profile["id"]
+
+@pytest.mark.asyncio
 async def test_post_handoff_route_creates_task():
     conn = _conn_with_voice()
     env = _FakeEnv(conn)
