@@ -172,6 +172,20 @@ class _FakeDB:
         if normalized.startswith("SELECT C.ID, C.TEXT, C.DOCUMENT_ID"):
             return _FakeResult(results=[])  # no chunks in these tests
 
+        if normalized.startswith("SELECT CREDITS_USED, ESTIMATED_COST_USD"):
+            provider, created_at_like = params
+            prefix = str(created_at_like).rstrip("%")
+            rows = [
+                {
+                    "credits_used": row["credits_used"],
+                    "estimated_cost_usd": row["estimated_cost_usd"],
+                }
+                for row in self.usage_rows
+                if row["provider"] == provider
+                and str(row["created_at"]).startswith(prefix)
+            ]
+            return _FakeResult(results=rows)
+
         if normalized.startswith("INSERT INTO ICPS"):
             icp_id, profile_id, version, title, prompt, icp_json, created_at, updated_at = params
             self.icps[icp_id] = {
@@ -334,9 +348,14 @@ async def test_generate_icp_raises_when_both_attempts_fail():
     with pytest.raises(ValueError, match="ICP generation failed after repair"):
         await generate_icp(env, profile_id=profile_id, prompt="x")
 
-    # Never persisted and never recorded usage on total failure.
+    # Never persisted; usage is still recorded for each live completion
+    # (tokens spent even when JSON parse fails).
     assert db.icps == {}
-    assert db.usage_rows == []
+    assert len(db.usage_rows) == 2
+    assert {r["operation"] for r in db.usage_rows} == {
+        "icp_generation",
+        "icp_generation_repair",
+    }
 
 
 @pytest.mark.asyncio

@@ -14,7 +14,7 @@ Replaces Scout (`lead-gen`), Atlas (`atlas-legacy`), and the Sales Agent Worker 
 | Cache | KV (`scout-legacy-cache`) |
 | Files | R2 (`neocortex-knowledge`) |
 | Vectors | Vectorize (`neocortex-index`, 1024-d cosine) |
-| AI | Workers AI + free/cheap LLM router |
+| AI | OpenRouter (chat) + Workers AI (embeddings / fallback) |
 | SPA | React 19 + Vite + Tailwind (Phase 4 dashboard in `web/`) |
 | Voice | LiveKit Cloud agent in `voice/` (`WORKER_URL` → this Worker) |
 
@@ -77,7 +77,7 @@ verify → deploy → smoke). Repo secrets required: `CLOUDFLARE_API_TOKEN`,
 - **0a** Repo + D1 + scaffold — done
 - **0** Workers + Workflows + cron-via-schedules spike — done
 - **0b** Auth (PBKDF2 sessions, cookie-based) — done
-- **0d** LLM router + budget ledger — done (routing table only; no live provider calls wired yet)
+- **0d** LLM router + budget ledger — done; live OpenRouter chat via `OPENROUTER_API_KEY` (Workers AI fallback; embeddings stay Workers AI)
 - Later: Atlas, Scout, voice, UI, data migration, cutover
 
 ## Current endpoints

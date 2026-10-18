@@ -1,17 +1,11 @@
-"""ICP (Ideal Customer Profile) generation via the Workers AI binding tier
-of the LLM router.
+"""ICP (Ideal Customer Profile) generation via the LLM router.
 
 Ported from `generateIcp`/`extractJson`/`SYSTEM` in
 `atlas-legacy/src/services/icp.ts` and `profileToContext` in
 `atlas-legacy/src/db/profiles.ts`.
 
-SCOPE: only the `workers-ai` tier of `route("icp_generation")` is callable
-here (native `env.AI.run()` binding — no outbound HTTP, no API keys). The
-other two tiers in the fallback chain (`openrouter`, `deepseek`) need
-outbound HTTP via `js.fetch` (never `httpx`, which is dev-only and doesn't
-run inside this Pyodide Worker) — seeing the TODO marker below is
-intentional, not an oversight; wiring those tiers is a separate, later
-piece of work once real API keys exist.
+Live calls go through `neocortex.llm.complete.chat_complete` (OpenRouter
+first when `OPENROUTER_API_KEY` is set, then Workers AI).
 """
 
 from __future__ import annotations
@@ -20,12 +14,11 @@ import json
 import re
 from typing import Any
 
-from neocortex.db.d1 import D1, _to_py
+from neocortex.db.d1 import D1
 from neocortex.db.repos.icps import IcpsRepo
 from neocortex.db.repos.profiles import ProfilesRepo
 from neocortex.knowledge.search import NO_COMPANY_INFO, search_knowledge
-from neocortex.llm.budget import record_usage
-from neocortex.llm.router import route
+from neocortex.llm.complete import chat_complete
 
 # Verbatim port of `SYSTEM` in icp.ts.
 SYSTEM = """You are Neocortex Atlas, an ICP (Ideal Customer Profile) architect.
@@ -122,47 +115,10 @@ def profile_to_context(profile: dict) -> str:
     return "\n".join(lines)
 
 
-def _extract_message_text(result: Any) -> str:
-    """Mirror the TS code's `response.choices?.[0]?.message?.content ||
-    response.response || ""`, tolerant of a Pyodide JsProxy result.
-
-    GUESSED CALL SHAPE (unverified against a real deploy — flagged for the
-    integrator): `env.AI.run(model, {"messages": [...], "max_tokens": ...})`
-    returning an object/dict with either `.response` (plain string) or
-    `.choices[0].message.content` (OpenAI-style chat completion shape).
-    """
-    result = _to_py(result)
-    if isinstance(result, dict):
-        choices = result.get("choices")
-        if choices:
-            first = choices[0]
-            message = first.get("message") if isinstance(first, dict) else getattr(first, "message", None)
-            content = message.get("content") if isinstance(message, dict) else getattr(message, "content", None)
-            if content:
-                return str(content)
-        return str(result.get("response") or "")
-
-    choices = getattr(result, "choices", None)
-    if choices:
-        first = choices[0]
-        message = getattr(first, "message", None)
-        content = getattr(message, "content", None)
-        if content:
-            return str(content)
-    return str(getattr(result, "response", "") or "")
-
-
-async def _run_workers_ai(env: Any, model: str, messages: list[dict]) -> str:
-    result = await env.AI.run(
-        model, {"messages": messages, "max_tokens": _MAX_TOKENS}
-    )
-    return _extract_message_text(result)
-
-
 async def generate_icp(env: Any, *, profile_id: str, prompt: str, title: str = "") -> dict:
     """Orchestrates ICP generation: build context from the profile + a
-    knowledge search, call Workers AI (with one repair pass on a bad/odd
-    first response), record usage, and persist via `IcpsRepo.create`.
+    knowledge search, call the LLM router (with one repair pass on a
+    bad/odd first response), and persist via `IcpsRepo.create`.
 
     Raises `ValueError("profile not found")` if `profile_id` doesn't exist
     (callers turn this into a 404), or `ValueError("ICP generation failed
@@ -178,19 +134,6 @@ async def generate_icp(env: Any, *, profile_id: str, prompt: str, title: str = "
     if kb["snippets"] != NO_COMPANY_INFO:
         context += f"\n\nKnowledge snippets:\n{kb['snippets']}"
 
-    plans = [plan for plan in route("icp_generation") if plan.provider == "workers-ai"]
-    if not plans:
-        raise ValueError(
-            "no bindable (workers-ai) tier available for icp_generation — "
-            "the other tiers (openrouter/deepseek) need outbound HTTP, "
-            "which this deployment doesn't support yet"
-        )
-    plan = plans[0]
-
-    # TODO(llm-http-tiers): openrouter/deepseek/gemini chat completions need
-    # outbound HTTP via js.fetch, not httpx (httpx is dev-only, won't run in
-    # this Pyodide Worker) — implement when wiring real API keys.
-
     user_message = (
         f"Company context:\n{context}\n\nOperator prompt:\n{prompt}\n\n"
         "Generate the ICP JSON now."
@@ -201,9 +144,15 @@ async def generate_icp(env: Any, *, profile_id: str, prompt: str, title: str = "
     ]
 
     try:
-        raw = await _run_workers_ai(env, plan.model, messages)
+        raw, _plan = await chat_complete(
+            env,
+            task="icp_generation",
+            messages=messages,
+            max_tokens=_MAX_TOKENS,
+            operation="icp_generation",
+        )
     except Exception as exc:
-        raise ValueError(f"Workers AI call failed for icp_generation: {exc}") from exc
+        raise ValueError(f"LLM call failed for icp_generation: {exc}") from exc
 
     parsed: dict | None = None
     first_error: Exception | None = None
@@ -226,7 +175,13 @@ async def generate_icp(env: Any, *, profile_id: str, prompt: str, title: str = "
             },
         ]
         try:
-            repaired_raw = await _run_workers_ai(env, plan.model, repair_messages)
+            repaired_raw, _ = await chat_complete(
+                env,
+                task="icp_generation",
+                messages=repair_messages,
+                max_tokens=_MAX_TOKENS,
+                operation="icp_generation_repair",
+            )
             candidate = extract_json(repaired_raw)
             if not _shape_ok(candidate):
                 raise ValueError(
@@ -235,8 +190,6 @@ async def generate_icp(env: Any, *, profile_id: str, prompt: str, title: str = "
             parsed = candidate
         except (ValueError, TypeError) as exc:
             raise ValueError(f"ICP generation failed after repair: {exc}") from exc
-
-    await record_usage(D1(env.DB), provider="workers-ai", operation="icp_generation", credits=1.0)
 
     title = title.strip()
     if not title:

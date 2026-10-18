@@ -14,16 +14,16 @@ def test_analysis_default_chain_order_and_content():
     assert [plan.tier for plan in chain] == [Tier.NONE, Tier.FREE, Tier.FREE, Tier.CHEAP]
     assert [plan.provider for plan in chain] == [
         "rules",
-        "workers-ai",
         "openrouter",
+        "workers-ai",
         "deepseek",
     ]
 
-    rules, workers_ai, openrouter, deepseek = chain
+    rules, openrouter, workers_ai, deepseek = chain
     assert rules.model == "deterministic-scoring"
     assert rules.daily_cap_credits is None
-    assert workers_ai.model == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
     assert openrouter.model.endswith(":free")
+    assert workers_ai.model == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
     assert deepseek.model == "deepseek-chat"
 
 
@@ -31,7 +31,7 @@ def test_analysis_quality_floor_free_drops_rules_tier():
     chain = route("analysis", quality_floor=Tier.FREE)
 
     assert all(plan.tier is not Tier.NONE for plan in chain)
-    assert [plan.provider for plan in chain] == ["workers-ai", "openrouter", "deepseek"]
+    assert [plan.provider for plan in chain] == ["openrouter", "workers-ai", "deepseek"]
 
 
 def test_analysis_quality_floor_cheap_keeps_only_cheap_tier():

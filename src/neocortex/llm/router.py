@@ -76,27 +76,30 @@ _REGISTRY: dict[str, tuple[ProviderPlan, ...]] = {
     "embedding": (
         _WORKERS_AI_EMBEDDING,
     ),
+    # Text tasks prefer OpenRouter when OPENROUTER_API_KEY is set
+    # (`neocortex.llm.complete` skips it cleanly when the key is absent and
+    # falls through to Workers AI). Embeddings stay Workers AI only.
     "classification": (
         _RULES,
-        _WORKERS_AI_SMALL,
         _OPENROUTER_FREE,
+        _WORKERS_AI_SMALL,
         _DEEPSEEK_CHEAP,
     ),
     "analysis": (
         _RULES,
-        _WORKERS_AI_LARGE,
         _OPENROUTER_FREE,
+        _WORKERS_AI_LARGE,
         _DEEPSEEK_CHEAP,
     ),
     "dossier": (
-        _WORKERS_AI_LARGE,
         _OPENROUTER_FREE,
+        _WORKERS_AI_LARGE,
         _GEMINI_FLASH_CHEAP,
         _DEEPSEEK_CHEAP,
     ),
     "icp_generation": (
-        _WORKERS_AI_LARGE,
         _OPENROUTER_FREE,
+        _WORKERS_AI_LARGE,
         _DEEPSEEK_CHEAP,
     ),
 }

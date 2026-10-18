@@ -1,4 +1,4 @@
-"""Lead dossier generation via Workers AI.
+"""Lead dossier generation via the LLM router.
 
 Ported from `DossierService.runGenerate` in
 `scout-legacy/apps/api/src/services/dossier.ts`.
@@ -6,6 +6,8 @@ Ported from `DossierService.runGenerate` in
 ICP preference: load live ICP via `campaigns.atlas_icp_id` → `icps` table
 when present; fall back to `campaigns.atlas_icp_json` snapshot. Always
 persist both `icp_id` and `icp_snapshot_json` for audit.
+
+Live calls: OpenRouter → Workers AI (`neocortex.llm.complete.chat_complete`).
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from neocortex.db.d1 import D1, _to_py
+from neocortex.db.d1 import D1
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.db.repos.contacts import ContactsRepo
@@ -23,7 +25,7 @@ from neocortex.db.repos.lead_scores import LeadScoresRepo
 from neocortex.db.repos.opportunities import OpportunitiesRepo
 from neocortex.db.repos.pain_points import PainPointsRepo
 from neocortex.knowledge.icp_generation import extract_json
-from neocortex.llm.router import route
+from neocortex.llm.complete import chat_complete
 
 _MAX_TOKENS = 800
 _DOSSIER_SYSTEM = (
@@ -31,38 +33,6 @@ _DOSSIER_SYSTEM = (
     "{ angle, call_opener, email_snippet, talk_track: string[] }. "
     "Keep call_opener under 40 words. email_snippet under 80 words. talk_track 3-5 bullets."
 )
-
-
-def _extract_message_text(result: Any) -> str:
-    result = _to_py(result)
-    if isinstance(result, dict):
-        choices = result.get("choices")
-        if choices:
-            first = choices[0]
-            message = (
-                first.get("message") if isinstance(first, dict) else getattr(first, "message", None)
-            )
-            content = (
-                message.get("content")
-                if isinstance(message, dict)
-                else getattr(message, "content", None)
-            )
-            if content:
-                return str(content)
-        return str(result.get("response") or "")
-    choices = getattr(result, "choices", None)
-    if choices:
-        first = choices[0]
-        message = getattr(first, "message", None)
-        content = getattr(message, "content", None)
-        if content:
-            return str(content)
-    return str(getattr(result, "response", "") or "")
-
-
-async def _run_workers_ai(env: Any, model: str, messages: list[dict]) -> str:
-    result = await env.AI.run(model, {"messages": messages, "max_tokens": _MAX_TOKENS})
-    return _extract_message_text(result)
 
 
 async def _resolve_icp(
@@ -174,11 +144,6 @@ async def run_generate_dossier(
         else None
     )
 
-    plans = [p for p in route("dossier") if p.provider == "workers-ai"]
-    if not plans:
-        raise ValueError("no workers-ai tier available for dossier")
-    model = plans[0].model
-
     user_prompt = json.dumps(
         {
             "business": {
@@ -207,16 +172,18 @@ async def run_generate_dossier(
     )
 
     try:
-        raw = await _run_workers_ai(
+        raw, _ = await chat_complete(
             env,
-            model,
-            [
+            task="dossier",
+            messages=[
                 {"role": "system", "content": _DOSSIER_SYSTEM},
                 {"role": "user", "content": user_prompt},
             ],
+            max_tokens=_MAX_TOKENS,
+            operation="dossier",
         )
     except Exception as exc:
-        raise ValueError(f"Workers AI call failed for dossier: {exc}") from exc
+        raise ValueError(f"LLM call failed for dossier: {exc}") from exc
 
     try:
         parsed = extract_json(raw)
