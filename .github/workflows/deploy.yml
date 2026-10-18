@@ -66,7 +66,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Production smoke
         env:
-          BASE_URL: https://neocortex.ittisafur.com
+          # Not https://neocortex.ittisafur.com: that custom domain inherits
+          # the ittisafur.com zone's security_level (medium), which
+          # managed-challenges GitHub Actions runner IPs (datacenter traffic)
+          # with a 403 "Just a moment..." page -- confirmed live. The
+          # workers.dev subdomain bypasses the zone's WAF/bot heuristics
+          # entirely and is what CI should always test against. Browsers
+          # hitting neocortex.ittisafur.com are unaffected.
+          BASE_URL: https://neocortex.ittiworker.workers.dev
           # Matches the `wrangler secret put SEED_ADMIN_EMAIL/PASSWORD`
           # values already set on the production Worker. Lets the smoke
           # script exercise seed -> login -> me -> logout for real instead

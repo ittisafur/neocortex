@@ -18,7 +18,7 @@ Replaces Scout (`lead-gen`), Atlas (`atlas-legacy`), and the Sales Agent Worker 
 | SPA | React + Vite (placeholder today, real build in Phase 4) |
 | Voice | LiveKit Cloud agent (separate deploy, not yet ported) |
 
-Production: `https://neocortex.ittisafur.com` (DNS not cut over yet — live today at `https://neocortex.ittiworker.workers.dev`).
+Production: `https://neocortex.ittisafur.com` — also reachable at `https://neocortex.ittiworker.workers.dev` (same single Worker; CI/smoke always target the `workers.dev` URL, since the custom domain inherits the `ittisafur.com` zone's bot/WAF settings and managed-challenges datacenter IPs like GitHub Actions runners).
 
 ### Why not FastAPI/ASGI?
 

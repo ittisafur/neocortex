@@ -10,6 +10,7 @@
   "vars": {
     "ENVIRONMENT": "production"
   },
+  "workers_dev": true,
   "routes": [
     {
       "pattern": "neocortex.ittisafur.com",
