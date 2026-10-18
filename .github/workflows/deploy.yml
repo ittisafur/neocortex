@@ -27,12 +27,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.4
+
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
 
       - name: Install Node deps (wrangler)
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Install Python deps
         run: uv sync --group dev
@@ -42,13 +46,20 @@ jobs:
       # `pywrangler dev`/`pywrangler deploy` run that sync step first. Do
       # not swap this back to cloudflare/wrangler-action's generic `command:`
       # string, or production will deploy with an empty/stale python_modules/.
+      #
+      # There is exactly one Worker (`neocortex`, serving neocortex.ittisafur.com
+      # via wrangler.jsonc's top-level `routes`) — no wrangler environments.
+      # Do not add `--env production` back; an earlier version of this
+      # workflow did, which silently created a *second*, orphaned Worker
+      # (`neocortex-production`) sharing the same D1/KV/R2 bindings. Deleted
+      # 2026-10-18.
       - name: Apply D1 migrations + deploy (pywrangler)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           uv run pywrangler d1 migrations apply neocortex-db --remote
-          uv run pywrangler deploy --env production
+          uv run pywrangler deploy
 
   smoke:
     needs: deploy
@@ -57,9 +68,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Production smoke
         env:
-          # TODO: switch to https://neocortex.ittisafur.com once the custom
-          # domain DNS is cut over — workers.dev is the only live route today.
-          BASE_URL: https://neocortex.ittiworker.workers.dev
+          BASE_URL: https://neocortex.ittisafur.com
           # Matches the `wrangler secret put SEED_ADMIN_EMAIL/PASSWORD`
           # values already set on the production Worker. Lets the smoke
           # script exercise seed -> login -> me -> logout for real instead

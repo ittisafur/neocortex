@@ -8,8 +8,14 @@
     "cpu_ms": 300000
   },
   "vars": {
-    "ENVIRONMENT": "development"
+    "ENVIRONMENT": "production"
   },
+  "routes": [
+    {
+      "pattern": "neocortex.ittisafur.com",
+      "custom_domain": true
+    }
+  ],
   "d1_databases": [
     {
       "binding": "DB",
@@ -64,18 +70,5 @@
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1
-  },
-  "env": {
-    "production": {
-      "vars": {
-        "ENVIRONMENT": "production"
-      },
-      "routes": [
-        {
-          "pattern": "neocortex.ittisafur.com",
-          "custom_domain": true
-        }
-      ]
-    }
   }
 }
