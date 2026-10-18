@@ -325,14 +325,15 @@ class AgentSourceTests(unittest.TestCase):
         self.assertNotIn("status_file", source)
         self.assertIn("agent.speak_text(opening, allow_interruptions=False)", source)
         self.assertNotIn("agent.speak_text(opening, allow_interruptions=True)", source)
-        self.assertIn("opening_in_progress", source)
+        self.assertNotIn("opening_in_progress", source)
         self.assertIn("gemini-3.8-flash", source)
+        self.assertIn("Lead heard:", source)
         user_state_block = source[
             source.index("def _on_user_state") : source.index("def _on_agent_state")
         ]
         self.assertIn("Lead speaking", user_state_block)
-        self.assertIn("asyncio.create_task(_interrupt_speech())", user_state_block)
-        self.assertIn("if not opening_in_progress:", user_state_block)
+        self.assertNotIn("asyncio.create_task(_interrupt_speech())", user_state_block)
+        self.assertNotIn("_mute_lead(session, False)", source)
         self.assertIn("set_audio_enabled", source)
         self.assertIn("_mute_lead", source)
         self.assertIn("_attach_recorder", source)
