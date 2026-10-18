@@ -12,6 +12,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { ListSkeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import type { CallLog } from "@/lib/types";
 
@@ -72,9 +73,11 @@ export function CallsPage() {
         />
       </div>
 
-      {calls.isLoading ? <p className="text-sm text-ink/50">Loading calls…</p> : null}
       {calls.isError ? <p className="text-sm text-danger">{errMessage(calls.error)}</p> : null}
 
+      {calls.isPending ? (
+        <ListSkeleton rows={8} />
+      ) : (
       <div className="border border-line bg-panel/95">
         <Table>
           <TableHeader>
@@ -113,10 +116,11 @@ export function CallsPage() {
             ))}
           </TableBody>
         </Table>
-        {!calls.isLoading && !rows.length ? (
+        {!rows.length ? (
           <p className="p-4 text-sm text-ink/50">No calls yet.</p>
         ) : null}
       </div>
+      )}
     </div>
   );
 }

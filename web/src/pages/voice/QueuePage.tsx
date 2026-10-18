@@ -4,6 +4,7 @@ import { errMessage } from "@/features/voice/err";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { ListSkeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import type { CallTask } from "@/lib/types";
 
@@ -43,11 +44,14 @@ export function QueuePage() {
         description="Scout handoffs and queued outbound tasks. Dial uses session auth (POST /api/call-tasks/:id/dial)."
       />
 
-      {tasks.isLoading ? <p className="text-sm text-ink/50">Loading queue…</p> : null}
       {tasks.isError ? (
         <p className="text-sm text-danger">{errMessage(tasks.error)}</p>
       ) : null}
 
+      {tasks.isPending ? (
+        <ListSkeleton rows={6} />
+      ) : (
+      <>
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         {(tasks.data || []).map((task) => (
           <Card key={task.id} className="reveal">
@@ -92,11 +96,13 @@ export function QueuePage() {
         ))}
       </div>
 
-      {!tasks.isLoading && !(tasks.data || []).length ? (
+      {!(tasks.data || []).length ? (
         <p className="text-sm text-ink/50">
           No call tasks yet. Scout voice handoffs land here via machine Bearer POST /api/call-tasks.
         </p>
       ) : null}
+      </>
+      )}
     </div>
   );
 }

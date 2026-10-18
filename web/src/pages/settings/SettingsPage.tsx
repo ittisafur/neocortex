@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { PanelSkeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 
 type VoiceSettings = {
@@ -113,9 +114,15 @@ export function SettingsPage() {
         description="GET/POST /api/settings — persona, voice, market, VAD. Session cookie auth."
       />
 
-      {settings.isLoading ? <p className="text-sm text-ink/50">Loading settings…</p> : null}
       {settings.isError ? (
         <p className="text-sm text-danger">{errMessage(settings.error)}</p>
+      ) : null}
+
+      {settings.isPending ? (
+        <div className="grid gap-4 lg:grid-cols-[1fr_280px]">
+          <PanelSkeleton lines={10} />
+          <PanelSkeleton lines={4} />
+        </div>
       ) : null}
 
       {current ? (

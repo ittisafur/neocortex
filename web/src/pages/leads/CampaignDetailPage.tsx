@@ -1,6 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
+import {
+  DetailGridSkeleton,
+  ListSkeleton,
+  PanelSkeleton,
+} from "@/components/ui/skeleton";
 import {
   Table,
   TableBody,
@@ -16,92 +22,125 @@ import { StatTile } from "@/features/leads/StatTile";
 import { JobStatusBanner } from "@/features/leads/JobStatusBanner";
 import type { CampaignStatsDto } from "@/features/leads/types";
 
+function jobTerminal(status: string | undefined): boolean {
+  const s = (status || "").toLowerCase();
+  return s === "completed" || s === "failed";
+}
+
+function errText(err: unknown, fallback: string): string {
+  return err instanceof Error ? err.message : fallback;
+}
+
 export function CampaignDetailPage() {
   const { id } = useParams<{ id: string }>();
-  const [campaign, setCampaign] = useState<Campaign | null>(null);
-  const [stats, setStats] = useState<CampaignStatsDto | null>(null);
-  const [businesses, setBusinesses] = useState<Business[]>([]);
-  const [job, setJob] = useState<Job | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  const qc = useQueryClient();
+  const [trackedJob, setTrackedJob] = useState<Job | null>(null);
 
-  const load = useCallback(async () => {
-    if (!id) return;
-    const detail = await api.get<{
-      ok: boolean;
-      campaign: Campaign;
-      stats: CampaignStatsDto;
-    }>(`/api/campaigns/${id}`);
-    setCampaign(detail.campaign);
-    setStats(detail.stats);
-    const list = await api.get<{ ok: boolean; items: Business[]; total: number }>(
-      `/api/businesses?campaign_id=${encodeURIComponent(id)}&limit=100`,
-    );
-    setBusinesses(list.items ?? []);
-  }, [id]);
+  const campaignDetail = useQuery({
+    queryKey: ["campaign", id],
+    enabled: Boolean(id),
+    queryFn: async () => {
+      const detail = await api.get<{
+        ok: boolean;
+        campaign: Campaign;
+        stats: CampaignStatsDto;
+      }>(`/api/campaigns/${id}`);
+      return { campaign: detail.campaign, stats: detail.stats };
+    },
+  });
 
-  useEffect(() => {
-    void load().catch((err: unknown) =>
-      setError(err instanceof Error ? err.message : "Failed to load campaign"),
-    );
-  }, [load]);
-
-  useEffect(() => {
-    if (!job) return;
-    const status = (job.status || "").toLowerCase();
-    if (status === "completed" || status === "failed") return;
-    const timer = setInterval(() => {
-      void api
-        .get<{ ok: boolean; job: Job }>(`/api/jobs/${job.id}`)
-        .then(async (res) => {
-          setJob(res.job);
-          const next = (res.job.status || "").toLowerCase();
-          if (next === "completed" || next === "failed") {
-            await load();
-          }
-        })
-        .catch(() => undefined);
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [job, load]);
-
-  async function runDiscover() {
-    if (!id) return;
-    setBusy("discover");
-    setError(null);
-    try {
-      const res = await api.post<{ ok: boolean; job: Job }>(
-        `/api/campaigns/${id}/discover`,
-        {},
+  const businesses = useQuery({
+    queryKey: ["businesses", { campaignId: id }],
+    enabled: Boolean(id),
+    queryFn: async () => {
+      const list = await api.get<{ ok: boolean; items: Business[]; total: number }>(
+        `/api/businesses?campaign_id=${encodeURIComponent(id!)}&limit=100`,
       );
-      setJob(res.job);
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Discover failed");
-    } finally {
-      setBusy(null);
+      return list.items ?? [];
+    },
+  });
+
+  const trackedStatus = trackedJob?.status;
+  const jobPoll = useQuery({
+    queryKey: ["job", trackedJob?.id],
+    enabled: Boolean(trackedJob?.id && !jobTerminal(trackedStatus)),
+    queryFn: async () => {
+      const res = await api.get<{ ok: boolean; job: Job }>(`/api/jobs/${trackedJob!.id}`);
+      return res.job;
+    },
+    refetchInterval: (query) => {
+      const status = query.state.data?.status;
+      return jobTerminal(status) ? false : 1500;
+    },
+  });
+
+  const job = jobPoll.data ?? trackedJob;
+
+  useEffect(() => {
+    if (!jobPoll.data || !id) return;
+    if (jobTerminal(jobPoll.data.status)) {
+      void qc.invalidateQueries({ queryKey: ["campaign", id] });
+      void qc.invalidateQueries({ queryKey: ["businesses", { campaignId: id }] });
     }
+  }, [jobPoll.data, id, qc]);
+
+  const discover = useMutation({
+    mutationFn: () =>
+      api.post<{ ok: boolean; job: Job }>(`/api/campaigns/${id}/discover`, {}),
+    onSuccess: (res) => {
+      setTrackedJob(res.job);
+      void qc.setQueryData(["job", res.job.id], res.job);
+      void qc.invalidateQueries({ queryKey: ["campaign", id] });
+      void qc.invalidateQueries({ queryKey: ["businesses", { campaignId: id }] });
+    },
+  });
+
+  const research = useMutation({
+    mutationFn: () => api.post(`/api/campaigns/${id}/research`, {}),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["campaign", id] });
+      void qc.invalidateQueries({ queryKey: ["businesses", { campaignId: id }] });
+    },
+  });
+
+  const busy = discover.isPending ? "discover" : research.isPending ? "research" : null;
+
+  const loadError =
+    campaignDetail.isError || businesses.isError
+      ? errText(
+          campaignDetail.error ?? businesses.error,
+          "Failed to load campaign",
+        )
+      : null;
+  const actionError =
+    discover.isError
+      ? errText(discover.error, "Discover failed")
+      : research.isError
+        ? errText(research.error, "Research failed")
+        : null;
+  const error = actionError ?? loadError;
+
+  if (campaignDetail.isPending) {
+    return (
+      <div className="space-y-6">
+        <PanelSkeleton lines={2} />
+        <DetailGridSkeleton />
+        <ListSkeleton rows={6} />
+      </div>
+    );
   }
 
-  async function runResearch() {
-    if (!id) return;
-    setBusy("research");
-    setError(null);
-    try {
-      await api.post(`/api/campaigns/${id}/research`, {});
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Research failed");
-    } finally {
-      setBusy(null);
-    }
-  }
+  const campaign = campaignDetail.data?.campaign;
+  const stats = campaignDetail.data?.stats;
 
   if (!campaign) {
-    return <p className="text-sm text-ink/60">{error ?? "Loading campaign…"}</p>;
+    return (
+      <p className="text-sm text-ink/60">{loadError ?? "Campaign not found."}</p>
+    );
   }
 
   const geo = campaign.geography || {};
+  const businessRows = businesses.data ?? [];
 
   return (
     <div className="space-y-6">
@@ -115,7 +154,7 @@ export function CampaignDetailPage() {
             <Button
               type="button"
               disabled={Boolean(busy)}
-              onClick={() => void runDiscover()}
+              onClick={() => discover.mutate()}
             >
               {busy === "discover" ? "Starting…" : "Run discovery"}
             </Button>
@@ -123,7 +162,7 @@ export function CampaignDetailPage() {
               type="button"
               variant="outline"
               disabled={Boolean(busy)}
-              onClick={() => void runResearch()}
+              onClick={() => research.mutate()}
             >
               {busy === "research" ? "Queuing…" : "Research websites"}
             </Button>
@@ -150,48 +189,52 @@ export function CampaignDetailPage() {
         </div>
       ) : null}
 
-      <div className="reveal reveal-delay-3 overflow-hidden border border-line bg-panel">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Business</TableHead>
-              <TableHead>Location</TableHead>
-              <TableHead>Website</TableHead>
-              <TableHead>Status</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {businesses.map((biz) => (
-              <TableRow key={biz.id}>
-                <TableCell>
-                  <Link
-                    className="font-semibold text-accent hover:underline"
-                    to={`/leads/businesses/${biz.id}`}
-                  >
-                    {biz.name}
-                  </Link>
-                </TableCell>
-                <TableCell>
-                  {[biz.city, biz.state, biz.country].filter(Boolean).join(", ") || "—"}
-                </TableCell>
-                <TableCell className="text-ink/70">
-                  {biz.website_url || "—"}
-                </TableCell>
-                <TableCell className="font-mono text-xs">
-                  {biz.lifecycle_status || "—"}
-                </TableCell>
-              </TableRow>
-            ))}
-            {businesses.length === 0 ? (
+      {businesses.isPending ? (
+        <ListSkeleton rows={6} className="reveal reveal-delay-3" />
+      ) : (
+        <div className="reveal reveal-delay-3 overflow-hidden border border-line bg-panel">
+          <Table>
+            <TableHeader>
               <TableRow>
-                <TableCell colSpan={4} className="py-6 text-ink/50">
-                  No businesses yet. Run discovery.
-                </TableCell>
+                <TableHead>Business</TableHead>
+                <TableHead>Location</TableHead>
+                <TableHead>Website</TableHead>
+                <TableHead>Status</TableHead>
               </TableRow>
-            ) : null}
-          </TableBody>
-        </Table>
-      </div>
+            </TableHeader>
+            <TableBody>
+              {businessRows.map((biz) => (
+                <TableRow key={biz.id}>
+                  <TableCell>
+                    <Link
+                      className="font-semibold text-accent hover:underline"
+                      to={`/leads/businesses/${biz.id}`}
+                    >
+                      {biz.name}
+                    </Link>
+                  </TableCell>
+                  <TableCell>
+                    {[biz.city, biz.state, biz.country].filter(Boolean).join(", ") || "—"}
+                  </TableCell>
+                  <TableCell className="text-ink/70">
+                    {biz.website_url || "—"}
+                  </TableCell>
+                  <TableCell className="font-mono text-xs">
+                    {biz.lifecycle_status || "—"}
+                  </TableCell>
+                </TableRow>
+              ))}
+              {businessRows.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={4} className="py-6 text-ink/50">
+                    No businesses yet. Run discovery.
+                  </TableCell>
+                </TableRow>
+              ) : null}
+            </TableBody>
+          </Table>
+        </div>
+      )}
     </div>
   );
 }

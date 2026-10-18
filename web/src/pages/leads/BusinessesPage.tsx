@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useMemo } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
   flexRender,
@@ -9,6 +10,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
+import { ListSkeleton } from "@/components/ui/skeleton";
 import {
   Table,
   TableBody,
@@ -23,9 +25,6 @@ import { PageHeader } from "@/features/leads/PageHeader";
 
 export function BusinessesPage() {
   const [params, setParams] = useSearchParams();
-  const [items, setItems] = useState<Business[]>([]);
-  const [total, setTotal] = useState(0);
-  const [error, setError] = useState<string | null>(null);
 
   const q = params.get("q") ?? "";
   const campaignId = params.get("campaign_id") ?? "";
@@ -33,27 +32,32 @@ export function BusinessesPage() {
   const country = params.get("country") ?? "";
   const state = params.get("state") ?? "";
 
-  useEffect(() => {
-    const qs = new URLSearchParams();
-    if (campaignId) qs.set("campaign_id", campaignId);
-    if (industry) qs.set("industry", industry);
-    if (country) qs.set("country", country);
-    if (state) qs.set("state", state);
-    if (q) qs.set("q", q);
-    qs.set("limit", "100");
+  const businesses = useQuery({
+    queryKey: ["businesses", { campaignId, industry, country, state, q }],
+    queryFn: async () => {
+      const qs = new URLSearchParams();
+      if (campaignId) qs.set("campaign_id", campaignId);
+      if (industry) qs.set("industry", industry);
+      if (country) qs.set("country", country);
+      if (state) qs.set("state", state);
+      if (q) qs.set("q", q);
+      qs.set("limit", "100");
 
-    void api
-      .get<{ ok: boolean; items: Business[]; total: number }>(
+      const res = await api.get<{ ok: boolean; items: Business[]; total: number }>(
         `/api/businesses?${qs.toString()}`,
-      )
-      .then((res) => {
-        setItems(res.items ?? []);
-        setTotal(res.total ?? 0);
-      })
-      .catch((err: unknown) =>
-        setError(err instanceof Error ? err.message : "Failed to load businesses"),
       );
-  }, [campaignId, industry, country, state, q]);
+      return { items: res.items ?? [], total: res.total ?? 0 };
+    },
+  });
+
+  const items = businesses.data?.items ?? [];
+  const total = businesses.data?.total ?? 0;
+  const error =
+    businesses.isError && businesses.error instanceof Error
+      ? businesses.error.message
+      : businesses.isError
+        ? "Failed to load businesses"
+        : null;
 
   function updateFilter(key: string, value: string) {
     const next = new URLSearchParams(params);
@@ -126,7 +130,11 @@ export function BusinessesPage() {
     <div className="space-y-6">
       <PageHeader
         title="Businesses"
-        subtitle={<span className="font-mono text-xs">{total} total</span>}
+        subtitle={
+          <span className="font-mono text-xs">
+            {businesses.isPending ? "…" : total} total
+          </span>
+        }
       />
 
       <div className="reveal reveal-delay-1 grid gap-3 border border-line bg-panel p-4 md:grid-cols-5">
@@ -168,42 +176,46 @@ export function BusinessesPage() {
 
       {error ? <p className="text-sm text-danger">{error}</p> : null}
 
-      <div className="reveal reveal-delay-2 overflow-hidden border border-line bg-panel">
-        <Table>
-          <TableHeader>
-            {table.getHeaderGroups().map((hg) => (
-              <TableRow key={hg.id}>
-                {hg.headers.map((header) => (
-                  <TableHead key={header.id}>
-                    {header.isPlaceholder
-                      ? null
-                      : flexRender(header.column.columnDef.header, header.getContext())}
-                  </TableHead>
-                ))}
-              </TableRow>
-            ))}
-          </TableHeader>
-          <TableBody>
-            {table.getRowModel().rows.length ? (
-              table.getRowModel().rows.map((row) => (
-                <TableRow key={row.id}>
-                  {row.getVisibleCells().map((cell) => (
-                    <TableCell key={cell.id}>
-                      {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                    </TableCell>
+      {businesses.isPending ? (
+        <ListSkeleton rows={8} className="reveal reveal-delay-2" />
+      ) : (
+        <div className="reveal reveal-delay-2 overflow-hidden border border-line bg-panel">
+          <Table>
+            <TableHeader>
+              {table.getHeaderGroups().map((hg) => (
+                <TableRow key={hg.id}>
+                  {hg.headers.map((header) => (
+                    <TableHead key={header.id}>
+                      {header.isPlaceholder
+                        ? null
+                        : flexRender(header.column.columnDef.header, header.getContext())}
+                    </TableHead>
                   ))}
                 </TableRow>
-              ))
-            ) : (
-              <TableRow>
-                <TableCell colSpan={columns.length} className="py-6 text-ink/50">
-                  No businesses found.
-                </TableCell>
-              </TableRow>
-            )}
-          </TableBody>
-        </Table>
-      </div>
+              ))}
+            </TableHeader>
+            <TableBody>
+              {table.getRowModel().rows.length ? (
+                table.getRowModel().rows.map((row) => (
+                  <TableRow key={row.id}>
+                    {row.getVisibleCells().map((cell) => (
+                      <TableCell key={cell.id}>
+                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                      </TableCell>
+                    ))}
+                  </TableRow>
+                ))
+              ) : (
+                <TableRow>
+                  <TableCell colSpan={columns.length} className="py-6 text-ink/50">
+                    No businesses found.
+                  </TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+        </div>
+      )}
     </div>
   );
 }

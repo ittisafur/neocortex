@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
+import { ListSkeleton } from "@/components/ui/skeleton";
 import {
   Table,
   TableBody,
@@ -43,30 +45,25 @@ function splitList(raw: string): string[] {
     .filter(Boolean);
 }
 
+function errText(err: unknown, fallback: string): string {
+  return err instanceof Error ? err.message : fallback;
+}
+
 export function CampaignsPage() {
-  const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const qc = useQueryClient();
   const [form, setForm] = useState(emptyForm);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [discovering, setDiscovering] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    const res = await api.get<{ ok: boolean; campaigns: Campaign[] }>("/api/campaigns");
-    setCampaigns(res.campaigns ?? []);
-  }, []);
+  const campaigns = useQuery({
+    queryKey: ["campaigns"],
+    queryFn: async () => {
+      const res = await api.get<{ ok: boolean; campaigns: Campaign[] }>("/api/campaigns");
+      return res.campaigns ?? [];
+    },
+  });
 
-  useEffect(() => {
-    void load().catch((err: unknown) =>
-      setError(err instanceof Error ? err.message : "Failed to load campaigns"),
-    );
-  }, [load]);
-
-  async function createCampaign(event: React.FormEvent) {
-    event.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      await api.post("/api/campaigns", {
+  const createCampaign = useMutation({
+    mutationFn: () =>
+      api.post("/api/campaigns", {
         name: form.name,
         description: form.description,
         industry: form.industry,
@@ -80,28 +77,36 @@ export function CampaignsPage() {
           target_decision_makers: [],
           target_services: [],
         },
-      });
+      }),
+    onSuccess: () => {
       setForm(emptyForm);
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Create failed");
-    } finally {
-      setBusy(false);
-    }
+      void qc.invalidateQueries({ queryKey: ["campaigns"] });
+    },
+  });
+
+  const discover = useMutation({
+    mutationFn: (campaignId: string) =>
+      api.post<{ ok: boolean; job: Job }>(`/api/campaigns/${campaignId}/discover`, {}),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ["campaigns"] }),
+  });
+
+  const listError = campaigns.isError
+    ? errText(campaigns.error, "Failed to load campaigns")
+    : null;
+  const formError = createCampaign.isError
+    ? errText(createCampaign.error, "Create failed")
+    : null;
+  const discoverError =
+    discover.isError && discover.variables
+      ? errText(discover.error, "Discover failed")
+      : null;
+
+  function onSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    createCampaign.mutate();
   }
 
-  async function discover(campaignId: string) {
-    setDiscovering(campaignId);
-    setError(null);
-    try {
-      await api.post<{ ok: boolean; job: Job }>(`/api/campaigns/${campaignId}/discover`, {});
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Discover failed");
-    } finally {
-      setDiscovering(null);
-    }
-  }
+  const rows = campaigns.data ?? [];
 
   return (
     <div className="space-y-8">
@@ -111,7 +116,7 @@ export function CampaignsPage() {
       />
 
       <form
-        onSubmit={(e) => void createCampaign(e)}
+        onSubmit={onSubmit}
         className="reveal reveal-delay-1 grid gap-4 border border-line bg-panel p-5 md:grid-cols-2"
       >
         <div className="space-y-1.5">
@@ -181,71 +186,80 @@ export function CampaignsPage() {
           />
         </div>
         <div className="flex justify-end md:col-span-2">
-          <Button type="submit" variant="accent" disabled={busy}>
-            {busy ? "Creating…" : "Create campaign"}
+          <Button type="submit" variant="accent" disabled={createCampaign.isPending}>
+            {createCampaign.isPending ? "Creating…" : "Create campaign"}
           </Button>
         </div>
-        {error ? <p className="text-sm text-danger md:col-span-2">{error}</p> : null}
+        {formError ? <p className="text-sm text-danger md:col-span-2">{formError}</p> : null}
       </form>
 
-      <div className="reveal reveal-delay-2 overflow-hidden border border-line bg-panel">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Name</TableHead>
-              <TableHead>Industry</TableHead>
-              <TableHead>Geo</TableHead>
-              <TableHead>Status</TableHead>
-              <TableHead>Actions</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {campaigns.length === 0 ? (
+      {listError ? <p className="text-sm text-danger">{listError}</p> : null}
+      {discoverError ? <p className="text-sm text-danger">{discoverError}</p> : null}
+
+      {campaigns.isPending ? (
+        <ListSkeleton rows={6} className="reveal reveal-delay-2" />
+      ) : (
+        <div className="reveal reveal-delay-2 overflow-hidden border border-line bg-panel">
+          <Table>
+            <TableHeader>
               <TableRow>
-                <TableCell colSpan={5} className="py-8 text-center text-ink/50">
-                  No campaigns yet.
-                </TableCell>
+                <TableHead>Name</TableHead>
+                <TableHead>Industry</TableHead>
+                <TableHead>Geo</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>Actions</TableHead>
               </TableRow>
-            ) : (
-              campaigns.map((campaign) => {
-                const geo = campaign.geography || {};
-                const cities = geo.cities ?? [];
-                const states = geo.states ?? [];
-                return (
-                  <TableRow key={campaign.id}>
-                    <TableCell>
-                      <Link
-                        to={`/leads/campaigns/${campaign.id}`}
-                        className="font-medium text-accent hover:underline"
-                      >
-                        {campaign.name}
-                      </Link>
-                    </TableCell>
-                    <TableCell>{campaign.industry}</TableCell>
-                    <TableCell className="text-ink/70">
-                      {cities.join(", ") || states.join(", ") || "—"} · {geo.country || "—"}
-                    </TableCell>
-                    <TableCell>
-                      <Badge variant="outline">{campaign.status}</Badge>
-                    </TableCell>
-                    <TableCell>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={discovering === campaign.id}
-                        onClick={() => void discover(campaign.id)}
-                      >
-                        {discovering === campaign.id ? "Starting…" : "Discover"}
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                );
-              })
-            )}
-          </TableBody>
-        </Table>
-      </div>
+            </TableHeader>
+            <TableBody>
+              {rows.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={5} className="py-8 text-center text-ink/50">
+                    No campaigns yet.
+                  </TableCell>
+                </TableRow>
+              ) : (
+                rows.map((campaign) => {
+                  const geo = campaign.geography || {};
+                  const cities = geo.cities ?? [];
+                  const states = geo.states ?? [];
+                  const isDiscovering =
+                    discover.isPending && discover.variables === campaign.id;
+                  return (
+                    <TableRow key={campaign.id}>
+                      <TableCell>
+                        <Link
+                          to={`/leads/campaigns/${campaign.id}`}
+                          className="font-medium text-accent hover:underline"
+                        >
+                          {campaign.name}
+                        </Link>
+                      </TableCell>
+                      <TableCell>{campaign.industry}</TableCell>
+                      <TableCell className="text-ink/70">
+                        {cities.join(", ") || states.join(", ") || "—"} · {geo.country || "—"}
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant="outline">{campaign.status}</Badge>
+                      </TableCell>
+                      <TableCell>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={isDiscovering}
+                          onClick={() => discover.mutate(campaign.id)}
+                        >
+                          {isDiscovering ? "Starting…" : "Discover"}
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })
+              )}
+            </TableBody>
+          </Table>
+        </div>
+      )}
     </div>
   );
 }

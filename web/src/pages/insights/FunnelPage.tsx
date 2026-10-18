@@ -19,6 +19,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { ListSkeleton, PanelSkeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import type { FunnelInsight } from "@/lib/types";
 
@@ -41,9 +42,15 @@ export function FunnelPage() {
         description="GET /api/insights/funnel — lifecycle stage counts across businesses."
       />
 
-      {funnel.isLoading ? <p className="text-sm text-ink/50">Loading funnel…</p> : null}
       {funnel.isError ? <p className="text-sm text-danger">{errMessage(funnel.error)}</p> : null}
 
+      {funnel.isPending ? (
+        <div className="space-y-4">
+          <PanelSkeleton lines={8} className="min-h-72" />
+          <ListSkeleton rows={5} />
+        </div>
+      ) : (
+      <>
       <Card className="reveal">
         <CardHeader>
           <CardTitle>Lifecycle stages</CardTitle>
@@ -79,9 +86,9 @@ export function FunnelPage() {
                 </BarChart>
               </ResponsiveContainer>
             </div>
-          ) : !funnel.isLoading ? (
+          ) : (
             <p className="text-sm text-ink/50">No lifecycle data yet.</p>
-          ) : null}
+          )}
         </CardContent>
       </Card>
 
@@ -103,6 +110,8 @@ export function FunnelPage() {
           </TableBody>
         </Table>
       </div>
+      </>
+      )}
     </div>
   );
 }

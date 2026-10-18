@@ -72,7 +72,9 @@ export type DossierDto = {
 export type SourceDto = {
   id: string;
   business_id: string;
-  source: string;
-  source_id: string;
-  raw_json?: string;
+  provider: string;
+  provider_record_id: string;
+  raw_reference?: string;
+  first_seen_at?: string;
+  last_seen_at?: string;
 };

@@ -1,7 +1,19 @@
-import { useCallback, useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { DetailGridSkeleton, Skeleton } from "@/components/ui/skeleton";
+
+function PageHeaderSkeleton() {
+  return (
+    <div className="space-y-3">
+      <Skeleton className="h-3 w-24" />
+      <Skeleton className="h-8 w-64" />
+      <Skeleton className="h-4 w-48" />
+    </div>
+  );
+}
 import { api } from "@/lib/api";
 import type { Business, Job } from "@/lib/types";
 import { PageHeader } from "@/features/leads/PageHeader";
@@ -20,145 +32,229 @@ function isTerminal(status?: string) {
   return s === "completed" || s === "failed";
 }
 
+type BusinessDetailData = {
+  business: Business;
+  sources: SourceDto[];
+  research: ResearchDto | null;
+  score: LeadScoreDto | null;
+  contacts: ContactDto[];
+  enrichment: EnrichmentDto | null;
+  dossier: DossierDto | null;
+};
+
+type ActionResponse = {
+  ok: boolean;
+  job?: Job;
+  skipped?: boolean;
+  reason?: string;
+};
+
+function errMessage(err: unknown): string {
+  return err instanceof Error ? err.message : "Request failed";
+}
+
 export function BusinessDetailPage() {
   const { id } = useParams<{ id: string }>();
   const [searchParams] = useSearchParams();
   const campaignId = searchParams.get("campaign_id") ?? "";
+  const qc = useQueryClient();
 
-  const [business, setBusiness] = useState<Business | null>(null);
-  const [sources, setSources] = useState<SourceDto[]>([]);
-  const [research, setResearch] = useState<ResearchDto | null>(null);
-  const [score, setScore] = useState<LeadScoreDto | null>(null);
-  const [contacts, setContacts] = useState<ContactDto[]>([]);
-  const [enrichment, setEnrichment] = useState<EnrichmentDto | null>(null);
-  const [dossier, setDossier] = useState<DossierDto | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [activeJob, setActiveJob] = useState<Job | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [jobSeed, setJobSeed] = useState<Job | null>(null);
   const [jobLabel, setJobLabel] = useState("Job");
 
-  const load = useCallback(async () => {
-    if (!id) return;
-    const detail = await api.get<{
-      ok: boolean;
-      business: Business;
-      sources: SourceDto[];
-    }>(`/api/businesses/${id}`);
-    setBusiness(detail.business);
-    setSources(detail.sources ?? []);
-
-    const [res, sc, contactRes, dossierRes] = await Promise.all([
-      api.get<{ ok: boolean; research: ResearchDto | null }>(
-        `/api/businesses/${id}/research`,
-      ),
-      api.get<{ ok: boolean; score: LeadScoreDto | null }>(
-        `/api/businesses/${id}/score`,
-      ),
-      api.get<{
+  const detail = useQuery({
+    queryKey: ["business-detail", id],
+    enabled: Boolean(id),
+    queryFn: async (): Promise<BusinessDetailData> => {
+      const detailRes = await api.get<{
         ok: boolean;
-        enrichment: EnrichmentDto | null;
-        contacts: ContactDto[];
-      }>(`/api/businesses/${id}/contacts`),
-      api.get<{ ok: boolean; dossier: DossierDto | null }>(
-        `/api/businesses/${id}/dossier`,
-      ),
-    ]);
-    setResearch(res.research);
-    setScore(sc.score);
-    setContacts(contactRes.contacts ?? []);
-    setEnrichment(contactRes.enrichment);
-    setDossier(dossierRes.dossier);
-  }, [id]);
+        business: Business;
+        sources: SourceDto[];
+      }>(`/api/businesses/${id}`);
+
+      const [res, sc, contactRes, dossierRes] = await Promise.all([
+        api.get<{ ok: boolean; research: ResearchDto | null }>(
+          `/api/businesses/${id}/research`,
+        ),
+        api.get<{ ok: boolean; score: LeadScoreDto | null }>(
+          `/api/businesses/${id}/score`,
+        ),
+        api.get<{
+          ok: boolean;
+          enrichment: EnrichmentDto | null;
+          contacts: ContactDto[];
+        }>(`/api/businesses/${id}/contacts`),
+        api.get<{ ok: boolean; dossier: DossierDto | null }>(
+          `/api/businesses/${id}/dossier`,
+        ),
+      ]);
+
+      return {
+        business: detailRes.business,
+        sources: detailRes.sources ?? [],
+        research: res.research,
+        score: sc.score,
+        contacts: contactRes.contacts ?? [],
+        enrichment: contactRes.enrichment,
+        dossier: dossierRes.dossier,
+      };
+    },
+  });
+
+  const jobQuery = useQuery({
+    queryKey: ["job", activeJobId],
+    enabled: Boolean(activeJobId),
+    queryFn: () =>
+      api.get<{ ok: boolean; job: Job }>(`/api/jobs/${activeJobId}`),
+    refetchInterval: (query) => {
+      const status = (query.state.data?.job?.status || "").toLowerCase();
+      return isTerminal(status) ? false : 1500;
+    },
+  });
+
+  const activeJob = jobQuery.data?.job ?? jobSeed;
 
   useEffect(() => {
-    void load().catch((err: unknown) =>
-      setError(err instanceof Error ? err.message : "Failed to load business"),
-    );
-  }, [load]);
+    const job = jobQuery.data?.job;
+    if (!job || !activeJobId) return;
+    const status = (job.status || "").toLowerCase();
+    if (!isTerminal(status)) return;
 
-  async function pollJob(job: Job, label: string) {
-    setActiveJob(job);
+    if (status === "failed") {
+      setActionError(job.error || `${jobLabel} failed`);
+    }
+    void qc.invalidateQueries({ queryKey: ["business-detail", id] });
+    setActiveJobId(null);
+    setJobSeed(null);
+  }, [jobQuery.data?.job, activeJobId, jobLabel, id, qc]);
+
+  function onJobStarted(job: Job, label: string) {
+    setActionError(null);
     setJobLabel(label);
-    for (let i = 0; i < 30; i += 1) {
-      await new Promise((r) => setTimeout(r, 1500));
-      try {
-        const res = await api.get<{ ok: boolean; job: Job }>(`/api/jobs/${job.id}`);
-        setActiveJob(res.job);
-        if (isTerminal(res.job.status)) {
-          if ((res.job.status || "").toLowerCase() === "failed") {
-            setError(res.job.error || `${label} failed`);
-          }
-          await load();
-          return;
-        }
-      } catch {
-        // keep polling
-      }
-    }
-    await load();
+    setJobSeed(job);
+    setActiveJobId(job.id);
   }
 
-  async function runAction(
-    key: string,
-    label: string,
-    path: string,
-    body: Record<string, unknown> = { force: true },
-  ) {
-    if (!id) return;
-    setBusy(key);
-    setError(null);
-    try {
-      const res = await api.post<{
-        ok: boolean;
-        job?: Job;
-        skipped?: boolean;
-        reason?: string;
-      }>(path, body);
-      if (res.skipped) {
-        await load();
-        return;
-      }
-      if (res.job) {
-        await pollJob(res.job, label);
-      } else {
-        await load();
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : `${label} failed`);
-    } finally {
-      setBusy(null);
+  async function handleActionResult(res: ActionResponse, label: string) {
+    if (res.skipped) {
+      await qc.invalidateQueries({ queryKey: ["business-detail", id] });
+      return;
     }
+    if (res.job) {
+      onJobStarted(res.job, label);
+      return;
+    }
+    await qc.invalidateQueries({ queryKey: ["business-detail", id] });
   }
 
-  async function handoff() {
-    if (!id || !business) return;
-    setBusy("handoff");
-    setError(null);
-    try {
-      await api.post(`/api/businesses/${id}/handoff`, {
+  const researchMutation = useMutation({
+    mutationFn: () =>
+      api.post<ActionResponse>(`/api/businesses/${id}/research`, { force: true }),
+    onSuccess: (res) => void handleActionResult(res, "Website research"),
+    onError: (err) => setActionError(errMessage(err)),
+  });
+
+  const analyzeMutation = useMutation({
+    mutationFn: () =>
+      api.post<ActionResponse>(`/api/businesses/${id}/analyze`, { force: true }),
+    onSuccess: (res) => void handleActionResult(res, "AI analysis"),
+    onError: (err) => setActionError(errMessage(err)),
+  });
+
+  const enrichMutation = useMutation({
+    mutationFn: () =>
+      api.post<ActionResponse>(`/api/businesses/${id}/enrich`, { force: true }),
+    onSuccess: (res) => void handleActionResult(res, "Contact enrichment"),
+    onError: (err) => setActionError(errMessage(err)),
+  });
+
+  const dossierMutation = useMutation({
+    mutationFn: () =>
+      api.post<ActionResponse>(`/api/businesses/${id}/dossier`, {
+        force: true,
         campaign_id: campaignId,
-        company_profile_id: "",
-        phone: business.phone || "",
-        lead_name: business.name,
-        company_name: business.name,
-        call_opener: dossier?.call_opener || "",
-        messaging_angle: dossier?.angle || "",
-        dossier_id: dossier?.id || "",
-        pain_points: dossier?.pain_summary ?? [],
-      });
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Handoff failed");
-    } finally {
-      setBusy(null);
-    }
+      }),
+    onSuccess: (res) => void handleActionResult(res, "Dossier"),
+    onError: (err) => setActionError(errMessage(err)),
+  });
+
+  const handoffMutation = useMutation({
+    mutationFn: (payload: Record<string, unknown>) =>
+      api.post(`/api/businesses/${id}/handoff`, payload),
+    onSuccess: () => {
+      setActionError(null);
+      void qc.invalidateQueries({ queryKey: ["business-detail", id] });
+    },
+    onError: (err) => setActionError(errMessage(err)),
+  });
+
+  const actionPending =
+    researchMutation.isPending ||
+    analyzeMutation.isPending ||
+    enrichMutation.isPending ||
+    dossierMutation.isPending ||
+    handoffMutation.isPending;
+
+  const busy = researchMutation.isPending
+    ? "research"
+    : analyzeMutation.isPending
+      ? "analyze"
+      : enrichMutation.isPending
+        ? "enrich"
+        : dossierMutation.isPending
+          ? "dossier"
+          : handoffMutation.isPending
+            ? "handoff"
+            : null;
+
+  if (detail.isPending) {
+    return (
+      <div className="space-y-6">
+        <PageHeaderSkeleton />
+        <DetailGridSkeleton className="gap-4 lg:grid-cols-2" />
+      </div>
+    );
   }
 
-  if (!business) {
-    return <p className="text-sm text-ink/60">{error ?? "Loading business…"}</p>;
+  if (detail.isError || !detail.data?.business) {
+    return (
+      <p className="text-sm text-ink/60">
+        {detail.isError ? errMessage(detail.error) : "Business not found."}
+      </p>
+    );
   }
+
+  const {
+    business,
+    sources,
+    research,
+    score,
+    contacts,
+    enrichment,
+    dossier,
+  } = detail.data;
 
   const explanation = score?.explanation ?? [];
+
+  function handoff() {
+    handoffMutation.mutate({
+      campaign_id: campaignId,
+      company_profile_id: "",
+      phone: business.phone || "",
+      lead_name: business.name,
+      company_name: business.name,
+      call_opener: dossier?.call_opener || "",
+      messaging_angle: dossier?.angle || "",
+      dossier_id: dossier?.id || "",
+      pain_points: dossier?.pain_summary ?? [],
+    });
+  }
+
+  const researchStatus = (research?.research_status || "").toLowerCase();
+  const enrichStatus = (enrichment?.enrich_status || "").toLowerCase();
+  const websiteStatus = (research?.website_status || "").toLowerCase();
 
   return (
     <div className="space-y-6">
@@ -195,62 +291,39 @@ export function BusinessDetailPage() {
             <Button
               type="button"
               variant="outline"
-              disabled={Boolean(busy)}
-              onClick={() =>
-                void runAction(
-                  "research",
-                  "Website research",
-                  `/api/businesses/${id}/research`,
-                )
-              }
+              disabled={actionPending}
+              onClick={() => researchMutation.mutate()}
             >
               {busy === "research" ? "Researching…" : "Research"}
             </Button>
             <Button
               type="button"
-              disabled={Boolean(busy)}
-              onClick={() =>
-                void runAction(
-                  "analyze",
-                  "AI analysis",
-                  `/api/businesses/${id}/analyze`,
-                )
-              }
+              disabled={actionPending}
+              onClick={() => analyzeMutation.mutate()}
             >
               {busy === "analyze" ? "Analyzing…" : "Analyze"}
             </Button>
             <Button
               type="button"
               variant="accent"
-              disabled={Boolean(busy) || (!business.domain && !business.website_url)}
-              onClick={() =>
-                void runAction(
-                  "enrich",
-                  "Contact enrichment",
-                  `/api/businesses/${id}/enrich`,
-                )
-              }
+              disabled={actionPending || (!business.domain && !business.website_url)}
+              onClick={() => enrichMutation.mutate()}
             >
               {busy === "enrich" ? "Enriching…" : "Enrich"}
             </Button>
             <Button
               type="button"
               variant="outline"
-              disabled={Boolean(busy)}
-              onClick={() =>
-                void runAction("dossier", "Dossier", `/api/businesses/${id}/dossier`, {
-                  force: true,
-                  campaign_id: campaignId,
-                })
-              }
+              disabled={actionPending}
+              onClick={() => dossierMutation.mutate()}
             >
               {busy === "dossier" ? "Generating…" : "Dossier"}
             </Button>
             <Button
               type="button"
               variant="outline"
-              disabled={Boolean(busy)}
-              onClick={() => void handoff()}
+              disabled={actionPending}
+              onClick={() => handoff()}
             >
               {busy === "handoff" ? "Handing off…" : "Handoff to voice"}
             </Button>
@@ -258,7 +331,7 @@ export function BusinessDetailPage() {
         }
       />
 
-      {error ? <p className="text-sm text-danger">{error}</p> : null}
+      {actionError ? <p className="text-sm text-danger">{actionError}</p> : null}
 
       {activeJob ? (
         <JobStatusBanner title={jobLabel} job={activeJob} />
@@ -271,11 +344,29 @@ export function BusinessDetailPage() {
             <div className="mt-3 space-y-2 text-sm">
               <p>
                 <span className="text-ink/45">Status</span>{" "}
-                <Badge variant="outline">{research.research_status}</Badge>
+                <Badge
+                  variant={researchStatus === "failed" ? "danger" : "outline"}
+                >
+                  {research.research_status}
+                </Badge>
               </p>
               <p className="text-ink/80">{research.research_summary || "—"}</p>
-              <p className="font-mono text-xs text-ink/50">
-                {research.website_title || research.website_status || "—"}
+              {research.website_title ? (
+                <p className="text-ink/80">{research.website_title}</p>
+              ) : null}
+              <p className="flex flex-wrap items-center gap-2">
+                <span className="text-ink/45">Website status</span>
+                <Badge
+                  variant={
+                    websiteStatus === "error"
+                      ? "danger"
+                      : websiteStatus === "ok"
+                        ? "ok"
+                        : "outline"
+                  }
+                >
+                  {research.website_status || "—"}
+                </Badge>
               </p>
             </div>
           ) : (
@@ -315,9 +406,12 @@ export function BusinessDetailPage() {
         <section className="border border-line bg-panel p-4">
           <h3 className="font-display text-lg font-semibold">Contacts</h3>
           {enrichment ? (
-            <p className="mt-2 font-mono text-xs text-ink/45">
-              Enrichment: {enrichment.enrich_status}
-              {enrichment.summary ? ` · ${enrichment.summary}` : ""}
+            <p className="mt-2 flex flex-wrap items-center gap-2 font-mono text-xs text-ink/45">
+              <span>Enrichment</span>
+              <Badge variant={enrichStatus === "failed" ? "danger" : "outline"}>
+                {enrichment.enrich_status}
+              </Badge>
+              {enrichment.summary ? <span>· {enrichment.summary}</span> : null}
             </p>
           ) : null}
           <ul className="mt-3 space-y-2 text-sm">
@@ -371,7 +465,7 @@ export function BusinessDetailPage() {
           <ul className="mt-2 space-y-1 font-mono text-xs text-ink/60">
             {sources.map((s) => (
               <li key={s.id}>
-                {s.source}: {s.source_id}
+                {s.provider}: {s.provider_record_id}
               </li>
             ))}
           </ul>

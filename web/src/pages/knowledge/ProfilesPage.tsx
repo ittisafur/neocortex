@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
+import { ListSkeleton } from "@/components/ui/skeleton";
 import {
   Table,
   TableBody,
@@ -12,48 +14,45 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { errMessage } from "@/features/voice/err";
+import { PageHeader } from "@/features/knowledge/PageHeader";
 import { api } from "@/lib/api";
 import type { Profile } from "@/lib/types";
-import { PageHeader } from "@/features/knowledge/PageHeader";
 
 export function ProfilesPage() {
-  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const qc = useQueryClient();
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [websiteUrl, setWebsiteUrl] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    const res = await api.get<{ ok: boolean; profiles: Profile[] }>("/api/profiles");
-    setProfiles(res.profiles ?? []);
-  }, []);
+  const profilesQuery = useQuery({
+    queryKey: ["profiles"],
+    queryFn: async () => {
+      const res = await api.get<{ ok: boolean; profiles: Profile[] }>("/api/profiles");
+      return res.profiles ?? [];
+    },
+  });
 
-  useEffect(() => {
-    void load().catch((err: unknown) =>
-      setError(err instanceof Error ? err.message : "Failed to load profiles"),
-    );
-  }, [load]);
-
-  async function createProfile(event: React.FormEvent) {
-    event.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      await api.post("/api/profiles", {
-        name,
-        description,
-        website_url: websiteUrl,
-      });
+  const createProfile = useMutation({
+    mutationFn: (body: { name: string; description: string; website_url: string }) =>
+      api.post("/api/profiles", body),
+    onSuccess: () => {
       setName("");
       setDescription("");
       setWebsiteUrl("");
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Create failed");
-    } finally {
-      setBusy(false);
-    }
+      void qc.invalidateQueries({ queryKey: ["profiles"] });
+    },
+  });
+
+  const profiles = profilesQuery.data ?? [];
+
+  function handleCreate(event: React.FormEvent) {
+    event.preventDefault();
+    createProfile.mutate({
+      name,
+      description,
+      website_url: websiteUrl,
+    });
   }
 
   return (
@@ -64,7 +63,7 @@ export function ProfilesPage() {
       />
 
       <form
-        onSubmit={(e) => void createProfile(e)}
+        onSubmit={handleCreate}
         className="reveal reveal-delay-1 grid gap-4 border border-line bg-panel p-5 md:grid-cols-2"
       >
         <div className="space-y-1.5">
@@ -96,63 +95,77 @@ export function ProfilesPage() {
           />
         </div>
         <div className="flex items-end justify-end md:col-span-2">
-          <Button type="submit" variant="accent" disabled={busy || !name.trim()}>
-            {busy ? "Creating…" : "Create profile"}
+          <Button
+            type="submit"
+            variant="accent"
+            disabled={createProfile.isPending || !name.trim()}
+          >
+            {createProfile.isPending ? "Creating…" : "Create profile"}
           </Button>
         </div>
-        {error ? <p className="text-sm text-danger md:col-span-2">{error}</p> : null}
+        {createProfile.isError ? (
+          <p className="text-sm text-danger md:col-span-2">{errMessage(createProfile.error)}</p>
+        ) : null}
       </form>
 
-      <div className="reveal reveal-delay-2 overflow-hidden border border-line bg-panel">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Name</TableHead>
-              <TableHead>Website</TableHead>
-              <TableHead>Updated</TableHead>
-              <TableHead>Actions</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {profiles.length === 0 ? (
+      {profilesQuery.isError ? (
+        <p className="text-sm text-danger">{errMessage(profilesQuery.error)}</p>
+      ) : null}
+
+      {profilesQuery.isPending ? (
+        <ListSkeleton rows={4} className="reveal reveal-delay-2" />
+      ) : (
+        <div className="reveal reveal-delay-2 overflow-hidden border border-line bg-panel">
+          <Table>
+            <TableHeader>
               <TableRow>
-                <TableCell colSpan={4} className="py-8 text-center text-ink/50">
-                  No profiles yet.
-                </TableCell>
+                <TableHead>Name</TableHead>
+                <TableHead>Website</TableHead>
+                <TableHead>Updated</TableHead>
+                <TableHead>Actions</TableHead>
               </TableRow>
-            ) : (
-              profiles.map((profile) => (
-                <TableRow key={profile.id}>
-                  <TableCell>
-                    <div className="font-medium text-ink">{profile.name}</div>
-                    {profile.description ? (
-                      <p className="mt-0.5 text-xs text-ink/50 line-clamp-1">
-                        {profile.description}
-                      </p>
-                    ) : null}
-                  </TableCell>
-                  <TableCell className="text-ink/70">
-                    {profile.website_url || "—"}
-                  </TableCell>
-                  <TableCell>
-                    <Badge variant="outline" className="font-mono normal-case tracking-normal">
-                      {profile.updated_at?.slice(0, 10) || "—"}
-                    </Badge>
-                  </TableCell>
-                  <TableCell>
-                    <Link
-                      to={`/knowledge/documents?profile_id=${profile.id}`}
-                      className="text-sm font-medium text-accent hover:underline"
-                    >
-                      Documents
-                    </Link>
+            </TableHeader>
+            <TableBody>
+              {profiles.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={4} className="py-8 text-center text-ink/50">
+                    No profiles yet.
                   </TableCell>
                 </TableRow>
-              ))
-            )}
-          </TableBody>
-        </Table>
-      </div>
+              ) : (
+                profiles.map((profile) => (
+                  <TableRow key={profile.id}>
+                    <TableCell>
+                      <div className="font-medium text-ink">{profile.name}</div>
+                      {profile.description ? (
+                        <p className="mt-0.5 text-xs text-ink/50 line-clamp-1">
+                          {profile.description}
+                        </p>
+                      ) : null}
+                    </TableCell>
+                    <TableCell className="text-ink/70">
+                      {profile.website_url || "—"}
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant="outline" className="font-mono normal-case tracking-normal">
+                        {profile.updated_at?.slice(0, 10) || "—"}
+                      </Badge>
+                    </TableCell>
+                    <TableCell>
+                      <Link
+                        to={`/knowledge/documents?profile_id=${profile.id}`}
+                        className="text-sm font-medium text-accent hover:underline"
+                      >
+                        Documents
+                      </Link>
+                    </TableCell>
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
+        </div>
+      )}
     </div>
   );
 }

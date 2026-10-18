@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { PageHeader } from "@/features/insights/PageHeader";
 import { errMessage } from "@/features/voice/err";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { PanelSkeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import type { DigestInsight } from "@/lib/types";
 
@@ -21,8 +22,19 @@ export function DigestPage() {
         description="GET /api/insights/digest — funnel + segments + learnings snapshot."
       />
 
-      {digest.isLoading ? <p className="text-sm text-ink/50">Loading digest…</p> : null}
       {digest.isError ? <p className="text-sm text-danger">{errMessage(digest.error)}</p> : null}
+
+      {digest.isPending ? (
+        <div className="space-y-4">
+          <PanelSkeleton lines={5} />
+          <div className="grid gap-4 sm:grid-cols-3">
+            <PanelSkeleton lines={2} />
+            <PanelSkeleton lines={2} />
+            <PanelSkeleton lines={2} />
+          </div>
+          <PanelSkeleton lines={6} />
+        </div>
+      ) : null}
 
       {data ? (
         <>

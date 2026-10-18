@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { ListSkeleton, Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import type { Profile } from "@/lib/types";
 
@@ -176,26 +177,30 @@ export function DialPage() {
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="company_profile_id">Company profile</Label>
-                <select
-                  id="company_profile_id"
-                  name="company_profile_id"
-                  className={selectClass}
-                  defaultValue=""
-                  required
-                >
-                  <option value="" disabled>
-                    {profiles.isLoading ? "Loading profiles…" : "Select profile"}
-                  </option>
-                  {(profiles.data || []).map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
+                {profiles.isPending ? (
+                  <Skeleton className="h-10 w-full" aria-hidden />
+                ) : (
+                  <select
+                    id="company_profile_id"
+                    name="company_profile_id"
+                    className={selectClass}
+                    defaultValue=""
+                    required
+                  >
+                    <option value="" disabled>
+                      Select profile
                     </option>
-                  ))}
-                </select>
+                    {(profiles.data || []).map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 {profiles.isError ? (
                   <p className="text-sm text-danger">{errMessage(profiles.error)}</p>
                 ) : null}
-                {!profiles.isLoading && !(profiles.data || []).length ? (
+                {!profiles.isPending && !(profiles.data || []).length ? (
                   <p className="text-sm text-ink/50">Create a knowledge profile first.</p>
                 ) : null}
               </div>
@@ -284,13 +289,14 @@ export function DialPage() {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-2">
-          {liveRooms.isLoading ? (
-            <p className="text-sm text-ink/50">Loading live rooms…</p>
-          ) : null}
           {liveRooms.isError ? (
             <p className="text-sm text-danger">{errMessage(liveRooms.error)}</p>
           ) : null}
-          {!liveRooms.isLoading && !rooms.length ? (
+          {liveRooms.isPending ? (
+            <ListSkeleton rows={4} />
+          ) : (
+            <>
+          {!rooms.length ? (
             <p className="text-sm text-ink/50">No LiveKit call rooms right now.</p>
           ) : null}
           <ul className="divide-y divide-line border border-line">
@@ -333,6 +339,8 @@ export function DialPage() {
               );
             })}
           </ul>
+            </>
+          )}
         </CardContent>
       </Card>
 

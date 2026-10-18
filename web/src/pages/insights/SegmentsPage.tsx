@@ -10,6 +10,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { PanelSkeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import type { SegmentsInsight } from "@/lib/types";
 
@@ -29,11 +30,18 @@ export function SegmentsPage() {
         description="GET /api/insights/segments — industry, geo, GBP claim, and score bands."
       />
 
-      {segments.isLoading ? <p className="text-sm text-ink/50">Loading segments…</p> : null}
       {segments.isError ? (
         <p className="text-sm text-danger">{errMessage(segments.error)}</p>
       ) : null}
 
+      {segments.isPending ? (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <PanelSkeleton lines={6} />
+          <PanelSkeleton lines={6} />
+          <PanelSkeleton lines={5} />
+          <PanelSkeleton lines={5} />
+        </div>
+      ) : (
       <div className="grid gap-4 lg:grid-cols-2">
         <Card className="reveal">
           <CardHeader>
@@ -149,6 +157,7 @@ export function SegmentsPage() {
           </CardContent>
         </Card>
       </div>
+      )}
     </div>
   );
 }

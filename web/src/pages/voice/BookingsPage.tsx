@@ -10,6 +10,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { ListSkeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import type { Appointment } from "@/lib/types";
 
@@ -29,11 +30,13 @@ export function BookingsPage() {
         description="GET /api/appointments — saved slots only. A later dropped call on the same number is not a booking."
       />
 
-      {bookings.isLoading ? <p className="text-sm text-ink/50">Loading appointments…</p> : null}
       {bookings.isError ? (
         <p className="text-sm text-danger">{errMessage(bookings.error)}</p>
       ) : null}
 
+      {bookings.isPending ? (
+        <ListSkeleton rows={8} />
+      ) : (
       <div className="border border-line bg-panel/95">
         <Table>
           <TableHeader>
@@ -72,10 +75,11 @@ export function BookingsPage() {
             ))}
           </TableBody>
         </Table>
-        {!bookings.isLoading && !(bookings.data || []).length ? (
+        {!(bookings.data || []).length ? (
           <p className="p-4 text-sm text-ink/50">No bookings yet.</p>
         ) : null}
       </div>
+      )}
     </div>
   );
 }
