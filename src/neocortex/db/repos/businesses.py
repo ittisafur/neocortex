@@ -1,0 +1,234 @@
+"""Repo for the `businesses` table. See `infra/migrations/0003_scout.sql`
+for schema.
+
+Ported from `scout-legacy/apps/api/src/services/businesses.ts`
+(`mapBusiness`/`BusinessService.list`/`.get`/`.getSources`, the last of
+which actually lives in `neocortex.db.repos.business_sources` here) plus the
+business-creation logic inlined in `DiscoveryService.createBusiness`
+(`discovery.ts`) and the GBP-claim write in
+`DiscoveryService.refreshGbpClaim` — both folded into this repo as
+`create()`/`update_gbp_claim()` since neither TS method is itself a
+`BusinessService` method, but the resulting SQL shape is identical.
+`workspace_id` dropped entirely (see the migration header comment).
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from neocortex.db.d1 import D1
+
+
+class BusinessesRepo:
+    def __init__(self, db: D1) -> None:
+        self._db = db
+
+    async def list(
+        self,
+        *,
+        campaign_id: str = "",
+        industry: str = "",
+        country: str = "",
+        state: str = "",
+        q: str = "",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Port of `BusinessService.list`'s filter-building: an `EXISTS`
+        subquery against `campaign_leads` for `campaign_id`, plain equality
+        for `industry`/`country`/`state`, and a 3-column `LIKE` search for
+        `q` (name/domain/city). Returns `{"items": [...], "total": int}`,
+        newest `created_at` first.
+
+        Every filter is omitted from the WHERE clause entirely (not bound
+        as a `?` param at all) when its argument is falsy — this repo's D1
+        wrapper raises on any `None` bind param (see `neocortex.db.d1`), and
+        there's no "match everything" value to bind for a skipped filter
+        anyway, so building the SQL text conditionally is both correct and
+        simpler than binding sentinel values.
+        """
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if campaign_id:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM campaign_leads cl "
+                "WHERE cl.business_id = businesses.id AND cl.campaign_id = ?)"
+            )
+            params.append(campaign_id)
+        if industry:
+            clauses.append("industry = ?")
+            params.append(industry)
+        if country:
+            clauses.append("country = ?")
+            params.append(country)
+        if state:
+            clauses.append("state = ?")
+            params.append(state)
+        if q:
+            pattern = f"%{q}%"
+            clauses.append("(name LIKE ? OR domain LIKE ? OR city LIKE ?)")
+            params.extend([pattern, pattern, pattern])
+
+        where_sql = " AND ".join(clauses) if clauses else "1 = 1"
+
+        total_row = await self._db.first(
+            f"SELECT COUNT(*) AS c FROM businesses WHERE {where_sql}", *params
+        )
+        total = int(total_row["c"]) if total_row else 0
+
+        rows = await self._db.all(
+            f"SELECT * FROM businesses WHERE {where_sql} "
+            "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            *params,
+            limit,
+            offset,
+        )
+        return {"items": rows, "total": total}
+
+    async def get(self, business_id: str) -> dict[str, Any] | None:
+        return await self._db.first("SELECT * FROM businesses WHERE id = ?", business_id)
+
+    async def create(
+        self,
+        *,
+        name: str,
+        legal_name: str = "",
+        domain: str = "",
+        website_url: str = "",
+        industry: str = "",
+        description: str = "",
+        country: str = "",
+        state: str = "",
+        city: str = "",
+        postal_code: str = "",
+        address: str = "",
+        latitude: float = 0,
+        longitude: float = 0,
+        phone: str = "",
+        google_place_id: str = "",
+        apollo_org_id: str = "",
+        employee_count: int = 0,
+        business_status: str = "",
+        google_maps_uri: str = "",
+        rating: float = 0,
+        review_count: int = 0,
+        photo_count: int = 0,
+        source: str = "manual",
+        lifecycle_status: str = "discovered",
+    ) -> dict[str, Any]:
+        """Insert a new business row. `gbp_claim_status`/`gbp_claim_checked_at`/
+        `gbp_claim_raw_snippet` all start `""` — they're only ever set via
+        `update_gbp_claim()`, mirroring `createBusiness` in `discovery.ts`,
+        which always inserts those three as `null` and relies on the
+        immediately-following `refreshGbpClaim` call to fill them in.
+        Returns the created row via `get()`.
+        """
+        business_id = "biz_" + uuid.uuid4().hex
+        now = datetime.now(timezone.utc).isoformat()
+        await self._db.run(
+            """
+            INSERT INTO businesses (
+                id, name, legal_name, domain, website_url, industry, description,
+                country, state, city, postal_code, address, latitude, longitude,
+                phone, google_place_id, apollo_org_id, employee_count,
+                business_status, google_maps_uri, rating, review_count, photo_count,
+                gbp_claim_status, gbp_claim_checked_at, gbp_claim_raw_snippet,
+                source, lifecycle_status, created_at, updated_at
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                '', '', '', ?, ?, ?, ?
+            )
+            """,
+            business_id,
+            name,
+            legal_name,
+            domain,
+            website_url,
+            industry,
+            description,
+            country,
+            state,
+            city,
+            postal_code,
+            address,
+            latitude,
+            longitude,
+            phone,
+            google_place_id,
+            apollo_org_id,
+            employee_count,
+            business_status,
+            google_maps_uri,
+            rating,
+            review_count,
+            photo_count,
+            source,
+            lifecycle_status,
+            now,
+            now,
+        )
+        created = await self.get(business_id)
+        assert created is not None  # just inserted; must exist
+        return created
+
+    async def update_gbp_claim(
+        self,
+        business_id: str,
+        *,
+        claim_status: str,
+        snippet: str,
+        business_status: str = "",
+        google_maps_uri: str = "",
+        rating: float = 0,
+        review_count: int = 0,
+        photo_count: int = 0,
+    ) -> None:
+        """Port of the `UPDATE businesses SET ...` call at the end of
+        `DiscoveryService.refreshGbpClaim`. `gbp_claim_checked_at` is
+        always stamped to "now" by this method (the TS does the same with
+        its local `ts` const) — callers never pass it in directly.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        await self._db.run(
+            """
+            UPDATE businesses SET
+                business_status = ?, google_maps_uri = ?, rating = ?,
+                review_count = ?, photo_count = ?, gbp_claim_status = ?,
+                gbp_claim_checked_at = ?, gbp_claim_raw_snippet = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            business_status,
+            google_maps_uri,
+            rating,
+            review_count,
+            photo_count,
+            claim_status,
+            now,
+            snippet,
+            now,
+            business_id,
+        )
+
+    async def set_lifecycle_status(self, business_id: str, status: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        await self._db.run(
+            "UPDATE businesses SET lifecycle_status = ?, updated_at = ? WHERE id = ?",
+            status,
+            now,
+            business_id,
+        )
+
+    async def list_existing_for_dedupe(self) -> list[dict[str, Any]]:
+        """The minimal row shape `neocortex.scout.dedupe.find_duplicate_business_id`'s
+        `existing` param needs, for the WHOLE table — mirrors
+        `DiscoveryService.runCampaignDiscovery`'s one-time
+        `this.db.select({...}).from(businesses)` call (no `WHERE` at all,
+        since there's no `workspace_id` to scope by here; see the migration
+        header comment). Fine at current scale, same as the TS original.
+        """
+        return await self._db.all(
+            "SELECT id, google_place_id, domain, phone, name, address FROM businesses"
+        )

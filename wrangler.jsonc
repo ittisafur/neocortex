@@ -68,6 +68,16 @@
       "name": "neocortex-knowledge-index",
       "binding": "KNOWLEDGE_INDEX_WORKFLOW",
       "class_name": "KnowledgeIndexWorkflow"
+    },
+    {
+      "name": "neocortex-discovery",
+      "binding": "DISCOVERY_WORKFLOW",
+      "class_name": "DiscoveryWorkflow"
+    },
+    {
+      "name": "neocortex-research",
+      "binding": "RESEARCH_WORKFLOW",
+      "class_name": "ResearchWorkflow"
     }
   ],
   "placement": {

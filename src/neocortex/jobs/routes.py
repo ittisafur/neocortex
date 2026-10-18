@@ -36,6 +36,8 @@ _WORKFLOW_BINDINGS = {
     "spike": "SPIKE_WORKFLOW",
     "autopilot": "AUTOPILOT_WORKFLOW",
     "knowledge_index": "KNOWLEDGE_INDEX_WORKFLOW",
+    "discover_campaign": "DISCOVERY_WORKFLOW",
+    "research_business": "RESEARCH_WORKFLOW",
 }
 
 
