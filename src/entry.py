@@ -42,8 +42,10 @@ def _route_modules():
     `handle` functions here as later phases land."""
     from neocortex.auth.routes import handle as handle_auth
     from neocortex.llm.routes import handle as handle_llm
+    from neocortex.jobs.routes import handle as handle_jobs
+    from neocortex.knowledge.routes import handle as handle_knowledge
 
-    return (handle_auth, handle_llm)
+    return (handle_auth, handle_llm, handle_jobs, handle_knowledge)
 
 
 def _path_of(request) -> str:

@@ -122,6 +122,43 @@ echo
 echo "-- REQUIRED --"
 require "health check" GET "/api/health" 200 '"ok": true'
 require "spike workflow starts" POST "/api/spike/workflow" 200 'instance_id'
+
+# Phase 0e generic jobs harness: POST starts a job + Workflow instance and
+# returns a job_id; GET polls that job_id back. We don't assert an exact
+# status value (queued/running/complete are all fine — Workflow timing is
+# nondeterministic), just that the id round-trips and a status field exists.
+#
+# NOTE: calling `check` directly here (not `require`) because we need its
+# real pass/fail return value to decide whether to run the dependent GET
+# check — `require`'s own return status isn't meaningful for that (its last
+# statement is always a truthy arithmetic increment), so we track
+# PASS_COUNT/FAILURES by hand instead, same bookkeeping `require` does.
+if check "jobs: POST /api/jobs/spike creates a job" POST "/api/jobs/spike" 200 'job_id' \
+  -H "Content-Type: application/json" \
+  -d "{}"; then
+  PASS_COUNT=$((PASS_COUNT + 1))
+  JOB_ID="$(printf '%s' "${LAST_BODY}" | sed -n 's/.*"job_id": *"\([^"]*\)".*/\1/p')"
+  if [ -z "${JOB_ID}" ]; then
+    echo "FAIL: jobs: could not extract job_id from POST /api/jobs/spike response"
+    echo "      body: ${LAST_BODY}"
+    FAILURES=$((FAILURES + 1))
+  else
+    if check "jobs: GET /api/jobs/{id} returns the job" GET "/api/jobs/${JOB_ID}" 200 "${JOB_ID}"; then
+      PASS_COUNT=$((PASS_COUNT + 1))
+      if [[ "${LAST_BODY}" != *'"status"'* ]]; then
+        echo "FAIL: jobs: GET /api/jobs/{id} — expected body to contain a 'status' field"
+        echo "      body: ${LAST_BODY}"
+        FAILURES=$((FAILURES + 1))
+      fi
+    else
+      FAILURES=$((FAILURES + 1))
+    fi
+  fi
+else
+  FAILURES=$((FAILURES + 1))
+  echo "FAIL: jobs: GET /api/jobs/{id} — skipped, POST /api/jobs/spike did not succeed"
+fi
+
 require "SPA root" GET "/" 200 'Neocortex'
 
 echo
