@@ -63,6 +63,11 @@
       "binding": "AUTOPILOT_WORKFLOW",
       "class_name": "AutopilotWorkflow",
       "schedules": ["0 */6 * * *"]
+    },
+    {
+      "name": "neocortex-knowledge-index",
+      "binding": "KNOWLEDGE_INDEX_WORKFLOW",
+      "class_name": "KnowledgeIndexWorkflow"
     }
   ],
   "placement": {

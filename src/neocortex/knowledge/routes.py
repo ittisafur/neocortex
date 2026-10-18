@@ -1,13 +1,19 @@
 """HTTP routes for the `company knowledge` vertical (Atlas Phase 1).
 
-This module owns only plain CRUD surfaces for `company_profiles` and
+This module owns the plain CRUD surfaces for `company_profiles` and
 `knowledge_documents`/`icps` — see the repo classes in
 `neocortex.db.repos.{profiles,documents,chunks,icps}` for the underlying data
-access. Upload/ingestion (`POST /api/profiles/{id}/documents`), semantic
-search, and ICP generation (`POST /api/icps/generate`) are explicitly NOT
-handled here — they're built separately, later, in this same file, by
-someone else. Routing below is written to fall through to `None` cleanly
-for any path/method it doesn't recognize, so those additions are safe.
+access — plus one upload/ingestion-kickoff route,
+`POST /api/profiles/{id}/documents` (JSON body with base64 content; see
+that handler's docstring for why no multipart parsing is used here).
+Actual text-extraction/chunking/embedding logic lives in
+`neocortex.knowledge.ingestion` and runs durably via the `knowledge_index`
+Workflow job type (`neocortex.jobs.routes`) — this module only validates the
+upload, writes the R2 object, and kicks off that job. Semantic search and
+ICP generation (`POST /api/icps/generate`) are explicitly NOT handled here
+— they're built separately, later, in this same file, by someone else.
+Routing below is written to fall through to `None` cleanly for any
+path/method it doesn't recognize, so those additions are safe.
 
 Mirrors the route-module conventions in `neocortex.auth.routes` /
 `neocortex.llm.routes`: `handle(request, env, path, method) -> Response | None`,
@@ -17,6 +23,7 @@ copied verbatim from `neocortex.auth.routes` (same Request shape tolerance).
 
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -26,7 +33,12 @@ from workers import Response
 from neocortex.db.d1 import D1
 from neocortex.db.repos.documents import DocumentsRepo
 from neocortex.db.repos.icps import VALID_STATUSES, IcpsRepo
+from neocortex.db.repos.jobs import JobsRepo
 from neocortex.db.repos.profiles import ProfilesRepo
+from neocortex.knowledge.ingestion import document_object_key
+
+# Port of `MAX_DOC_BYTES` in `atlas-legacy/src/services/knowledge.ts`.
+MAX_DOC_BYTES = 4 * 1024 * 1024
 
 
 def _json_response(body: dict[str, Any], status: int = 200) -> Response:
@@ -93,10 +105,14 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
                 return await _handle_delete_profile(env, profile_id)
             return None
 
-        if len(parts) == 2 and parts[1] == "documents" and method == "GET":
-            return await _handle_list_documents(env, parts[0])
+        if len(parts) == 2 and parts[1] == "documents":
+            if method == "GET":
+                return await _handle_list_documents(env, parts[0])
+            if method == "POST":
+                return await _handle_upload_document(request, env, parts[0])
+            return None
 
-        # Anything deeper (e.g. a future upload/search endpoint under this
+        # Anything deeper (e.g. a future search endpoint under this
         # profile) isn't ours.
         return None
 
@@ -199,6 +215,113 @@ async def _handle_list_documents(env: Any, profile_id: str) -> Response:
     return _json_response(
         {"ok": True, "documents": await documents.list(profile_id)}
     )
+
+
+async def _handle_upload_document(request: Any, env: Any, profile_id: str) -> Response:
+    """`POST /api/profiles/{id}/documents` — kicks off durable ingestion.
+
+    Takes a JSON body (NOT multipart/form-data) on purpose: multipart
+    parsing against this repo's Pyodide `Request` API has no precedent
+    anywhere else in this codebase (checked), while `_read_json_body` is
+    already proven to work for every other route in this file. Body shape:
+
+        { "filename": "contract.pdf",
+          "content_type": "application/pdf",
+          "content_base64": "<base64>" }
+
+    Flow: validate profile exists (404) -> validate required fields (400)
+    -> decode + size-cap base64 (400 if over `MAX_DOC_BYTES`) -> create the
+    `knowledge_documents` row -> compute+store the real R2 key (needs the
+    row's generated id, so this is a create-then-rekey, same as
+    `atlas-legacy/src/routes/knowledge.ts`'s upload handler) -> write the
+    R2 object (binding call shape UNVERIFIED, see `neocortex.knowledge.ingestion`
+    module docstring) -> create a `knowledge_index` job + Workflow instance
+    (UNVERIFIED `.create()` params shape — see final report) -> 201 with
+    `{document, job_id}` for the caller to poll via `GET /api/jobs/{job_id}`.
+    """
+    profiles = ProfilesRepo(D1(env.DB))
+    profile = await profiles.get(profile_id)
+    if profile is None:
+        return _json_response({"ok": False, "error": "not found"}, status=404)
+
+    try:
+        body = await _read_json_body(request)
+    except (ValueError, TypeError):
+        return _json_response({"ok": False, "error": "invalid json body"}, status=400)
+
+    body = body or {}
+    filename = body.get("filename")
+    content_base64 = body.get("content_base64")
+    if not filename or not content_base64:
+        return _json_response(
+            {"ok": False, "error": "filename and content_base64 required"}, status=400
+        )
+
+    try:
+        raw = base64.b64decode(content_base64)
+    except (ValueError, TypeError):
+        return _json_response({"ok": False, "error": "content_base64 is not valid base64"}, status=400)
+
+    if len(raw) > MAX_DOC_BYTES:
+        return _json_response(
+            {"ok": False, "error": f"file exceeds {MAX_DOC_BYTES} bytes"}, status=400
+        )
+
+    content_type = body.get("content_type") or "application/octet-stream"
+
+    documents = DocumentsRepo(D1(env.DB))
+    # Placeholder r2_key — `document_object_key` needs the row's generated
+    # id, which only exists after `create()`. Re-keyed immediately below.
+    doc = await documents.create(
+        profile_id=profile_id,
+        filename=filename,
+        r2_key="",
+        content_type=content_type,
+        byte_size=len(raw),
+    )
+
+    final_key = document_object_key(profile_id, doc["id"], filename)
+    if final_key != doc["r2_key"]:
+        await documents.set_r2_key(doc["id"], final_key)
+
+    # UNVERIFIED BINDING CALL SHAPE: `env.KNOWLEDGE.put()`'s documented JS
+    # API accepts an `httpMetadata: { contentType }` options object as a
+    # third positional/keyword arg; no R2 usage precedent elsewhere in
+    # this repo to confirm the exact Python call shape against. Flagged
+    # for live-deploy verification (same category as the other binding
+    # guesses in `neocortex.knowledge.ingestion`).
+    try:
+        await env.KNOWLEDGE.put(final_key, raw, httpMetadata={"contentType": content_type})
+    except TypeError:
+        # Binding may not accept `httpMetadata` as a kwarg in this exact
+        # shape — fall back to the two-positional-arg form rather than
+        # fail the whole upload over a content-type hint.
+        await env.KNOWLEDGE.put(final_key, raw)
+
+    jobs = JobsRepo(D1(env.DB))
+    job_id = await jobs.create(
+        type="knowledge_index",
+        entity_type="document",
+        entity_id=doc["id"],
+        payload={"document_id": doc["id"]},
+    )
+
+    # UNVERIFIED BINDING CALL SHAPE: whether `.create()` takes
+    # `{"params": {...}}` as shown, vs. some other params-passing
+    # convention — `SpikeWorkflow`'s `.create()` (jobs/routes.py) takes no
+    # args at all, so there's no in-repo precedent for a parameterized
+    # Workflow `.create()` call either. Flagged for live-deploy
+    # verification.
+    if hasattr(env, "KNOWLEDGE_INDEX_WORKFLOW"):
+        instance = await env.KNOWLEDGE_INDEX_WORKFLOW.create(
+            {"params": {"document_id": doc["id"]}}
+        )
+        instance_id = str(getattr(instance, "id", instance))
+        await jobs.set_workflow_instance(job_id, instance_id)
+        await jobs.update_status(job_id, "running")
+
+    refreshed = await documents.get(doc["id"])
+    return _json_response({"ok": True, "document": refreshed, "job_id": job_id}, status=201)
 
 
 async def _handle_delete_document(env: Any, document_id: str) -> Response:

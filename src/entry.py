@@ -44,8 +44,9 @@ def _route_modules():
     from neocortex.llm.routes import handle as handle_llm
     from neocortex.jobs.routes import handle as handle_jobs
     from neocortex.knowledge.routes import handle as handle_knowledge
+    from neocortex.knowledge.search_routes import handle as handle_knowledge_search
 
-    return (handle_auth, handle_llm, handle_jobs, handle_knowledge)
+    return (handle_auth, handle_llm, handle_jobs, handle_knowledge, handle_knowledge_search)
 
 
 def _path_of(request) -> str:
@@ -142,3 +143,17 @@ class AutopilotWorkflow(WorkflowEntrypoint):
             return {"ok": True, "step": "autopilot-noop"}
 
         return await noop()
+
+
+class KnowledgeIndexWorkflow(WorkflowEntrypoint):
+    async def run(self, event, step):
+        document_id = event.payload["document_id"]
+
+        @step.do("process-document")
+        async def process():
+            from neocortex.knowledge.ingestion import process_document
+
+            await process_document(self.env, document_id)
+            return {"ok": True, "document_id": document_id}
+
+        return await process()

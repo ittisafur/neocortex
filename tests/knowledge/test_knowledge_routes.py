@@ -6,6 +6,7 @@ module installed for this test package only).
 
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any
 
@@ -61,6 +62,18 @@ _DOC_COLUMNS = ("id", "profile_id", "filename", "r2_key", "content_type", "byte_
 
 _ICP_COLUMNS = ("id", "profile_id", "version", "title", "prompt", "icp_json", "created_at", "updated_at")
 
+_JOB_COLUMNS = (
+    "id",
+    "type",
+    "entity_type",
+    "entity_id",
+    "workflow_instance_id",
+    "payload_json",
+    "error",
+    "created_at",
+    "updated_at",
+)
+
 
 class _FakeD1Result:
     def __init__(self, success: bool = True, results: list | None = None, meta: dict | None = None) -> None:
@@ -100,6 +113,7 @@ class FakeD1:
         self.documents: dict[str, dict] = {}
         self.chunks: dict[str, dict] = {}
         self.icps: dict[str, dict] = {}
+        self.jobs: dict[str, dict] = {}
 
     def prepare(self, sql: str) -> _FakeD1Stmt:
         return _FakeD1Stmt(self, sql)
@@ -148,6 +162,49 @@ class FakeD1:
             row = dict(zip(_DOC_COLUMNS, params))
             row.update({"status": "pending", "version": 1, "active": 1, "error": "", "processed_at": ""})
             self.documents[row["id"]] = row
+            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
+        if n.startswith("UPDATE KNOWLEDGE_DOCUMENTS SET R2_KEY"):
+            r2_key, document_id = params
+            self.documents[document_id]["r2_key"] = r2_key
+            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
+
+        if n.startswith("INSERT INTO JOBS"):
+            (
+                job_id,
+                type_,
+                entity_type,
+                entity_id,
+                workflow_instance_id,
+                payload_json,
+                error,
+                created_at,
+                updated_at,
+            ) = params
+            self.jobs[job_id] = {
+                "id": job_id,
+                "type": type_,
+                "status": "queued",
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "workflow_instance_id": workflow_instance_id,
+                "payload_json": payload_json,
+                "error": error,
+                "created_at": created_at,
+                "updated_at": updated_at,
+            }
+            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
+        if n.startswith("UPDATE JOBS SET WORKFLOW_INSTANCE_ID"):
+            workflow_instance_id, updated_at, job_id = params
+            row = self.jobs[job_id]
+            row["workflow_instance_id"] = workflow_instance_id
+            row["updated_at"] = updated_at
+            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
+        if n.startswith("UPDATE JOBS SET STATUS"):
+            status, error, updated_at, job_id = params
+            row = self.jobs[job_id]
+            row["status"] = status
+            row["error"] = error
+            row["updated_at"] = updated_at
             return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
 
         if n.startswith("INSERT INTO ICPS"):
@@ -218,9 +275,49 @@ class FakeD1:
         raise NotImplementedError(f"FakeD1._first doesn't know how to handle: {sql!r}")
 
 
+class FakeR2Bucket:
+    """Fake for `env.KNOWLEDGE` — just enough of the R2 `.put()` surface
+    for `_handle_upload_document` to write the uploaded bytes against."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    async def put(self, key: str, value: bytes, **_kwargs) -> None:
+        self.objects[key] = value
+
+
+class FakeWorkflowInstance:
+    def __init__(self, instance_id: str) -> None:
+        self.id = instance_id
+
+
+class FakeWorkflowBinding:
+    """Fake for `env.KNOWLEDGE_INDEX_WORKFLOW` — `.create(params)` ->
+    a new instance with `.id`, mirroring `_FakeWorkflowBinding` in
+    `tests/jobs/test_routes.py` but accepting the params-passing shape
+    this route guesses at (`{"params": {...}}`)."""
+
+    def __init__(self) -> None:
+        self._next = 0
+        self.create_calls: list[Any] = []
+
+    async def create(self, *args: Any, **kwargs: Any) -> FakeWorkflowInstance:
+        self.create_calls.append(args[0] if args else kwargs)
+        self._next += 1
+        return FakeWorkflowInstance(f"wf-knowledge-{self._next}")
+
+
 class FakeEnv:
-    def __init__(self, db: FakeD1) -> None:
+    def __init__(
+        self,
+        db: FakeD1,
+        r2: FakeR2Bucket | None = None,
+        workflow: FakeWorkflowBinding | None = None,
+    ) -> None:
         self.DB = db
+        self.KNOWLEDGE = r2 if r2 is not None else FakeR2Bucket()
+        if workflow is not None:
+            self.KNOWLEDGE_INDEX_WORKFLOW = workflow
 
 
 class FakeRequest:
@@ -545,3 +642,143 @@ async def test_set_icp_status_to_approved_succeeds():
     body = json.loads(resp.body)
     assert body["icp"]["status"] == "approved"
     assert body["icp"]["approved_at"] != ""
+
+
+# ---------------------------------------------------------------------------
+# POST /api/profiles/{id}/documents — upload + durable ingestion kickoff
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_upload_document_happy_path_returns_201_with_job_id():
+    db = FakeD1()
+    workflow = FakeWorkflowBinding()
+    env = FakeEnv(db, workflow=workflow)
+    created = json.loads(
+        (await handle(FakeRequest(body={"name": "Acme"}), env, "/api/profiles", "POST")).body
+    )["profile"]
+    profile_id = created["id"]
+
+    raw_bytes = b"%PDF-1.4 totally a pdf"
+    body = {
+        "filename": "contract.pdf",
+        "content_type": "application/pdf",
+        "content_base64": base64.b64encode(raw_bytes).decode("ascii"),
+    }
+
+    resp = await handle(
+        FakeRequest(body=body), env, f"/api/profiles/{profile_id}/documents", "POST"
+    )
+
+    assert resp.status == 201
+    payload = json.loads(resp.body)
+    assert payload["ok"] is True
+    assert "job_id" in payload
+    doc = payload["document"]
+    assert doc["profile_id"] == profile_id
+    assert doc["filename"] == "contract.pdf"
+    assert doc["r2_key"] == f"knowledge/{profile_id}/{doc['id']}/contract.pdf"
+
+    # The R2 object was actually written at the final (re-keyed) location.
+    assert env.KNOWLEDGE.objects[doc["r2_key"]] == raw_bytes
+
+    # The job row is linked to a live Workflow instance and marked running.
+    job_row = db.jobs[payload["job_id"]]
+    assert job_row["type"] == "knowledge_index"
+    assert job_row["entity_id"] == doc["id"]
+    assert job_row["status"] == "running"
+    assert job_row["workflow_instance_id"] == "wf-knowledge-1"
+    assert workflow.create_calls == [{"params": {"document_id": doc["id"]}}]
+
+
+@pytest.mark.asyncio
+async def test_upload_document_404_for_unknown_profile():
+    env = FakeEnv(FakeD1())
+
+    body = {
+        "filename": "contract.pdf",
+        "content_type": "application/pdf",
+        "content_base64": base64.b64encode(b"hi").decode("ascii"),
+    }
+    resp = await handle(
+        FakeRequest(body=body), env, "/api/profiles/does-not-exist/documents", "POST"
+    )
+
+    assert resp.status == 404
+
+
+@pytest.mark.asyncio
+async def test_upload_document_400_when_missing_required_fields():
+    db = FakeD1()
+    env = FakeEnv(db)
+    created = json.loads(
+        (await handle(FakeRequest(body={"name": "Acme"}), env, "/api/profiles", "POST")).body
+    )["profile"]
+    profile_id = created["id"]
+
+    missing_filename = await handle(
+        FakeRequest(body={"content_base64": base64.b64encode(b"hi").decode("ascii")}),
+        env,
+        f"/api/profiles/{profile_id}/documents",
+        "POST",
+    )
+    assert missing_filename.status == 400
+
+    missing_content = await handle(
+        FakeRequest(body={"filename": "a.pdf"}),
+        env,
+        f"/api/profiles/{profile_id}/documents",
+        "POST",
+    )
+    assert missing_content.status == 400
+
+
+@pytest.mark.asyncio
+async def test_upload_document_400_when_payload_exceeds_max_bytes():
+    db = FakeD1()
+    env = FakeEnv(db)
+    created = json.loads(
+        (await handle(FakeRequest(body={"name": "Acme"}), env, "/api/profiles", "POST")).body
+    )["profile"]
+    profile_id = created["id"]
+
+    from neocortex.knowledge.routes import MAX_DOC_BYTES
+
+    oversized = base64.b64encode(b"x" * (MAX_DOC_BYTES + 1)).decode("ascii")
+    resp = await handle(
+        FakeRequest(body={"filename": "big.pdf", "content_base64": oversized}),
+        env,
+        f"/api/profiles/{profile_id}/documents",
+        "POST",
+    )
+
+    assert resp.status == 400
+    assert "doc_1" not in db.documents  # no partial row left behind
+    assert len(db.documents) == 0
+
+
+@pytest.mark.asyncio
+async def test_upload_document_works_without_a_live_workflow_binding():
+    """If `KNOWLEDGE_INDEX_WORKFLOW` isn't bound (e.g. not yet deployed),
+    the upload still succeeds and creates a `queued` job — it just can't
+    kick off a live Workflow instance for it."""
+    db = FakeD1()
+    env = FakeEnv(db)  # no `workflow=` kwarg -> no KNOWLEDGE_INDEX_WORKFLOW attr
+    created = json.loads(
+        (await handle(FakeRequest(body={"name": "Acme"}), env, "/api/profiles", "POST")).body
+    )["profile"]
+    profile_id = created["id"]
+
+    body = {
+        "filename": "contract.pdf",
+        "content_base64": base64.b64encode(b"hello world").decode("ascii"),
+    }
+    resp = await handle(
+        FakeRequest(body=body), env, f"/api/profiles/{profile_id}/documents", "POST"
+    )
+
+    assert resp.status == 201
+    payload = json.loads(resp.body)
+    job_row = db.jobs[payload["job_id"]]
+    assert job_row["status"] == "queued"
+    assert job_row["workflow_instance_id"] == ""

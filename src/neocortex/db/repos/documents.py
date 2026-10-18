@@ -87,6 +87,22 @@ class DocumentsRepo:
             document_id,
         )
 
+    async def set_r2_key(self, document_id: str, r2_key: str) -> None:
+        """Re-key a document's R2 object pointer after upload.
+
+        Needed because the real R2 key (`document_object_key(profile_id,
+        document_id, filename)`) depends on the id this repo's own
+        `create()` generates, so the upload route creates the row first
+        with a placeholder key, then calls this once the real id is known
+        — mirrors the `UPDATE knowledge_documents SET r2_key = ?` follow-up
+        in `atlas-legacy/src/routes/knowledge.ts`'s upload handler.
+        """
+        await self._db.run(
+            "UPDATE knowledge_documents SET r2_key = ? WHERE id = ?",
+            r2_key,
+            document_id,
+        )
+
     async def set_active(self, document_id: str, active: bool) -> None:
         await self._db.run(
             "UPDATE knowledge_documents SET active = ? WHERE id = ?",

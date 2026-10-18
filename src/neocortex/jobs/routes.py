@@ -35,6 +35,7 @@ from neocortex.db.repos.jobs import JobsRepo
 _WORKFLOW_BINDINGS = {
     "spike": "SPIKE_WORKFLOW",
     "autopilot": "AUTOPILOT_WORKFLOW",
+    "knowledge_index": "KNOWLEDGE_INDEX_WORKFLOW",
 }
 
 
