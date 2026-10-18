@@ -15,6 +15,7 @@ Replaces Scout (`lead-gen`), Atlas (`atlas-legacy`), and the Sales Agent Worker 
 | Files | R2 (`neocortex-knowledge`) |
 | Vectors | Vectorize (`neocortex-index`, 1024-d cosine) |
 | AI | OpenRouter (chat) + Workers AI (embeddings / fallback) |
+| Observability | Workers Logs + Traces at 100% sample (`observability.traces.enabled`) |
 | SPA | React 19 + Vite + Tailwind (Phase 4 dashboard in `web/`) |
 | Voice | LiveKit Cloud agent in `voice/` (`WORKER_URL` → this Worker) |
 

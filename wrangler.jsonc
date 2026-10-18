@@ -127,8 +127,22 @@
   "placement": {
     "mode": "smart"
   },
+  // Full Workers Logs + Traces (100% sample). Top-level `enabled` alone does
+  // NOT turn on traces — `traces.enabled` is required. View in dashboard:
+  // Workers & Pages → neocortex → Observability (Logs / Traces).
   "observability": {
     "enabled": true,
-    "head_sampling_rate": 1
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "invocation_logs": true,
+      "persist": true
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "persist": true
+    }
   }
 }

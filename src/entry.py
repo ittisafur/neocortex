@@ -32,9 +32,12 @@ re-measuring `pywrangler deploy` startup time first.
 from __future__ import annotations
 
 import json
+import time
 from urllib.parse import urlparse
 
 from workers import Response, WorkerEntrypoint, WorkflowEntrypoint
+
+from neocortex.obs import log_error, log_event
 
 
 def _route_modules():
@@ -111,33 +114,69 @@ class Default(WorkerEntrypoint):
     async def fetch(self, request):
         path = _path_of(request)
         method = (request.method or "GET").upper()
+        started = time.perf_counter()
+        status = 500
+        handler = "dispatch"
 
-        if path in ("/health", "/api/health") and method == "GET":
-            return await _handle_health(self.env)
+        try:
+            if path in ("/health", "/api/health") and method == "GET":
+                handler = "health"
+                response = await _handle_health(self.env)
+            elif path == "/api/spike/workflow" and method == "POST":
+                handler = "spike_workflow"
+                response = await _handle_spike_workflow(self.env)
+            else:
+                response = None
+                for module_handle in _route_modules():
+                    response = await module_handle(request, self.env, path, method)
+                    if response is not None:
+                        handler = getattr(module_handle, "__module__", "route")
+                        break
 
-        if path == "/api/spike/workflow" and method == "POST":
-            return await _handle_spike_workflow(self.env)
+                if response is None:
+                    if path.startswith("/api/") or path.startswith("/internal/"):
+                        handler = "api_404"
+                        response = Response(
+                            json.dumps({"error": "not found", "path": path}),
+                            status=404,
+                            headers={"content-type": "application/json"},
+                        )
+                    elif hasattr(self.env, "ASSETS") and self.env.ASSETS is not None:
+                        handler = "assets"
+                        response = await self.env.ASSETS.fetch(request)
+                    else:
+                        handler = "fallback_404"
+                        response = Response(
+                            json.dumps({"error": "not found", "path": path}),
+                            status=404,
+                            headers={"content-type": "application/json"},
+                        )
 
-        for module_handle in _route_modules():
-            response = await module_handle(request, self.env, path, method)
-            if response is not None:
-                return response
-
-        if path.startswith("/api/") or path.startswith("/internal/"):
-            return Response(
-                json.dumps({"error": "not found", "path": path}),
-                status=404,
-                headers={"content-type": "application/json"},
+            status = int(getattr(response, "status", 200) or 200)
+            return response
+        except Exception as exc:
+            log_error(
+                "request_failed",
+                exc,
+                method=method,
+                path=path,
+                handler=handler,
             )
-
-        if hasattr(self.env, "ASSETS") and self.env.ASSETS is not None:
-            return await self.env.ASSETS.fetch(request)
-
-        return Response(
-            json.dumps({"error": "not found", "path": path}),
-            status=404,
-            headers={"content-type": "application/json"},
-        )
+            raise
+        finally:
+            # Skip noisy asset static-file chatter; keep API / internal / health.
+            if handler != "assets" or path.startswith("/api/") or path.startswith(
+                "/internal/"
+            ):
+                duration_ms = round((time.perf_counter() - started) * 1000, 2)
+                log_event(
+                    "request",
+                    method=method,
+                    path=path,
+                    status=status,
+                    handler=handler,
+                    duration_ms=duration_ms,
+                )
 
 
 class SpikeWorkflow(WorkflowEntrypoint):

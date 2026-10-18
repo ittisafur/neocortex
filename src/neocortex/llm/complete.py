@@ -23,6 +23,7 @@ from neocortex.db.d1 import D1, _to_py
 from neocortex.llm.budget import has_budget, record_usage
 from neocortex.llm.router import route
 from neocortex.llm.types import ProviderPlan
+from neocortex.obs import log_event
 
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 _DEFAULT_MAX_TOKENS = 2048
@@ -176,7 +177,18 @@ async def chat_complete(
             credits=credits,
             meta={"model": plan.model, "task": task},
         )
+        log_event(
+            "llm_complete",
+            task=task,
+            operation=op,
+            provider=plan.provider,
+            model=_openrouter_model(env, plan)
+            if plan.provider == "openrouter"
+            else plan.model,
+            credits=credits,
+        )
         return text, plan
 
     detail = "; ".join(errors) if errors else "empty chain"
+    log_event("llm_complete_exhausted", task=task, operation=op, detail=detail)
     raise ValueError(f"chat_complete({task!r}) exhausted providers: {detail}")
