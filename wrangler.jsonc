@@ -1,0 +1,81 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "neocortex",
+  "main": "src/entry.py",
+  "compatibility_date": "2025-09-01",
+  "compatibility_flags": ["python_workers", "python_workflows"],
+  "limits": {
+    "cpu_ms": 300000
+  },
+  "vars": {
+    "ENVIRONMENT": "development"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "neocortex-db",
+      "database_id": "75d86fa1-41eb-488e-866c-8c8938a24a94",
+      "migrations_dir": "infra/migrations"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "CACHE",
+      "id": "4bf5d6d66959417a8d66df8388d946a9"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "KNOWLEDGE",
+      "bucket_name": "neocortex-knowledge"
+    }
+  ],
+  "vectorize": [
+    {
+      "binding": "VECTORIZE",
+      "index_name": "neocortex-index"
+    }
+  ],
+  "ai": {
+    "binding": "AI",
+    "remote": true
+  },
+  "assets": {
+    "directory": "web/dist",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/internal/*", "/webhooks/*", "/health"]
+  },
+  "workflows": [
+    {
+      "name": "neocortex-spike",
+      "binding": "SPIKE_WORKFLOW",
+      "class_name": "SpikeWorkflow"
+    },
+    {
+      "name": "neocortex-autopilot",
+      "binding": "AUTOPILOT_WORKFLOW",
+      "class_name": "AutopilotWorkflow",
+      "schedules": ["0 */6 * * *"]
+    }
+  ],
+  "placement": {
+    "mode": "smart"
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+  "env": {
+    "production": {
+      "vars": {
+        "ENVIRONMENT": "production"
+      },
+      "routes": [
+        {
+          "pattern": "neocortex.ittisafur.com",
+          "custom_domain": true
+        }
+      ]
+    }
+  }
+}

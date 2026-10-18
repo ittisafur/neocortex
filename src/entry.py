@@ -1,0 +1,142 @@
+"""Worker entrypoint — bare WorkerEntrypoint + domain-module dispatch.
+
+FastAPI and Starlette were both tried for the HTTP surface and both blew the
+Python Worker's 1-second cold-start CPU budget once their dependency trees
+(Pydantic, OpenTelemetry) were vendored and measured against a real deploy
+(1144ms and 1623ms respectively; see .notes/knowledge-base/architecture.md).
+So the HTTP surface is a bare `workers.WorkerEntrypoint` with a small
+hand-rolled dispatch convention instead of ASGI:
+
+    async def handle(request, env, path: str, method: str) -> Response | None
+
+Each domain module (neocortex.auth.routes, neocortex.llm.routes, ...) is tried
+in order; the first one to return non-None wins. Anything left unhandled
+falls through to the ASSETS binding (the SPA) or a JSON 404.
+
+LAZY IMPORTS, ON PURPOSE: route modules are imported inside `fetch()`, not
+at module top level. Cloudflare snapshots Worker memory right after the
+top-level code finishes executing, and validates that top-level execution
+against a 1-second CPU budget. Measured on this account: a bare entrypoint
+with zero domain modules = 516ms; adding just two modules (auth + llm) as
+EAGER top-level imports pushed it to 865-904ms with no new third-party
+dependencies at all — pure code-volume cost, not package weight. At that
+growth rate, importing Atlas + Scout + Voice's route modules eagerly would
+blow the 1s ceiling outright with correct, lightweight, stdlib-only code.
+Lazy-importing shifts that parse/exec cost from the hard startup-validation
+limit to the first real request's CPU budget (configurable up to 5 minutes,
+`limits.cpu_ms` in wrangler.jsonc) — slightly slower on true cold start,
+never a hard failure. Do not revert this to eager imports without
+re-measuring `pywrangler deploy` startup time first.
+"""
+
+from __future__ import annotations
+
+import json
+from urllib.parse import urlparse
+
+from workers import Response, WorkerEntrypoint, WorkflowEntrypoint
+
+
+def _route_modules():
+    """Imported lazily (see module docstring) — add new domain modules'
+    `handle` functions here as later phases land."""
+    from neocortex.auth.routes import handle as handle_auth
+    from neocortex.llm.routes import handle as handle_llm
+
+    return (handle_auth, handle_llm)
+
+
+def _path_of(request) -> str:
+    url = request.url
+    raw = url if isinstance(url, str) else getattr(url, "pathname", str(url))
+    if "://" in raw:
+        raw = urlparse(raw).path
+    return raw
+
+
+async def _handle_health(env) -> Response:
+    body = {
+        "ok": True,
+        "service": "neocortex",
+        "version": "0.1.0",
+        "environment": getattr(env, "ENVIRONMENT", "unknown"),
+        "framework": "workers-entrypoint",
+        "routes": {
+            "dispatch": "handle(request, env, path, method) -> Response | None",
+            "modules": [m.__module__ for m in _route_modules()],
+        },
+    }
+    return Response(json.dumps(body), headers={"content-type": "application/json"})
+
+
+async def _handle_spike_workflow(env) -> Response:
+    if not hasattr(env, "SPIKE_WORKFLOW"):
+        return Response(
+            json.dumps({"ok": False, "error": "SPIKE_WORKFLOW binding missing"}),
+            status=503,
+            headers={"content-type": "application/json"},
+        )
+    instance = await env.SPIKE_WORKFLOW.create()
+    instance_id = getattr(instance, "id", None)
+    return Response(
+        json.dumps({"ok": True, "instance_id": str(instance_id or instance)}),
+        headers={"content-type": "application/json"},
+    )
+
+
+class Default(WorkerEntrypoint):
+    async def fetch(self, request):
+        path = _path_of(request)
+        method = (request.method or "GET").upper()
+
+        if path in ("/health", "/api/health") and method == "GET":
+            return await _handle_health(self.env)
+
+        if path == "/api/spike/workflow" and method == "POST":
+            return await _handle_spike_workflow(self.env)
+
+        for module_handle in _route_modules():
+            response = await module_handle(request, self.env, path, method)
+            if response is not None:
+                return response
+
+        if path.startswith("/api/") or path.startswith("/internal/"):
+            return Response(
+                json.dumps({"error": "not found", "path": path}),
+                status=404,
+                headers={"content-type": "application/json"},
+            )
+
+        if hasattr(self.env, "ASSETS") and self.env.ASSETS is not None:
+            return await self.env.ASSETS.fetch(request)
+
+        return Response(
+            json.dumps({"error": "not found", "path": path}),
+            status=404,
+            headers={"content-type": "application/json"},
+        )
+
+
+class SpikeWorkflow(WorkflowEntrypoint):
+    async def run(self, event, step):
+        @step.do("ping")
+        async def ping():
+            return {"ok": True, "step": "ping"}
+
+        result = await ping()
+        await step.sleep("brief-pause", "2 seconds")
+
+        @step.do("pong")
+        async def pong():
+            return {"ok": True, "step": "pong", "prior": result}
+
+        return await pong()
+
+
+class AutopilotWorkflow(WorkflowEntrypoint):
+    async def run(self, event, step):
+        @step.do("noop")
+        async def noop():
+            return {"ok": True, "step": "autopilot-noop"}
+
+        return await noop()

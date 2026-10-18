@@ -1,0 +1,113 @@
+# Neocortex
+
+Neocortex GTM cortex — company knowledge, lead pipeline, and voice desk in **one** Cloudflare Python Worker.
+
+Replaces Scout (`lead-gen`), Atlas (`atlas-legacy`), and the Sales Agent Worker (`sales-agent`). The LiveKit voice agent stays a separate process under `voice/` (not yet ported).
+
+## Stack
+
+| Layer | Choice |
+|---|---|
+| API | Bare `workers.WorkerEntrypoint` + a custom dispatch convention (see below) — **not** ASGI/FastAPI |
+| Jobs | Cloudflare Workflows (Python) |
+| DB | Cloudflare D1 (`neocortex-db`) |
+| Cache | KV (`scout-legacy-cache`) |
+| Files | R2 (`neocortex-knowledge`) |
+| Vectors | Vectorize (`neocortex-index`, 1024-d cosine) |
+| AI | Workers AI + free/cheap LLM router |
+| SPA | React + Vite (placeholder today, real build in Phase 4) |
+| Voice | LiveKit Cloud agent (separate deploy, not yet ported) |
+
+Production: `https://neocortex.ittisafur.com` (DNS not cut over yet — live today at `https://neocortex.ittiworker.workers.dev`).
+
+### Why not FastAPI/ASGI?
+
+Python Workers snapshot memory right after top-level module code finishes
+executing, and reject deploys whose startup CPU time exceeds 1 second. We
+measured FastAPI (1.1-1.4s) and bare Starlette (1.6s) both blowing that
+budget on this account, purely from Pydantic/OpenTelemetry import weight —
+before any of our own code ran. We dropped ASGI entirely for a bare
+`WorkerEntrypoint` with zero third-party runtime dependencies.
+
+Each domain module exposes:
+
+```python
+async def handle(request, env, path: str, method: str) -> Response | None
+```
+
+`Default.fetch()` in `src/entry.py` tries each registered module in order;
+the first non-`None` response wins. Unmatched `/api/*`/`/internal/*` paths
+get a JSON 404; everything else falls through to the `ASSETS` binding (the
+SPA). Route modules are imported **lazily inside `fetch()`**, not at
+top-level — see the docstring in `src/entry.py` for why (startup budget is
+tight and shrinks with every file added; this buys headroom for Atlas,
+Scout, and Voice without re-blowing the limit).
+
+## Local setup
+
+```bash
+uv sync --group dev
+cp .dev.vars.example .dev.vars
+# fill in SESSION_SECRET / SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD
+
+uv run pywrangler d1 migrations apply neocortex-db --local
+uv run pywrangler dev
+```
+
+- Health: `http://127.0.0.1:8787/api/health`
+- Spike workflow: `POST http://127.0.0.1:8787/api/spike/workflow`
+
+This is a Python Worker: always use `pywrangler`, never plain `wrangler`.
+Plain `wrangler dev`/`deploy` skips the step that vendors `pyproject.toml`
+dependencies into `python_modules/`, and the Worker will fail to import.
+
+## Deploy
+
+```bash
+uv run pywrangler d1 migrations apply neocortex-db --remote
+uv run pywrangler deploy --env production
+```
+
+GitHub Actions on `main` runs the same path (`.github/workflows/deploy.yml`:
+verify → deploy → smoke). Repo secrets required: `CLOUDFLARE_API_TOKEN`,
+`CLOUDFLARE_ACCOUNT_ID`, `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD`.
+
+## Phase status
+
+- **0a** Repo + D1 + scaffold — done
+- **0** Workers + Workflows + cron-via-schedules spike — done
+- **0b** Auth (PBKDF2 sessions, cookie-based) — done
+- **0d** LLM router + budget ledger — done (routing table only; no live provider calls wired yet)
+- Later: Atlas, Scout, voice, UI, data migration, cutover
+
+## Current endpoints
+
+- `GET /api/health` — service status + registered route modules
+- `POST /api/spike/workflow` — kicks off `SpikeWorkflow`, returns an `instance_id`
+- `POST /api/auth/seed` — one-time bootstrap of the admin user from `env.SEED_ADMIN_EMAIL`/`SEED_ADMIN_PASSWORD` (ignores request body by design — no public signup)
+- `POST /api/auth/login` / `GET /api/auth/me` / `POST /api/auth/logout`
+- `GET /api/llm/budget` — today's per-provider usage against budget caps
+- `GET /` — SPA placeholder (real UI lands in Phase 4)
+
+## Testing
+
+```bash
+uv run pytest -v
+```
+
+End-to-end smoke test against a live deploy (requires `SEED_ADMIN_EMAIL`/
+`SEED_ADMIN_PASSWORD` env vars to exercise the full auth chain; otherwise
+those checks skip cleanly):
+
+```bash
+SEED_ADMIN_EMAIL=... SEED_ADMIN_PASSWORD=... \
+  BASE_URL=https://neocortex.ittiworker.workers.dev bash scripts/smoke.sh
+```
+
+## Known upstream quirks
+
+- **D1 + `None`**: binding a Python `None` into a D1 prepared statement via
+  `workers-py` 1.17.8 throws `D1_TYPE_ERROR: Type 'undefined' not supported
+  for value 'undefined'`, even though D1 documents `null` as supported.
+  `neocortex.db.d1.D1` raises a clear `D1Error` if you try — pass a concrete
+  default (`""`, `0`) instead. See the comment above `D1Error` for details.

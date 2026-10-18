@@ -1,0 +1,17 @@
+{
+  "name": "neocortex",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler d1 migrations apply neocortex-db --remote && wrangler deploy --env production",
+    "db:migrate:local": "wrangler d1 migrations apply neocortex-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply neocortex-db --remote"
+  },
+  "devDependencies": {
+    "wrangler": "4.151.1"
+  },
+  "allowScripts": {
+    "workerd@1.20261012.1": true,
+    "esbuild@0.28.2": true
+  }
+}

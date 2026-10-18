@@ -1,0 +1,70 @@
+name: Deploy Neocortex
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: neocortex-production
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --group dev
+      - run: uv run pytest -v
+
+  deploy:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Node deps (wrangler)
+        run: npm ci
+
+      - name: Install Python deps
+        run: uv sync --group dev
+
+      # NOTE: this is a Python Worker. Plain `wrangler deploy` does NOT
+      # vendor the pyproject.toml dependencies into python_modules/ — only
+      # `pywrangler dev`/`pywrangler deploy` run that sync step first. Do
+      # not swap this back to cloudflare/wrangler-action's generic `command:`
+      # string, or production will deploy with an empty/stale python_modules/.
+      - name: Apply D1 migrations + deploy (pywrangler)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          uv run pywrangler d1 migrations apply neocortex-db --remote
+          uv run pywrangler deploy --env production
+
+  smoke:
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Production smoke
+        env:
+          # TODO: switch to https://neocortex.ittisafur.com once the custom
+          # domain DNS is cut over — workers.dev is the only live route today.
+          BASE_URL: https://neocortex.ittiworker.workers.dev
+          # Matches the `wrangler secret put SEED_ADMIN_EMAIL/PASSWORD`
+          # values already set on the production Worker. Lets the smoke
+          # script exercise seed -> login -> me -> logout for real instead
+          # of skipping the auth chain. Rotate both in tandem (secret +
+          # this repo secret) if the admin password ever changes.
+          SEED_ADMIN_EMAIL: ${{ secrets.SEED_ADMIN_EMAIL }}
+          SEED_ADMIN_PASSWORD: ${{ secrets.SEED_ADMIN_PASSWORD }}
+        run: bash scripts/smoke.sh
