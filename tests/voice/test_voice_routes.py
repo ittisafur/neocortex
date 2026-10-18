@@ -266,6 +266,43 @@ async def test_call_drop():
 
 
 @pytest.mark.asyncio
+async def test_calls_live_lists_rooms():
+    env = _Env()
+    await CallLogsRepo(D1(env.DB)).create(
+        phone_number="+15551234567",
+        lead_name="Alex",
+        outcome="",
+        reason="dialing",
+        room="call-15551234567-4242",
+    )
+
+    async def fake_live(e):
+        return [
+            {
+                "room": "call-15551234567-4242",
+                "phone": "+15551234567",
+                "lead_name": "",
+                "participants": 2,
+                "attempt": 1,
+                "operator_drop": False,
+            }
+        ]
+
+    with patch.object(routes_mod, "list_live_call_rooms", AsyncMock(side_effect=fake_live)):
+        res = await handle(
+            _FakeRequest(url="http://x/api/calls/live", headers=_bearer(env)),
+            env,
+            "/api/calls/live",
+            "GET",
+        )
+    assert res.status == 200
+    body = json.loads(res.body)
+    assert body["active_calls"] == 1
+    assert body["rooms"][0]["lead_name"] == "Alex"
+    assert body["rooms"][0]["call_log_id"]
+
+
+@pytest.mark.asyncio
 async def test_call_status():
     env = _Env()
 

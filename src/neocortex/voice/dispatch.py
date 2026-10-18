@@ -38,6 +38,7 @@ from typing import Any
 from workers import fetch
 
 from neocortex.db.d1 import D1
+from neocortex.db.repos.call_logs import CallLogsRepo
 from neocortex.db.repos.error_logs import ErrorLogsRepo
 from neocortex.db.repos.profiles import ProfilesRepo
 from neocortex.voice.livekit_jwt import room_admin_token
@@ -352,8 +353,19 @@ async def dispatch_outbound_call(env: Any, body: dict[str, Any]) -> dict[str, An
     )
     await create_room(env, room_name)
     await create_agent_dispatch(env, room_name, metadata)
+    db = D1(env.DB)
     try:
-        await ErrorLogsRepo(D1(env.DB)).create(
+        await CallLogsRepo(db).create(
+            phone_number=phone,
+            lead_name=str(body.get("lead_name") or ""),
+            outcome="",
+            reason="dialing",
+            room=room_name,
+        )
+    except Exception:
+        pass
+    try:
+        await ErrorLogsRepo(db).create(
             source="worker",
             message=f"Call dispatched to {phone}",
             detail=f"room={room_name} attempt={attempt}",
@@ -399,3 +411,50 @@ async def count_active_rooms(env: Any) -> dict[str, Any]:
         return {"active_calls": len(rooms), "rooms": rooms}
     except Exception:
         return {"active_calls": 0, "rooms": []}
+
+
+async def list_live_call_rooms(env: Any) -> list[dict[str, Any]]:
+    """All call-/sandbox- LiveKit rooms (including empty) for the dial desk.
+
+    Includes rooms with zero participants so a just-dispatched dial shows up
+    before the agent joins. Enriches with phone + lead from room metadata.
+    """
+    lk_url, key, secret = lk_creds(env)
+    if not all(configured(v) for v in (lk_url, key, secret)):
+        return []
+    try:
+        all_rooms = await list_rooms(env)
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    for room in all_rooms:
+        name = str(room.get("name") or "")
+        if not name.startswith(("call-", "sandbox-")):
+            continue
+        n = int(room.get("numParticipants") or room.get("num_participants") or 0)
+        meta: dict[str, Any] = {}
+        raw_meta = room.get("metadata")
+        if isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                parsed = json.loads(raw_meta)
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except (TypeError, ValueError):
+                meta = {}
+        phone = str(meta.get("phone_number") or "")
+        if not phone and name.startswith("call-"):
+            parts = name.split("-")
+            if len(parts) >= 2 and parts[1].isdigit():
+                phone = f"+{parts[1]}"
+        out.append(
+            {
+                "room": name,
+                "phone": phone,
+                "lead_name": str(meta.get("lead_name") or ""),
+                "participants": n,
+                "attempt": int(meta.get("attempt") or 1),
+                "operator_drop": bool(meta.get("operator_drop")),
+            }
+        )
+    out.sort(key=lambda r: r["room"])
+    return out

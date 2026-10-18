@@ -1,4 +1,4 @@
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
 import { PageHeader } from "@/features/voice/PageHeader";
 import { errMessage } from "@/features/voice/err";
@@ -15,6 +15,23 @@ type DialResult = {
   room: string;
   phone: string;
   attempt: number;
+};
+
+type LiveRoom = {
+  room: string;
+  phone: string;
+  lead_name: string;
+  participants: number;
+  attempt: number;
+  operator_drop?: boolean;
+  call_log_id?: string;
+  outcome?: string;
+  reason?: string;
+};
+
+type LiveRoomsResponse = {
+  active_calls: number;
+  rooms: LiveRoom[];
 };
 
 type CallProgress = {
@@ -37,14 +54,13 @@ type CallProgress = {
   } | null;
 };
 
-type LiveState = { phone: string; room: string } | null;
-
 const selectClass =
   "flex h-10 w-full border border-line bg-white px-3 py-2 text-sm text-ink outline-none transition focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20";
 
 export function DialPage() {
-  const [live, setLive] = useState<LiveState>(null);
+  const qc = useQueryClient();
   const [formError, setFormError] = useState("");
+  const [focusRoom, setFocusRoom] = useState<string | null>(null);
 
   const profiles = useQuery({
     queryKey: ["profiles"],
@@ -54,24 +70,47 @@ export function DialPage() {
     },
   });
 
+  const liveRooms = useQuery({
+    queryKey: ["calls", "live"],
+    queryFn: () => api<LiveRoomsResponse>("/api/calls/live"),
+    refetchInterval: 2000,
+  });
+
+  const rooms = liveRooms.data?.rooms || [];
+  const focused = rooms.find((r) => r.room === focusRoom) || rooms[0] || null;
+
   const progress = useQuery({
-    queryKey: ["call-progress", live?.phone, live?.room],
+    queryKey: ["call-progress", focused?.phone, focused?.room],
     queryFn: () =>
       api<CallProgress>(
-        `/api/call-progress?phone=${encodeURIComponent(live!.phone)}&room=${encodeURIComponent(live!.room)}`,
+        `/api/call-progress?phone=${encodeURIComponent(focused!.phone)}&room=${encodeURIComponent(focused!.room)}`,
       ),
-    enabled: Boolean(live?.phone),
-    refetchInterval: live ? 2000 : false,
+    enabled: Boolean(focused?.phone && focused?.room),
+    refetchInterval: focused ? 2000 : false,
   });
 
   const dial = useMutation({
     mutationFn: (body: Record<string, unknown>) =>
       api<DialResult>("/api/call", { method: "POST", body }),
     onSuccess: (data) => {
-      setLive({ phone: data.phone, room: data.room });
+      setFocusRoom(data.room);
       setFormError("");
+      void qc.invalidateQueries({ queryKey: ["calls"] });
     },
     onError: (err) => setFormError(errMessage(err)),
+  });
+
+  const drop = useMutation({
+    mutationFn: (room: string) =>
+      api<{ ok: boolean; dropped: string[] }>("/api/call/drop", {
+        method: "POST",
+        body: { room },
+      }),
+    onSuccess: (_data, room) => {
+      if (focusRoom === room) setFocusRoom(null);
+      void qc.invalidateQueries({ queryKey: ["calls"] });
+      void qc.invalidateQueries({ queryKey: ["call-progress"] });
+    },
   });
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
@@ -106,7 +145,7 @@ export function DialPage() {
       <PageHeader
         eyebrow="Voice"
         title="Dial"
-        description="Place an outbound call with a company profile. Session cookie auth — same as other desk routes."
+        description="Place outbound calls. Live rooms poll every 2s — cancel any active dial from the list."
       />
 
       <div className="grid gap-4 lg:grid-cols-2">
@@ -176,40 +215,123 @@ export function DialPage() {
           <CardHeader>
             <CardTitle>Live status</CardTitle>
             <CardDescription>
-              {live ? `Room ${live.room}` : "No active dial from this page"}
+              {focused
+                ? `Room ${focused.room}`
+                : rooms.length
+                  ? "Select a running call"
+                  : "No active dials"}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
-            {live ? (
+            {focused ? (
               <>
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge variant="accent">{st?.phase || "dialing"}</Badge>
                   {st?.retrying ? <Badge variant="warn">retrying</Badge> : null}
-                  <span className="font-mono text-sm text-ink/70">{live.phone}</span>
+                  {focused.operator_drop ? <Badge variant="danger">dropping</Badge> : null}
+                  <span className="font-mono text-sm text-ink/70">{focused.phone || "—"}</span>
                 </div>
                 <p className="font-display text-lg font-semibold text-ink">
-                  {st?.label || "Dialing"}
+                  {st?.label || focused.reason || "Dialing"}
                 </p>
-                <p className="text-sm text-ink/55">{st?.detail || "Waiting for agent to join."}</p>
-                {st?.latest_call ? (
-                  <p className="text-xs text-ink/45">
-                    Latest log: {st.latest_call.outcome || "—"}
-                    {st.latest_call.reason ? ` · ${st.latest_call.reason}` : ""}
-                  </p>
+                <p className="text-sm text-ink/55">
+                  {st?.detail || "Waiting for agent to join."}
+                </p>
+                {focused.lead_name ? (
+                  <p className="text-sm text-ink/55">Lead: {focused.lead_name}</p>
                 ) : null}
                 <div className="font-mono text-xs text-ink/40">
-                  attempt {st?.attempt ?? 1}/{st?.max_attempts ?? 3} · participants{" "}
-                  {st?.participants ?? 0}
+                  attempt {st?.attempt ?? focused.attempt}/{st?.max_attempts ?? 3} · participants{" "}
+                  {st?.participants ?? focused.participants}
                 </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={drop.isPending || focused.operator_drop}
+                  onClick={() => {
+                    if (window.confirm(`Drop call ${focused.phone || focused.room}?`)) {
+                      drop.mutate(focused.room);
+                    }
+                  }}
+                >
+                  {drop.isPending && drop.variables === focused.room ? "Cancelling…" : "Cancel call"}
+                </Button>
+                {drop.isError ? (
+                  <p className="text-sm text-danger">{errMessage(drop.error)}</p>
+                ) : null}
               </>
             ) : (
               <p className="text-sm text-ink/50">
-                Submit the form to dispatch. Progress polls GET /api/call-progress.
+                Submit the form to dispatch. Running calls appear below and in Call log.
               </p>
             )}
           </CardContent>
         </Card>
       </div>
+
+      <Card className="reveal reveal-delay-2">
+        <CardHeader>
+          <CardTitle>Running calls</CardTitle>
+          <CardDescription>
+            GET /api/calls/live · {liveRooms.data?.active_calls ?? rooms.length} active
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-2">
+          {liveRooms.isLoading ? (
+            <p className="text-sm text-ink/50">Loading live rooms…</p>
+          ) : null}
+          {liveRooms.isError ? (
+            <p className="text-sm text-danger">{errMessage(liveRooms.error)}</p>
+          ) : null}
+          {!liveRooms.isLoading && !rooms.length ? (
+            <p className="text-sm text-ink/50">No LiveKit call rooms right now.</p>
+          ) : null}
+          <ul className="divide-y divide-line border border-line">
+            {rooms.map((row) => {
+              const selected = focused?.room === row.room;
+              return (
+                <li
+                  key={row.room}
+                  className={`flex flex-wrap items-center gap-3 px-3 py-2.5 ${selected ? "bg-accent/5" : "bg-white"}`}
+                >
+                  <button
+                    type="button"
+                    className="min-w-0 flex-1 text-left"
+                    onClick={() => setFocusRoom(row.room)}
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge variant={row.operator_drop ? "danger" : "accent"}>
+                        {row.operator_drop ? "dropping" : "live"}
+                      </Badge>
+                      <span className="font-mono text-sm">{row.phone || "—"}</span>
+                      {row.lead_name ? (
+                        <span className="text-sm text-ink/55">{row.lead_name}</span>
+                      ) : null}
+                    </div>
+                    <p className="mt-0.5 font-mono text-xs text-ink/40">
+                      {row.room} · {row.participants} participant
+                      {row.participants === 1 ? "" : "s"}
+                    </p>
+                  </button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={drop.isPending || row.operator_drop}
+                    onClick={() => {
+                      if (window.confirm(`Cancel dial to ${row.phone || row.room}?`)) {
+                        drop.mutate(row.room);
+                      }
+                    }}
+                  >
+                    {drop.isPending && drop.variables === row.room ? "…" : "Cancel"}
+                  </Button>
+                </li>
+              );
+            })}
+          </ul>
+        </CardContent>
+      </Card>
     </div>
   );
 }

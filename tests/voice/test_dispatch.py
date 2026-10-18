@@ -132,6 +132,13 @@ async def test_dispatch_outbound_call_creates_room_and_dispatch():
     assert meta["phone_number"] == "+15551234567"
     assert meta["company_profile_id"] == profile["id"]
     assert meta["attempt"] == 2
+    from neocortex.db.repos.call_logs import CallLogsRepo
+
+    seeded = await CallLogsRepo(D1(env.DB)).get_by_room(result["room"])
+    assert seeded is not None
+    assert seeded["phone_number"] == "+15551234567"
+    assert seeded["outcome"] == ""
+    assert seeded["reason"] == "dialing"
 
 
 @pytest.mark.asyncio

@@ -21,7 +21,13 @@ function outcomeVariant(outcome: string): "ok" | "danger" | "warn" | "outline" |
     return "danger";
   if (outcome === "voicemail" || outcome === "callback_requested") return "warn";
   if (outcome) return "accent";
-  return "outline";
+  return "accent";
+}
+
+function outcomeLabel(outcome: string, reason: string): string {
+  if (outcome) return outcome;
+  if (reason === "dialing") return "in_progress";
+  return "in_progress";
 }
 
 function formatDuration(seconds: number): string {
@@ -36,7 +42,7 @@ export function CallsPage() {
   const calls = useQuery({
     queryKey: ["calls"],
     queryFn: () => api<CallLog[]>("/api/calls?limit=50"),
-    refetchInterval: 15_000,
+    refetchInterval: 5_000,
   });
 
   const rows = useMemo(() => {
@@ -92,9 +98,9 @@ export function CallsPage() {
                 <TableCell>
                   <div className="space-y-1">
                     <Badge variant={outcomeVariant(call.outcome || "")}>
-                      {call.outcome || "pending"}
+                      {outcomeLabel(call.outcome || "", call.reason || "")}
                     </Badge>
-                    {call.reason ? (
+                    {call.reason && call.reason !== "dialing" ? (
                       <p className="text-xs text-ink/45 line-clamp-2">{call.reason}</p>
                     ) : null}
                   </div>

@@ -546,14 +546,14 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
         outcome = str(body.get("outcome") or "")
         reason = str(body.get("reason") or "")
         room = str(body.get("room") or "")
-        await CallLogsRepo(db).create(
+        await CallLogsRepo(db).complete_by_room(
+            room,
             phone_number=phone_number,
             lead_name=str(body.get("lead_name") or ""),
             outcome=outcome,
             reason=reason,
             duration_seconds=int(body.get("duration_seconds") or 0),
             transcript=str(body.get("transcript") or ""),
-            room=room,
         )
         if outcome in FINAL_OUTCOMES:
             tasks = CallTasksRepo(db)

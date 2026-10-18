@@ -42,6 +42,7 @@ from neocortex.voice.dispatch import (
     create_room,
     delete_room,
     dispatch_outbound_call,
+    list_live_call_rooms,
     list_participants,
     list_rooms,
     livekit_agent_ready,
@@ -431,14 +432,8 @@ async def note_operator_drop(env: Any, room: str, write_call_row: bool = False) 
     outcome = str((existing or {}).get("outcome") or "").strip()
     if existing and outcome in _FINAL_OUTCOMES:
         return
-    if existing and not outcome:
-        await calls.set_outcome(
-            existing["id"],
-            outcome="operator_dropped",
-            reason="operator dropped the room",
-        )
-        return
-    await calls.create(
+    await calls.complete_by_room(
+        room,
         phone_number=(existing or {}).get("phone_number")
         or phone_from_call_room(room)
         or "unknown",
@@ -446,7 +441,7 @@ async def note_operator_drop(env: Any, room: str, write_call_row: bool = False) 
         outcome="operator_dropped",
         reason="operator dropped the room",
         duration_seconds=int((existing or {}).get("duration_seconds") or 0),
-        room=room,
+        transcript=str((existing or {}).get("transcript") or ""),
     )
 
 
@@ -733,9 +728,25 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
             },
         )
 
+    if path == "/api/calls/live" and method == "GET":
+        live = await list_live_call_rooms(env)
+        logs = CallLogsRepo(db)
+        for item in live:
+            row = await logs.get_by_room(str(item.get("room") or ""))
+            if not row:
+                continue
+            if not item.get("phone"):
+                item["phone"] = row.get("phone_number") or ""
+            if not item.get("lead_name"):
+                item["lead_name"] = row.get("lead_name") or ""
+            item["call_log_id"] = row.get("id")
+            item["outcome"] = row.get("outcome") or ""
+            item["reason"] = row.get("reason") or ""
+        return _json({"active_calls": len(live), "rooms": live})
+
     if path.startswith("/api/calls/") and method == "GET":
         call_id = path[len("/api/calls/") :]
-        if not call_id or "/" in call_id:
+        if not call_id or "/" in call_id or call_id == "live":
             return None
         call = await CallLogsRepo(db).get(call_id)
         if not call:
@@ -879,6 +890,8 @@ def _owns(path: str, method: str) -> bool:
     if path.startswith("/api/call-tasks/") and method == "POST" and path.endswith("/dial"):
         return True
     if path == "/api/calls" and method == "GET":
+        return True
+    if path == "/api/calls/live" and method == "GET":
         return True
     if path.startswith("/api/calls/") and method == "GET":
         return True
