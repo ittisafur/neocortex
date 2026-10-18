@@ -1,0 +1,165 @@
+"""Scout autopilot orchestration — port of lead-gen `AutopilotService`.
+
+Source: `apps/api/src/services/autopilot.ts`. Adaptations for neocortex:
+  - No `workspace_id` (single-tenant).
+  - Discovery is an in-process `run_campaign_discovery` call (no Queues);
+    a `jobs` row is created when possible so the run is pollable.
+  - Enrichment / dossier are called by contract import paths owned by
+    parallel agents; ImportError and runtime failures are swallowed per
+    lead so one missing sibling never aborts the whole cron tick.
+  - Lifecycle statuses and report keys are snake_case / lowercase.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from neocortex.db.d1 import D1
+from neocortex.db.repos.campaigns import CampaignsRepo
+from neocortex.db.repos.jobs import JobsRepo
+
+_ENRICHABLE_LIFECYCLES = frozenset({"qualified", "contact_found", "analyzing"})
+
+
+async def run_autopilot(env: Any) -> dict[str, Any]:
+    """Run one autopilot tick. Returns an `AutopilotReport` dict (snake_case)."""
+    db = D1(env.DB)
+    campaigns_repo = CampaignsRepo(db)
+    jobs_repo = JobsRepo(db)
+
+    campaigns = await campaigns_repo.list_autopilot_campaigns()
+    report: dict[str, Any] = {
+        "ran_at": datetime.now(timezone.utc).isoformat(),
+        "campaigns": [],
+    }
+
+    for campaign in campaigns:
+        campaign_id = campaign["id"]
+        lead_count_row = await db.first(
+            "SELECT COUNT(*) AS c FROM campaign_leads WHERE campaign_id = ?",
+            campaign_id,
+        )
+        lead_count = int(lead_count_row["c"]) if lead_count_row else 0
+        target = int(campaign.get("autopilot_target_leads") or 40)
+        discovery_enqueued = False
+
+        if lead_count < target:
+            filters = campaign.get("filters") or {}
+            needed = min(
+                target - lead_count,
+                int(filters.get("max_results") or 40),
+            )
+            discovery_enqueued = await _maybe_run_discovery(
+                env, db, jobs_repo, campaign_id, needed
+            )
+
+        enriched = 0
+        dossier_count = 0
+        min_score = float(campaign.get("autopilot_min_score") or 0.55)
+        try:
+            scored = await db.all(
+                """
+                SELECT b.id AS business_id,
+                       ls.overall_score AS score,
+                       b.lifecycle_status AS lifecycle
+                FROM campaign_leads cl
+                INNER JOIN businesses b ON b.id = cl.business_id
+                INNER JOIN lead_scores ls ON ls.business_id = b.id
+                WHERE cl.campaign_id = ?
+                  AND ls.overall_score >= ?
+                  AND b.lifecycle_status IN ('qualified', 'contact_found', 'analyzing')
+                LIMIT 20
+                """,
+                campaign_id,
+                min_score,
+            )
+        except Exception:  # noqa: BLE001 — table may lag a migration; skip enrich loop
+            scored = []
+
+        for row in scored:
+            lifecycle = row.get("lifecycle") or ""
+            business_id = row.get("business_id") or ""
+            if not business_id:
+                continue
+
+            if lifecycle in _ENRICHABLE_LIFECYCLES:
+                try:
+                    from neocortex.scout.enrichment_service import run_business_enrichment
+
+                    await run_business_enrichment(env, business_id)
+                    enriched += 1
+                except Exception:  # noqa: BLE001 — ImportError / throttle / missing module
+                    pass
+
+            try:
+                from neocortex.scout.dossier import run_generate_dossier
+
+                result = await run_generate_dossier(env, business_id)
+                if not (isinstance(result, dict) and result.get("skipped")):
+                    dossier_count += 1
+            except Exception:  # noqa: BLE001 — ImportError / skip / missing module
+                pass
+
+        report["campaigns"].append(
+            {
+                "campaign_id": campaign_id,
+                "name": campaign.get("name") or "",
+                "lead_count": lead_count,
+                "target": target,
+                "discovery_enqueued": discovery_enqueued,
+                "enriched": enriched,
+                "dossiers": dossier_count,
+            }
+        )
+
+    return report
+
+
+async def _maybe_run_discovery(
+    env: Any,
+    db: D1,
+    jobs_repo: JobsRepo,
+    campaign_id: str,
+    needed: int,
+) -> bool:
+    """Best-effort discovery trigger. Returns True if discovery was already
+    active or the in-process call completed without raising."""
+    try:
+        active = await db.first(
+            """
+            SELECT id FROM jobs
+            WHERE entity_type = 'campaign' AND entity_id = ?
+              AND type = 'discover_campaign'
+              AND status IN ('queued', 'running')
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            campaign_id,
+        )
+    except Exception:  # noqa: BLE001
+        active = None
+
+    if active is not None:
+        return True
+
+    try:
+        job_id = await jobs_repo.create(
+            type="discover_campaign",
+            entity_type="campaign",
+            entity_id=campaign_id,
+            payload={
+                "campaign_id": campaign_id,
+                "max_results": needed,
+                "source": "autopilot",
+            },
+        )
+    except Exception:  # noqa: BLE001 — fall back to a synthetic id
+        job_id = f"autopilot_{campaign_id}"
+
+    try:
+        from neocortex.scout.discovery import run_campaign_discovery
+
+        await run_campaign_discovery(env, campaign_id, job_id, needed)
+        return True
+    except Exception:  # noqa: BLE001 — best-effort; do not abort the tick
+        return False

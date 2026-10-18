@@ -45,6 +45,10 @@ def _route_modules():
     from neocortex.jobs.routes import handle as handle_jobs
     from neocortex.knowledge.routes import handle as handle_knowledge
     from neocortex.knowledge.search_routes import handle as handle_knowledge_search
+    # ICP import before handle_scout so POST /api/campaigns/from-icp
+    # is claimed before the generic /api/campaigns/* matcher.
+    from neocortex.scout.icp_routes import handle as handle_icp_import
+    from neocortex.scout.insights_routes import handle as handle_insights
     from neocortex.scout.routes import handle as handle_scout
 
     return (
@@ -53,6 +57,8 @@ def _route_modules():
         handle_jobs,
         handle_knowledge,
         handle_knowledge_search,
+        handle_icp_import,
+        handle_insights,
         handle_scout,
     )
 
@@ -146,11 +152,13 @@ class SpikeWorkflow(WorkflowEntrypoint):
 
 class AutopilotWorkflow(WorkflowEntrypoint):
     async def run(self, event, step):
-        @step.do("noop")
-        async def noop():
-            return {"ok": True, "step": "autopilot-noop"}
+        @step.do("run-autopilot")
+        async def run_ap():
+            from neocortex.scout.autopilot import run_autopilot
 
-        return await noop()
+            return await run_autopilot(self.env)
+
+        return await run_ap()
 
 
 class KnowledgeIndexWorkflow(WorkflowEntrypoint):
@@ -196,3 +204,48 @@ class ResearchWorkflow(WorkflowEntrypoint):
             return await run_business_research(self.env, business_id, force)
 
         return await run_research()
+
+
+class AnalyzeWorkflow(WorkflowEntrypoint):
+    async def run(self, event, step):
+        business_id = event.payload["business_id"]
+        force = event.payload.get("force", False)
+
+        @step.do("run-analyze")
+        async def run_analyze():
+            from neocortex.scout.analysis import run_business_analysis
+
+            return await run_business_analysis(self.env, business_id, force)
+
+        return await run_analyze()
+
+
+class EnrichWorkflow(WorkflowEntrypoint):
+    async def run(self, event, step):
+        business_id = event.payload["business_id"]
+        force = event.payload.get("force", False)
+
+        @step.do("run-enrich")
+        async def run_enrich():
+            from neocortex.scout.enrichment_service import run_business_enrichment
+
+            return await run_business_enrichment(self.env, business_id, force)
+
+        return await run_enrich()
+
+
+class DossierWorkflow(WorkflowEntrypoint):
+    async def run(self, event, step):
+        business_id = event.payload["business_id"]
+        force = event.payload.get("force", False)
+        campaign_id = event.payload.get("campaign_id", "")
+
+        @step.do("run-dossier")
+        async def run_dossier():
+            from neocortex.scout.dossier import run_generate_dossier
+
+            return await run_generate_dossier(
+                self.env, business_id, campaign_id=campaign_id, force=force
+            )
+
+        return await run_dossier()

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import pytest
 
-from conftest import FakeD1
+from scout_fakes import FakeD1
 from neocortex.db.repos.campaigns import CampaignsRepo
 
 
@@ -119,11 +119,45 @@ async def test_get_stats_counts_real_joins_across_tables():
     assert stats["qualified_leads"] == 1
     assert stats["jobs_pending"] == 1
     assert stats["jobs_failed"] == 1
-    # Phase 2b placeholders.
     assert stats["analyzed"] == 0
     assert stats["disqualified_leads"] == 0
     assert stats["contacts_found"] == 0
     assert stats["outreach_drafts"] == 0
+
+
+@pytest.mark.asyncio
+async def test_get_stats_counts_analyzed_and_contacts():
+    db = FakeD1()
+    repo = CampaignsRepo(db)
+    campaign = await repo.create(
+        name="X", industry="plumbing", geography={"country": "US"}, filters={}
+    )
+    now = "2026-01-01T00:00:00+00:00"
+    db._conn.execute(
+        "INSERT INTO businesses (id, name, website_url, created_at, updated_at) "
+        "VALUES ('biz_a', 'A', 'https://a.example.com', ?, ?)",
+        (now, now),
+    )
+    db._conn.execute(
+        "INSERT INTO campaign_leads (id, campaign_id, business_id, added_at) "
+        "VALUES ('cl_a', ?, 'biz_a', ?)",
+        (campaign["id"], now),
+    )
+    db._conn.execute(
+        "INSERT INTO lead_scores (id, business_id, overall_score, scored_at) "
+        "VALUES ('score_a', 'biz_a', 72, ?)",
+        (now,),
+    )
+    db._conn.execute(
+        "INSERT INTO contacts (id, business_id, email, source_provider, enriched_at, created_at, updated_at) "
+        "VALUES ('ct_a', 'biz_a', 'a@x.com', 'fake', ?, ?, ?)",
+        (now, now, now),
+    )
+    db._conn.commit()
+
+    stats = await repo.get_stats(campaign["id"])
+    assert stats["analyzed"] == 1
+    assert stats["contacts_found"] == 1
 
 
 @pytest.mark.asyncio

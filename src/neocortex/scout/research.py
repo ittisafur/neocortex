@@ -17,12 +17,12 @@ decisions already made for neocortex:
     schema/consumer need for it yet, and keeping this function to exactly
     the steps the spec enumerates keeps its surface easy to verify against
     that spec).
-  - AI analysis (`shouldAnalyzeWithAi` -> `createAnalysisService().
-    enqueueAnalyze(...)`) and enrichment handoff
-    (`enqueueEnrichIfDomain`) are both Phase 2b — NOT triggered here.
-    `should_analyze_with_ai(scores)` is still called and its verdict is
-    surfaced in the return dict as `"should_analyze"` so Phase 2b has
-    something to act on without this function needing to change.
+  - AI analysis / enrichment: after a successful research write, if
+    `should_analyze_with_ai(scores)` is true, best-effort
+    `run_business_analysis` is invoked inline (errors swallowed —
+    matches TS `enqueueAnalyze` fire-and-forget). If the business has a
+    domain/website, best-effort `run_business_enrichment` likewise
+    (matches `enqueueEnrichIfDomain`). Lazy imports avoid cycles.
   - `content_hash` is computed with stdlib `hashlib.sha256` (no new
     dependency) over the same `f"{path}:{html[:2000]}"`-joined-by-`"|"`
     input the TS's `sha256Hex` call hashes.
@@ -191,10 +191,23 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
 
     await businesses.set_lifecycle_status(business_id, "discovered")
 
-    # Phase 2b will act on this gate (triggering AI analysis via
-    # `neocortex.scout.analysis` or similar, not built yet) — for now we
-    # only surface the verdict.
     should_analyze = should_analyze_with_ai(scores)
+
+    if should_analyze:
+        try:
+            from neocortex.scout.analysis import run_business_analysis
+
+            await run_business_analysis(env, business_id, force=False)
+        except Exception:  # noqa: BLE001 - best-effort, matches TS enqueueAnalyze warn
+            pass
+
+    if business.get("domain") or business.get("website_url"):
+        try:
+            from neocortex.scout.enrichment_service import run_business_enrichment
+
+            await run_business_enrichment(env, business_id, force=False)
+        except Exception:  # noqa: BLE001 - best-effort, matches enqueueEnrichIfDomain
+            pass
 
     return {"ok": True, "status": "completed", "should_analyze": should_analyze}
 

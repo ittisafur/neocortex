@@ -64,6 +64,20 @@ class CampaignsRepo:
         rows = await self._db.all("SELECT * FROM campaigns ORDER BY created_at DESC")
         return [_map_row(row) for row in rows]
 
+    async def list_autopilot_campaigns(self) -> list[dict[str, Any]]:
+        """Port of `CampaignService.listAutopilotCampaigns` — campaigns with
+        `autopilot_enabled=1` in `active` or `draft` status (lowercase DB
+        values; no `workspace_id` filter)."""
+        rows = await self._db.all(
+            """
+            SELECT * FROM campaigns
+            WHERE autopilot_enabled = 1
+              AND status IN ('active', 'draft')
+            ORDER BY created_at DESC
+            """
+        )
+        return [_map_row(row) for row in rows]
+
     async def get(self, campaign_id: str) -> dict[str, Any] | None:
         row = await self._db.first("SELECT * FROM campaigns WHERE id = ?", campaign_id)
         return _map_row(row) if row else None
@@ -132,13 +146,9 @@ class CampaignsRepo:
         )
 
     async def get_stats(self, campaign_id: str) -> dict[str, Any]:
-        """Port of `CampaignService.getStats`, computed for real wherever
-        this phase's schema supports it, and hardcoded to 0 (with a
-        same-line comment) for the three counts that depend on tables this
-        phase doesn't build (`lead_scores` -> `analyzed`, `contacts` ->
-        `contacts_found`) or logic this phase doesn't implement yet
-        (`disqualified_leads`/`outreach_drafts` — Phase 2b, same as the TS
-        which also just returns `0`/`0` for those two unconditionally).
+        """Port of `CampaignService.getStats`. `analyzed`/`contacts_found`
+        are real JOINs against Phase 2b tables; `disqualified_leads` /
+        `outreach_drafts` stay 0 (TS also hardcodes those two).
 
         `jobs_pending`/`jobs_failed` query the EXISTING generic `jobs`
         table directly (`entity_type='campaign'`, `entity_id=campaign_id`)
@@ -172,6 +182,28 @@ class CampaignsRepo:
             campaign_id,
         )
         researched = int(researched_row["c"]) if researched_row else 0
+
+        analyzed_row = await self._db.first(
+            """
+            SELECT COUNT(*) AS c
+            FROM campaign_leads cl
+            JOIN lead_scores ls ON ls.business_id = cl.business_id
+            WHERE cl.campaign_id = ?
+            """,
+            campaign_id,
+        )
+        analyzed = int(analyzed_row["c"]) if analyzed_row else 0
+
+        contacts_row = await self._db.first(
+            """
+            SELECT COUNT(*) AS c
+            FROM campaign_leads cl
+            JOIN contacts c ON c.business_id = cl.business_id
+            WHERE cl.campaign_id = ?
+            """,
+            campaign_id,
+        )
+        contacts_found = int(contacts_row["c"]) if contacts_row else 0
 
         jobs_pending_row = await self._db.first(
             """
@@ -207,11 +239,11 @@ class CampaignsRepo:
             "businesses_discovered": businesses_discovered,
             "websites_found": websites_found,
             "researched": researched,
-            "analyzed": 0,  # Phase 2b: no `lead_scores` table yet
+            "analyzed": analyzed,
             "qualified_leads": qualified_leads,
-            "disqualified_leads": 0,  # Phase 2b: scoring/qualification logic
-            "contacts_found": 0,  # Phase 2b: no `contacts` table yet
-            "outreach_drafts": 0,  # Phase 2b: outreach drafting
+            "disqualified_leads": 0,  # TS hardcodes 0; no separate disqualified status
+            "contacts_found": contacts_found,
+            "outreach_drafts": 0,  # Phase 3: outreach handoffs / drafts
             "jobs_pending": jobs_pending,
             "jobs_failed": jobs_failed,
         }

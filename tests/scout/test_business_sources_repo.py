@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from conftest import FakeD1
+from scout_fakes import FakeD1
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.business_sources import BusinessSourcesRepo
 

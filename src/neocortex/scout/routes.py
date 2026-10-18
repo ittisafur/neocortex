@@ -37,8 +37,14 @@ from neocortex.db.d1 import D1
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.business_sources import BusinessSourcesRepo
 from neocortex.db.repos.business_research import BusinessResearchRepo
+from neocortex.db.repos.business_enrichment import BusinessEnrichmentRepo
 from neocortex.db.repos.campaigns import CampaignsRepo
+from neocortex.db.repos.contacts import ContactsRepo
 from neocortex.db.repos.jobs import JobsRepo
+from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
+from neocortex.db.repos.lead_scores import LeadScoresRepo
+from neocortex.db.repos.opportunities import OpportunitiesRepo
+from neocortex.db.repos.pain_points import PainPointsRepo
 from neocortex.scout.research import run_campaign_research
 
 # Port of `CampaignFiltersSchema`'s `maxResults` bounds (positive, <= 200).
@@ -86,6 +92,10 @@ def _int_query_param(request: Any, name: str, default: int) -> int:
 async def handle(request: Any, env: Any, path: str, method: str) -> Response | None:
     """Dispatch a `/api/campaigns/*` or `/api/businesses/*` route, or
     return None so `src/entry.py`'s dispatch loop can try the next module.
+
+    Insights live in `neocortex.scout.insights_routes` (registered
+    separately in `entry.py`) — kept out of this module to avoid
+    duplicating the fuller InsightsService implementation.
     """
     if path == "/api/campaigns":
         if method == "GET":
@@ -119,11 +129,49 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
         if len(parts) == 1 and method == "GET":
             return await _handle_get_business(env, parts[0])
 
-        if len(parts) == 2 and parts[1] == "research":
-            if method == "GET":
-                return await _handle_get_business_research(env, parts[0])
-            if method == "POST":
-                return await _handle_post_business_research(request, env, parts[0])
+        if len(parts) == 2:
+            action = parts[1]
+            business_id = parts[0]
+
+            if action == "research":
+                if method == "GET":
+                    return await _handle_get_business_research(env, business_id)
+                if method == "POST":
+                    return await _handle_post_business_research(request, env, business_id)
+                return None
+
+            if action == "analyze" and method == "POST":
+                return await _handle_post_business_analyze(request, env, business_id)
+
+            if action == "enrich":
+                if method == "GET":
+                    return await _handle_get_business_enrichment(env, business_id)
+                if method == "POST":
+                    return await _handle_post_business_enrich(request, env, business_id)
+                return None
+
+            if action == "enrichment" and method == "GET":
+                return await _handle_get_business_enrichment(env, business_id)
+
+            if action == "contacts" and method == "GET":
+                return await _handle_get_business_contacts(env, business_id)
+
+            if action == "dossier":
+                if method == "GET":
+                    return await _handle_get_business_dossier(env, business_id)
+                if method == "POST":
+                    return await _handle_post_business_dossier(request, env, business_id)
+                return None
+
+            if action == "score" and method == "GET":
+                return await _handle_get_business_score(env, business_id)
+
+            if action == "opportunities" and method == "GET":
+                return await _handle_get_business_opportunities(env, business_id)
+
+            if action == "pain-points" and method == "GET":
+                return await _handle_get_business_pain_points(env, business_id)
+
             return None
 
         return None
@@ -428,3 +476,192 @@ async def _handle_post_business_research(request: Any, env: Any, business_id: st
 
     job = await jobs.get(job_id)
     return _json_response({"ok": True, "job": job}, status=202)
+
+
+async def _require_business(env: Any, business_id: str) -> dict[str, Any] | Response:
+    business = await BusinessesRepo(D1(env.DB)).get(business_id)
+    if business is None:
+        return _json_response({"ok": False, "error": "not found"}, status=404)
+    return business
+
+
+async def _read_force_flag(request: Any) -> bool:
+    try:
+        body = await _read_json_body(request)
+    except (ValueError, TypeError):
+        body = {}
+    body = body or {}
+    return bool(body.get("force", False))
+
+
+async def _start_business_workflow(
+    env: Any,
+    *,
+    business_id: str,
+    job_type: str,
+    binding_attr: str,
+    force: bool,
+    extra_params: dict[str, Any] | None = None,
+) -> Response:
+    if not hasattr(env, binding_attr):
+        return _json_response(
+            {"ok": False, "error": f"{binding_attr} binding missing"}, status=503
+        )
+
+    db = D1(env.DB)
+    jobs = JobsRepo(db)
+    payload = {"business_id": business_id, "force": force}
+    if extra_params:
+        payload.update(extra_params)
+    job_id = await jobs.create(
+        type=job_type,
+        entity_type="business",
+        entity_id=business_id,
+        payload=payload,
+    )
+
+    binding = getattr(env, binding_attr)
+    instance = await binding.create({"params": dict(payload)})
+    instance_id = str(getattr(instance, "id", instance))
+    await jobs.set_workflow_instance(job_id, instance_id)
+    await jobs.update_status(job_id, "running")
+
+    job = await jobs.get(job_id)
+    return _json_response({"ok": True, "job": job}, status=202)
+
+
+async def _handle_post_business_analyze(
+    request: Any, env: Any, business_id: str
+) -> Response:
+    biz = await _require_business(env, business_id)
+    if isinstance(biz, Response):
+        return biz
+    force = await _read_force_flag(request)
+    return await _start_business_workflow(
+        env,
+        business_id=business_id,
+        job_type="analyze_business",
+        binding_attr="ANALYZE_WORKFLOW",
+        force=force,
+    )
+
+
+async def _handle_post_business_enrich(
+    request: Any, env: Any, business_id: str
+) -> Response:
+    biz = await _require_business(env, business_id)
+    if isinstance(biz, Response):
+        return biz
+    if not biz.get("domain") and not biz.get("website_url"):
+        return _json_response(
+            {"ok": False, "error": "Business has no domain/website for enrichment"},
+            status=400,
+        )
+    force = await _read_force_flag(request)
+
+    if not force:
+        existing = await BusinessEnrichmentRepo(D1(env.DB)).get_by_business_id(business_id)
+        if existing and existing.get("enrich_status") == "completed" and existing.get(
+            "enriched_at"
+        ):
+            from neocortex.scout.enrichment_service import _is_fresh
+
+            if _is_fresh(existing):
+                contacts = await ContactsRepo(D1(env.DB)).list_for_business(business_id)
+                return _json_response(
+                    {
+                        "ok": True,
+                        "skipped": True,
+                        "reason": "fresh_cache",
+                        "enrichment": existing,
+                        "contacts": contacts,
+                    }
+                )
+
+    return await _start_business_workflow(
+        env,
+        business_id=business_id,
+        job_type="enrich_business",
+        binding_attr="ENRICH_WORKFLOW",
+        force=force,
+    )
+
+
+async def _handle_get_business_enrichment(env: Any, business_id: str) -> Response:
+    biz = await _require_business(env, business_id)
+    if isinstance(biz, Response):
+        return biz
+    enrichment = await BusinessEnrichmentRepo(D1(env.DB)).get_by_business_id(business_id)
+    return _json_response({"ok": True, "enrichment": enrichment})
+
+
+async def _handle_get_business_contacts(env: Any, business_id: str) -> Response:
+    biz = await _require_business(env, business_id)
+    if isinstance(biz, Response):
+        return biz
+    db = D1(env.DB)
+    enrichment = await BusinessEnrichmentRepo(db).get_by_business_id(business_id)
+    contacts = await ContactsRepo(db).list_for_business(business_id)
+    return _json_response({"ok": True, "enrichment": enrichment, "contacts": contacts})
+
+
+async def _handle_get_business_dossier(env: Any, business_id: str) -> Response:
+    biz = await _require_business(env, business_id)
+    if isinstance(biz, Response):
+        return biz
+    dossier = await LeadDossiersRepo(D1(env.DB)).get_by_business_id(business_id)
+    return _json_response({"ok": True, "dossier": dossier})
+
+
+async def _handle_post_business_dossier(
+    request: Any, env: Any, business_id: str
+) -> Response:
+    biz = await _require_business(env, business_id)
+    if isinstance(biz, Response):
+        return biz
+    try:
+        body = await _read_json_body(request)
+    except (ValueError, TypeError):
+        body = {}
+    body = body or {}
+    force = bool(body.get("force", False))
+    campaign_id = str(body.get("campaign_id") or "")
+
+    if not force:
+        existing = await LeadDossiersRepo(D1(env.DB)).get_by_business_id(business_id)
+        if existing and existing.get("status") == "ready":
+            return _json_response({"ok": True, "skipped": True, "dossier": existing})
+
+    return await _start_business_workflow(
+        env,
+        business_id=business_id,
+        job_type="generate_dossier",
+        binding_attr="DOSSIER_WORKFLOW",
+        force=force,
+        extra_params={"campaign_id": campaign_id},
+    )
+
+
+async def _handle_get_business_score(env: Any, business_id: str) -> Response:
+    biz = await _require_business(env, business_id)
+    if isinstance(biz, Response):
+        return biz
+    score = await LeadScoresRepo(D1(env.DB)).get_by_business_id(business_id)
+    return _json_response({"ok": True, "score": score})
+
+
+async def _handle_get_business_opportunities(env: Any, business_id: str) -> Response:
+    biz = await _require_business(env, business_id)
+    if isinstance(biz, Response):
+        return biz
+    items = await OpportunitiesRepo(D1(env.DB)).list_for_business(business_id)
+    return _json_response({"ok": True, "opportunities": items})
+
+
+async def _handle_get_business_pain_points(env: Any, business_id: str) -> Response:
+    biz = await _require_business(env, business_id)
+    if isinstance(biz, Response):
+        return biz
+    items = await PainPointsRepo(D1(env.DB)).list_for_business(business_id)
+    return _json_response({"ok": True, "pain_points": items})
+

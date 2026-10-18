@@ -1,0 +1,245 @@
+"""Tests for Scout insights service + `/api/insights/*` route module."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from scout_fakes import FakeRawD1Binding, _new_sqlite_conn
+from neocortex.scout.insights_routes import handle
+
+_ROOT = Path(__file__).resolve().parents[2]
+_SCOUT_AI_MIGRATION = _ROOT / "infra" / "migrations" / "0004_scout_ai.sql"
+
+
+class _FakeRequest:
+    def __init__(self, url: str = "") -> None:
+        self.url = url
+
+
+class _FakeEnv:
+    def __init__(self, conn=None) -> None:
+        self.DB = FakeRawD1Binding(conn)
+
+
+def _seed_conn():
+    """Fresh sqlite with 0001+0003 (via FakeD1 helper) plus 0004 for
+    lead_scores / lead_dossiers."""
+    conn = _new_sqlite_conn()
+    conn.executescript(_SCOUT_AI_MIGRATION.read_text())
+    conn.commit()
+
+    now = "2026-10-18T00:00:00+00:00"
+    conn.execute(
+        "INSERT INTO campaigns (id, name, industry, created_at, updated_at) "
+        "VALUES ('camp_1', 'Plumbers', 'plumbing', ?, ?)",
+        (now, now),
+    )
+    businesses = [
+        ("biz_1", "Acme Plumbing", "plumbing", "TX", "Austin", "unclaimed", "discovered"),
+        ("biz_2", "Beta HVAC", "hvac", "TX", "Dallas", "claimed", "qualified"),
+        ("biz_3", "Gamma Roofing", "roofing", "CA", "LA", "unknown", "meeting_booked"),
+        ("biz_4", "Delta Plumbing", "plumbing", "TX", "Austin", "claimed", "won"),
+    ]
+    for bid, name, industry, state, city, gbp, lifecycle in businesses:
+        conn.execute(
+            """
+            INSERT INTO businesses (
+              id, name, industry, state, city, gbp_claim_status,
+              lifecycle_status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (bid, name, industry, state, city, gbp, lifecycle, now, now),
+        )
+
+    conn.execute(
+        "INSERT INTO campaign_leads (id, campaign_id, business_id, status, added_at) "
+        "VALUES ('cl_1', 'camp_1', 'biz_1', 'discovered', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO campaign_leads (id, campaign_id, business_id, status, added_at) "
+        "VALUES ('cl_2', 'camp_1', 'biz_2', 'qualified', ?)",
+        (now,),
+    )
+
+    conn.execute(
+        """
+        INSERT INTO lead_scores (
+          id, business_id, overall_score, scored_at
+        ) VALUES ('ls_1', 'biz_2', 0.75, ?)
+        """,
+        (now,),
+    )
+    conn.execute(
+        """
+        INSERT INTO lead_scores (
+          id, business_id, overall_score, scored_at
+        ) VALUES ('ls_2', 'biz_3', 0.9, ?)
+        """,
+        (now,),
+    )
+
+    conn.execute(
+        """
+        INSERT INTO lead_dossiers (
+          id, business_id, campaign_id, status, angle, created_at, updated_at
+        ) VALUES ('dos_1', 'biz_2', 'camp_1', 'draft', 'gbp_gap', ?, ?)
+        """,
+        (now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO lead_dossiers (
+          id, business_id, campaign_id, status, angle, created_at, updated_at
+        ) VALUES ('dos_2', 'biz_3', 'camp_1', 'draft', 'gbp_gap', ?, ?)
+        """,
+        (now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO lead_dossiers (
+          id, business_id, campaign_id, status, angle, created_at, updated_at
+        ) VALUES ('dos_3', 'biz_4', 'camp_1', 'draft', 'speed_to_lead', ?, ?)
+        """,
+        (now, now),
+    )
+
+    conn.execute(
+        """
+        INSERT INTO provider_usage (
+          id, provider, operation, credits_used, estimated_cost_usd, meta_json, created_at
+        ) VALUES ('pu_1', 'google_places', 'search', 2.0, 0.04, '{}', ?)
+        """,
+        (now,),
+    )
+    conn.execute(
+        """
+        INSERT INTO provider_usage (
+          id, provider, operation, credits_used, estimated_cost_usd, meta_json, created_at
+        ) VALUES ('pu_2', 'workers-ai', 'score', 1.0, 0.01, '{}', ?)
+        """,
+        (now,),
+    )
+    conn.commit()
+    return conn
+
+
+def _body(response: Any) -> dict:
+    return json.loads(response.body)
+
+
+@pytest.mark.asyncio
+async def test_handle_returns_none_for_unowned_path():
+    env = _FakeEnv()
+    assert await handle(_FakeRequest(), env, "/api/other", "GET") is None
+
+
+@pytest.mark.asyncio
+async def test_funnel_empty():
+    env = _FakeEnv()
+    response = await handle(_FakeRequest(), env, "/api/insights/funnel", "GET")
+    body = _body(response)
+    assert response.status == 200
+    assert body["lifecycle"] == []
+    assert body["handoffs"] == []
+    assert body["campaignId"] is None
+
+
+@pytest.mark.asyncio
+async def test_funnel_with_seeded_lifecycle():
+    env = _FakeEnv(_seed_conn())
+    response = await handle(_FakeRequest(), env, "/api/insights/funnel", "GET")
+    body = _body(response)
+    assert response.status == 200
+    stages = {row["stage"]: row["count"] for row in body["lifecycle"]}
+    assert stages["discovered"] == 1
+    assert stages["qualified"] == 1
+    assert stages["meeting_booked"] == 1
+    assert stages["won"] == 1
+    assert body["handoffs"] == []
+
+
+@pytest.mark.asyncio
+async def test_funnel_filtered_by_campaign():
+    env = _FakeEnv(_seed_conn())
+    response = await handle(
+        _FakeRequest(url="/api/insights/funnel?campaignId=camp_1"),
+        env,
+        "/api/insights/funnel",
+        "GET",
+    )
+    body = _body(response)
+    assert body["campaignId"] == "camp_1"
+    stages = {row["stage"]: row["count"] for row in body["lifecycle"]}
+    assert stages == {"discovered": 1, "qualified": 1}
+    assert body["handoffs"] == []
+
+
+@pytest.mark.asyncio
+async def test_segments_shape():
+    env = _FakeEnv(_seed_conn())
+    response = await handle(_FakeRequest(), env, "/api/insights/segments", "GET")
+    body = _body(response)
+    assert response.status == 200
+    assert set(body.keys()) == {"byIndustry", "byGeo", "byGbp", "byScore"}
+
+    by_industry = {row["industry"]: row for row in body["byIndustry"]}
+    assert by_industry["plumbing"]["leads"] == 2
+    assert by_industry["plumbing"]["booked"] == 1  # biz_4 won
+    assert by_industry["hvac"]["engaged"] == 0
+    assert by_industry["roofing"]["booked"] == 1
+
+    by_score = {row["score_band"]: row for row in body["byScore"]}
+    assert by_score["0.6-0.8"]["leads"] == 1
+    assert by_score["0.8+"]["leads"] == 1
+    assert by_score["0.8+"]["booked"] == 1
+
+
+@pytest.mark.asyncio
+async def test_angles_shape():
+    env = _FakeEnv(_seed_conn())
+    response = await handle(_FakeRequest(), env, "/api/insights/angles", "GET")
+    body = _body(response)
+    assert response.status == 200
+    assert "angles" in body
+    by_angle = {row["angle"]: row for row in body["angles"]}
+    assert by_angle["gbp_gap"]["dossiers"] == 2
+    assert by_angle["gbp_gap"]["engaged"] == 0
+    assert by_angle["gbp_gap"]["booked"] == 0
+    assert by_angle["speed_to_lead"]["dossiers"] == 1
+
+
+@pytest.mark.asyncio
+async def test_costs_shape():
+    env = _FakeEnv(_seed_conn())
+    response = await handle(_FakeRequest(), env, "/api/insights/costs", "GET")
+    body = _body(response)
+    assert response.status == 200
+    assert body["qualifiedLeads"] == 3  # qualified + meeting_booked + won
+    assert body["bookedCalls"] == 0
+    assert body["manyReachPushes"] == 0
+    assert body["notes"]["voiceUsdPerMin"] == 0.012
+    providers = {row["provider"]: row for row in body["providerUsage"]}
+    assert providers["google_places"]["units"] == 2.0
+    assert providers["google_places"]["events"] == 1
+
+
+@pytest.mark.asyncio
+async def test_digest_shape():
+    env = _FakeEnv(_seed_conn())
+    response = await handle(_FakeRequest(), env, "/api/insights/digest", "GET")
+    body = _body(response)
+    assert response.status == 200
+    assert "generatedAt" in body
+    assert "funnel" in body
+    assert "segments" in body
+    assert "angles" in body
+    assert "costs" in body
+    assert isinstance(body["learnings"], list)
+    assert body["learnings"][0].startswith("Qualified leads:")
+    assert "atlasFeedbackHint" in body
+    assert "workspaceId" not in body

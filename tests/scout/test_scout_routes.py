@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from conftest import FakeD1, FakeRawD1Binding, _new_sqlite_conn
+from scout_fakes import FakeD1, FakeRawD1Binding, _new_sqlite_conn
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.scout.routes import handle
@@ -53,6 +53,9 @@ class _FakeEnv:
         self.DB = FakeRawD1Binding(conn)
         self.DISCOVERY_WORKFLOW = _FakeWorkflowBinding()
         self.RESEARCH_WORKFLOW = _FakeWorkflowBinding()
+        self.ANALYZE_WORKFLOW = _FakeWorkflowBinding()
+        self.ENRICH_WORKFLOW = _FakeWorkflowBinding()
+        self.DOSSIER_WORKFLOW = _FakeWorkflowBinding()
 
 
 @pytest.mark.asyncio
@@ -336,3 +339,106 @@ async def test_post_business_research_happy_path_creates_job_and_workflow():
     assert env.RESEARCH_WORKFLOW.last_params == {
         "params": {"business_id": biz["id"], "force": True}
     }
+
+
+@pytest.mark.asyncio
+async def test_post_business_analyze_creates_job():
+    conn = _new_sqlite_conn()
+    env = _FakeEnv(conn)
+    businesses = BusinessesRepo(FakeD1(conn))
+    biz = await businesses.create(name="Acme", website_url="https://acme.example.com")
+
+    response = await handle(
+        _FakeRequest(body={"force": False}), env, f"/api/businesses/{biz['id']}/analyze", "POST"
+    )
+
+    assert response.status == 202
+    body = json.loads(response.body)
+    assert body["job"]["type"] == "analyze_business"
+    assert env.ANALYZE_WORKFLOW.last_params == {
+        "params": {"business_id": biz["id"], "force": False}
+    }
+
+
+@pytest.mark.asyncio
+async def test_post_business_enrich_requires_domain():
+    conn = _new_sqlite_conn()
+    env = _FakeEnv(conn)
+    businesses = BusinessesRepo(FakeD1(conn))
+    biz = await businesses.create(name="No Domain")
+
+    response = await handle(
+        _FakeRequest(body={}), env, f"/api/businesses/{biz['id']}/enrich", "POST"
+    )
+    assert response.status == 400
+
+
+@pytest.mark.asyncio
+async def test_post_business_enrich_creates_job():
+    conn = _new_sqlite_conn()
+    env = _FakeEnv(conn)
+    businesses = BusinessesRepo(FakeD1(conn))
+    biz = await businesses.create(
+        name="Acme", domain="acme.example", website_url="https://acme.example"
+    )
+
+    response = await handle(
+        _FakeRequest(body={}), env, f"/api/businesses/{biz['id']}/enrich", "POST"
+    )
+    assert response.status == 202
+    body = json.loads(response.body)
+    assert body["job"]["type"] == "enrich_business"
+
+
+@pytest.mark.asyncio
+async def test_get_score_contacts_enrichment_dossier():
+    conn = _new_sqlite_conn()
+    env = _FakeEnv(conn)
+    businesses = BusinessesRepo(FakeD1(conn))
+    biz = await businesses.create(name="Acme", website_url="https://acme.example")
+
+    score_resp = await handle(
+        _FakeRequest(), env, f"/api/businesses/{biz['id']}/score", "GET"
+    )
+    assert score_resp.status == 200
+    assert json.loads(score_resp.body)["score"] is None
+
+    enrich_resp = await handle(
+        _FakeRequest(), env, f"/api/businesses/{biz['id']}/enrichment", "GET"
+    )
+    assert enrich_resp.status == 200
+    assert json.loads(enrich_resp.body)["enrichment"] is None
+
+    contacts_resp = await handle(
+        _FakeRequest(), env, f"/api/businesses/{biz['id']}/contacts", "GET"
+    )
+    assert contacts_resp.status == 200
+    assert json.loads(contacts_resp.body)["contacts"] == []
+
+    dossier_resp = await handle(
+        _FakeRequest(), env, f"/api/businesses/{biz['id']}/dossier", "GET"
+    )
+    assert dossier_resp.status == 200
+    assert json.loads(dossier_resp.body)["dossier"] is None
+
+
+@pytest.mark.asyncio
+async def test_post_dossier_creates_workflow_job():
+    conn = _new_sqlite_conn()
+    env = _FakeEnv(conn)
+    businesses = BusinessesRepo(FakeD1(conn))
+    biz = await businesses.create(name="Acme", website_url="https://acme.example")
+
+    response = await handle(
+        _FakeRequest(body={"force": True, "campaign_id": "camp_x"}),
+        env,
+        f"/api/businesses/{biz['id']}/dossier",
+        "POST",
+    )
+    assert response.status == 202
+    body = json.loads(response.body)
+    assert body["job"]["type"] == "generate_dossier"
+    assert env.DOSSIER_WORKFLOW.last_params == {
+        "params": {"business_id": biz["id"], "force": True, "campaign_id": "camp_x"}
+    }
+

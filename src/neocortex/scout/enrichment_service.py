@@ -1,0 +1,247 @@
+"""Per-business contact enrichment orchestration.
+
+Ported from `EnrichmentService.runEnrich` / `enqueueEnrich` TTL gate /
+`enqueueEnrichIfDomain` in
+`scout-legacy/apps/api/src/services/enrichment.ts`.
+
+Imports `create_enrichment_router` from `neocortex.scout.enrichment.router`
+by contract (sibling module). Person fields are snake_case / never-None
+per `neocortex.scout.enrichment.types`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timezone
+from typing import Any
+
+from neocortex.db.d1 import D1
+from neocortex.db.repos.business_enrichment import BusinessEnrichmentRepo
+from neocortex.db.repos.business_research import BusinessResearchRepo
+from neocortex.db.repos.businesses import BusinessesRepo
+from neocortex.db.repos.campaigns import CampaignsRepo
+from neocortex.db.repos.contacts import ContactsRepo
+from neocortex.scout.normalize import normalize_domain
+
+# Port of `ENRICH_TTL_MS` (7 days).
+ENRICH_TTL_SECONDS = 7 * 24 * 60 * 60
+DEFAULT_TITLES = ["Owner", "Founder", "CEO"]
+
+
+def _age_seconds(iso_timestamp: str) -> float | None:
+    if not iso_timestamp:
+        return None
+    try:
+        parsed = datetime.fromisoformat(iso_timestamp)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - parsed).total_seconds()
+
+
+def _is_fresh(existing: dict[str, Any] | None) -> bool:
+    if not existing:
+        return False
+    if existing.get("enrich_status") != "completed":
+        return False
+    age = _age_seconds(existing.get("enriched_at") or "")
+    return age is not None and age < ENRICH_TTL_SECONDS
+
+
+async def _resolve_titles(db: D1, business_id: str) -> list[str]:
+    lead = await db.first(
+        """
+        SELECT campaign_id FROM campaign_leads
+        WHERE business_id = ? ORDER BY added_at DESC LIMIT 1
+        """,
+        business_id,
+    )
+    if not lead:
+        return list(DEFAULT_TITLES)
+
+    campaign = await CampaignsRepo(db).get(str(lead.get("campaign_id") or ""))
+    if not campaign:
+        return list(DEFAULT_TITLES)
+    filters = campaign.get("filters") or {}
+    titles = filters.get("target_decision_makers")
+    if isinstance(titles, list) and titles:
+        return [str(t) for t in titles]
+    return list(DEFAULT_TITLES)
+
+
+async def run_business_enrichment(
+    env: Any, business_id: str, force: bool = False
+) -> dict[str, Any]:
+    """Port of `EnrichmentService.runEnrich` (+ TTL skip from enqueueEnrich)."""
+    # Lazy import: enrichment.router may land after this module; also avoids
+    # import cycles with research.py's best-effort call.
+    from neocortex.scout.enrichment.router import create_enrichment_router
+    from neocortex.scout.enrichment.types import normalize_email
+
+    db = D1(env.DB)
+    businesses = BusinessesRepo(db)
+    enrichment_repo = BusinessEnrichmentRepo(db)
+    contacts_repo = ContactsRepo(db)
+    research_repo = BusinessResearchRepo(db)
+
+    business = await businesses.get(business_id)
+    if business is None:
+        raise ValueError("Business not found")
+    if not business.get("domain") and not business.get("website_url"):
+        raise ValueError("Business has no domain/website for enrichment")
+
+    if not force:
+        existing = await enrichment_repo.get_by_business_id(business_id)
+        if _is_fresh(existing):
+            return {
+                "skipped": True,
+                "reason": "fresh_cache",
+                "enrichment": existing,
+                "contacts": await contacts_repo.list_for_business(business_id),
+            }
+
+    ts = datetime.now(timezone.utc).isoformat()
+    await businesses.set_lifecycle_status(business_id, "enriching")
+    await enrichment_repo.upsert(
+        business_id, enrich_status="running", updated_at=ts
+    )
+
+    try:
+        research = await research_repo.get_by_business_id(business_id)
+        evidence: list[str] = []
+        if research and research.get("evidence_json"):
+            try:
+                parsed = json.loads(research["evidence_json"])
+                if isinstance(parsed, list):
+                    evidence = [str(e) for e in parsed]
+            except (TypeError, ValueError):
+                evidence = []
+
+        titles = await _resolve_titles(db, business_id)
+        domain = normalize_domain(
+            business.get("domain") or business.get("website_url") or ""
+        )
+        location = ", ".join(
+            p
+            for p in [
+                business.get("city") or "",
+                business.get("state") or "",
+                business.get("country") or "",
+            ]
+            if p
+        )
+
+        router = create_enrichment_router(env)
+        people = await router.enrich_business(
+            business_id,
+            {
+                "domain": domain,
+                "company_name": business.get("name") or "",
+                "titles": titles,
+                "location": location,
+                "evidence": evidence,
+                "business_phone": business.get("phone") or "",
+            },
+        )
+
+        await contacts_repo.delete_for_business(business_id)
+
+        primary_set = False
+        for person in people or []:
+            email = normalize_email(person.get("email") or "")
+            phone = str(person.get("phone") or "")
+            if not email and not phone:
+                continue
+
+            is_primary = (not primary_set) and bool(email)
+            if is_primary:
+                primary_set = True
+
+            email_status = str(person.get("email_status") or "unknown").lower()
+            verified_at = ts if email_status and email_status != "unknown" else ""
+
+            await contacts_repo.insert(
+                business_id,
+                full_name=str(person.get("full_name") or ""),
+                first_name=str(person.get("first_name") or ""),
+                last_name=str(person.get("last_name") or ""),
+                title=str(person.get("title") or ""),
+                email=email,
+                email_status=email_status or "unknown",
+                phone=phone,
+                linkedin_url=str(person.get("linkedin_url") or ""),
+                source_provider=str(person.get("source_provider") or ""),
+                confidence=float(person.get("confidence") or 0),
+                is_primary=is_primary,
+                verified_at=verified_at,
+                enriched_at=ts,
+            )
+
+        saved = await contacts_repo.list_for_business(business_id)
+        verified = sum(1 for c in saved if c.get("email_status") == "valid")
+        summary = (
+            f"{len(saved)} contacts · {verified} verified"
+            if saved
+            else "No contacts found from available providers"
+        )
+        content_hash = hashlib.sha256(
+            json.dumps(
+                {
+                    "domain": business.get("domain") or "",
+                    "count": len(saved),
+                    "emails": [c.get("email") for c in saved if c.get("email")],
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+
+        enrichment = await enrichment_repo.upsert(
+            business_id,
+            enrich_status="completed",
+            contacts_found=len(saved),
+            summary=summary,
+            content_hash=content_hash,
+            enriched_at=ts,
+            updated_at=ts,
+        )
+
+        await businesses.set_lifecycle_status(
+            business_id, "contact_found" if saved else "discovered"
+        )
+
+        return {
+            "ok": True,
+            "skipped": False,
+            "enrichment": enrichment,
+            "contacts": saved,
+            "summary": summary,
+        }
+    except Exception as exc:
+        message = str(exc) or "Enrichment failed"
+        await enrichment_repo.upsert(
+            business_id,
+            enrich_status="failed",
+            summary=message,
+            updated_at=datetime.now(timezone.utc).isoformat(),
+        )
+        raise
+
+
+async def enqueue_enrich_if_domain(
+    env: Any,
+    business_id: str,
+    domain: str | None = None,
+    website_url: str | None = None,
+) -> None:
+    """Best-effort enrichment kickoff (swallows errors). Port of
+    `enqueueEnrichIfDomain` — runs inline instead of queueing."""
+    if not domain and not website_url:
+        return
+    try:
+        await run_business_enrichment(env, business_id, force=False)
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"Failed to run enrichment business_id={business_id} error={exc}"
+        )

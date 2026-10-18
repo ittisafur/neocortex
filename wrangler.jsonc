@@ -78,6 +78,21 @@
       "name": "neocortex-research",
       "binding": "RESEARCH_WORKFLOW",
       "class_name": "ResearchWorkflow"
+    },
+    {
+      "name": "neocortex-analyze",
+      "binding": "ANALYZE_WORKFLOW",
+      "class_name": "AnalyzeWorkflow"
+    },
+    {
+      "name": "neocortex-enrich",
+      "binding": "ENRICH_WORKFLOW",
+      "class_name": "EnrichWorkflow"
+    },
+    {
+      "name": "neocortex-dossier",
+      "binding": "DOSSIER_WORKFLOW",
+      "class_name": "DossierWorkflow"
     }
   ],
   "placement": {

@@ -38,6 +38,9 @@ _WORKFLOW_BINDINGS = {
     "knowledge_index": "KNOWLEDGE_INDEX_WORKFLOW",
     "discover_campaign": "DISCOVERY_WORKFLOW",
     "research_business": "RESEARCH_WORKFLOW",
+    "analyze_business": "ANALYZE_WORKFLOW",
+    "enrich_business": "ENRICH_WORKFLOW",
+    "generate_dossier": "DOSSIER_WORKFLOW",
 }
 
 

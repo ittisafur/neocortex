@@ -65,7 +65,9 @@ if str(_SRC) not in sys.path:
 
 _MIGRATION_PATHS = (
     _ROOT / "infra" / "migrations" / "0001_init.sql",
+    _ROOT / "infra" / "migrations" / "0002_atlas.sql",  # icps FK for dossiers
     _ROOT / "infra" / "migrations" / "0003_scout.sql",
+    _ROOT / "infra" / "migrations" / "0004_scout_ai.sql",
 )
 
 # ---------------------------------------------------------------------------
@@ -563,3 +565,39 @@ if not (
     _install_fake("neocortex.scout.providers.google_places", _gp)
     if hasattr(sys.modules.get("neocortex.scout.providers"), "__dict__"):
         sys.modules["neocortex.scout.providers"].google_places = _gp
+
+# --- neocortex.scout.enrichment.router (sibling; may not be on disk yet) -----
+if not (
+    ("neocortex.scout.enrichment.router" in sys.modules)
+    or _module_exists("neocortex.scout.enrichment.router")
+):
+    _enr_router = types.ModuleType("neocortex.scout.enrichment.router")
+
+    class _FakeEnrichmentRouter:
+        def __init__(self, env: Any) -> None:
+            self.env = env
+
+        async def enrich_business(
+            self, business_id: str, input: dict, on_progress=None
+        ) -> list:
+            return [
+                {
+                    "full_name": "Ada Owner",
+                    "first_name": "Ada",
+                    "last_name": "Owner",
+                    "title": "Owner",
+                    "email": "ada@example.com",
+                    "email_status": "valid",
+                    "phone": "555-0100",
+                    "linkedin_url": "",
+                    "source_provider": "fake",
+                    "confidence": 0.9,
+                }
+            ]
+
+    def _create_enrichment_router(env: Any) -> _FakeEnrichmentRouter:
+        return _FakeEnrichmentRouter(env)
+
+    _enr_router.EnrichmentRouter = _FakeEnrichmentRouter
+    _enr_router.create_enrichment_router = _create_enrichment_router
+    _install_fake("neocortex.scout.enrichment.router", _enr_router)
