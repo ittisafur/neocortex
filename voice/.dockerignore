@@ -1,0 +1,14 @@
+tests/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+.env.*
+.git
+.gitignore
+.DS_Store
+README.md
+*.md
+.cursor/

@@ -30,6 +30,11 @@ web/dist/
 .env
 .env.*
 !.env.example
+!voice/.env.secrets.example
+
+# LiveKit voice agent (Python package under voice/)
+voice/.env.secrets
+voice/.venv/
 
 # OS / editors
 .DS_Store
