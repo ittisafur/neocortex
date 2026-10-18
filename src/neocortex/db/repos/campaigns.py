@@ -58,10 +58,19 @@ class CampaignsRepo:
     def __init__(self, db: D1) -> None:
         self._db = db
 
-    async def list(self) -> list[dict[str, Any]]:
+    async def list(self, *, limit: int | None = None) -> list[dict[str, Any]]:
         """All campaigns, newest `created_at` first (mirrors
-        `CampaignService.list`'s `orderBy(desc(campaigns.createdAt))`)."""
-        rows = await self._db.all("SELECT * FROM campaigns ORDER BY created_at DESC")
+        `CampaignService.list`'s `orderBy(desc(campaigns.createdAt))`).
+        Optional `limit` caps the result set (desk `?limit=` query)."""
+        if limit is None:
+            rows = await self._db.all(
+                "SELECT * FROM campaigns ORDER BY created_at DESC"
+            )
+        else:
+            rows = await self._db.all(
+                "SELECT * FROM campaigns ORDER BY created_at DESC LIMIT ?",
+                limit,
+            )
         return [_map_row(row) for row in rows]
 
     async def list_autopilot_campaigns(self) -> list[dict[str, Any]]:

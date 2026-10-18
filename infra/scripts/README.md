@@ -157,3 +157,70 @@ SEARCH_COOKIE='session=...' bash infra/scripts/verify_search.sh
 
 Skips cleanly when `SEARCH_COOKIE` / `COOKIE` is unset (auth required on
 `POST /api/knowledge/search`).
+
+## Backfill soft FKs (`campaigns.icp_id`, `call_tasks.business_id`)
+
+After import, Scout campaigns keep `atlas_icp_id` / `atlas_icp_json` snapshots
+but the unified model also wants a real `campaigns.icp_id` → `icps.id`. Voice
+`call_tasks.business_id` → `businesses.id` may still be `''` when the source
+dump had no business link.
+
+1. Ensure migration `0006_fk_indexes.sql` is applied (adds `campaigns.icp_id`
+   + index; `call_tasks.business_id` index already exists from `0005`):
+
+```bash
+npx wrangler d1 migrations apply neocortex-db --remote
+# or: uv run pywrangler d1 migrations apply neocortex-db --remote
+```
+
+2. Dry-run (default) then apply unambiguous updates only:
+
+```bash
+python3 infra/scripts/backfill_fks.py
+python3 infra/scripts/backfill_fks.py --apply
+```
+
+Matching rules:
+
+| Target | When filled |
+|---|---|
+| `campaigns.icp_id` | `atlas_icp_id` exists in `icps`, **or** `atlas_profile_id` has exactly one `status='approved'` ICP |
+| `call_tasks.business_id` | Task phone normalizes to a unique E.164 among `businesses.phone` |
+
+Ambiguous / missing matches are printed as skips and left unchanged.
+
+## Autopilot schedule
+
+`AutopilotWorkflow` is cron-scheduled in root `wrangler.jsonc`:
+
+```jsonc
+{
+  "name": "neocortex-autopilot",
+  "binding": "AUTOPILOT_WORKFLOW",
+  "class_name": "AutopilotWorkflow",
+  "schedules": ["0 */6 * * *"]  // every 6 hours
+}
+```
+
+Other workflows (discovery, research, etc.) are on-demand bindings only — no
+cron entries required.
+
+## Optional: Vectorize orphan cleanup (do not auto-delete)
+
+`reembed_chunks.py --list-orphans` only **logs** vector ids present in
+`neocortex-index` that are not in the profile’s D1 `knowledge_chunks`.
+Neo does **not** delete orphans automatically (risk of wiping vectors still
+referenced by another profile or a pending re-import).
+
+If you intentionally want to remove listed orphans after review:
+
+```bash
+# 1) List (logs only)
+python3 infra/scripts/reembed_chunks.py --list-orphans
+
+# 2) Manual delete via Cloudflare API / dashboard for specific vector ids
+#    (wrangler has no stable one-shot “delete these ids” helper in this repo).
+#    Prefer re-upserting known D1 chunk ids over mass delete.
+```
+
+Do **not** run destructive D1 deletes as part of orphan cleanup.

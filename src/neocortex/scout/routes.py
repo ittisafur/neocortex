@@ -100,7 +100,7 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
     """
     if path == "/api/campaigns":
         if method == "GET":
-            return await _handle_list_campaigns(env)
+            return await _handle_list_campaigns(request, env)
         if method == "POST":
             return await _handle_create_campaign(request, env)
         return None
@@ -183,9 +183,13 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
     return None
 
 
-async def _handle_list_campaigns(env: Any) -> Response:
+async def _handle_list_campaigns(request: Any, env: Any) -> Response:
     campaigns = CampaignsRepo(D1(env.DB))
-    return _json_response({"ok": True, "campaigns": await campaigns.list()})
+    limit = _int_query_param(request, "limit", _BUSINESS_LIST_LIMIT_DEFAULT)
+    limit = max(1, min(limit, _BUSINESS_LIST_LIMIT_CEILING))
+    return _json_response(
+        {"ok": True, "campaigns": await campaigns.list(limit=limit)}
+    )
 
 
 def _validate_geography(raw: Any) -> tuple[dict[str, Any] | None, str]:

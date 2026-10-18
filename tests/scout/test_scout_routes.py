@@ -74,6 +74,29 @@ async def test_list_campaigns_empty():
 
 
 @pytest.mark.asyncio
+async def test_list_campaigns_respects_limit():
+    env = _FakeEnv()
+    repo = CampaignsRepo(FakeD1(env.DB._conn))
+    for i in range(5):
+        await repo.create(
+            name=f"Campaign {i}",
+            industry="plumbing",
+            geography={"country": "US", "states": ["TX"], "cities": []},
+            filters={},
+        )
+    response = await handle(
+        _FakeRequest(url="https://example.test/api/campaigns?limit=2"),
+        env,
+        "/api/campaigns",
+        "GET",
+    )
+    body = json.loads(response.body)
+    assert response.status == 200
+    assert body["ok"] is True
+    assert len(body["campaigns"]) == 2
+
+
+@pytest.mark.asyncio
 async def test_create_campaign_happy_path():
     env = _FakeEnv()
     body = {

@@ -44,6 +44,7 @@ Fixtures under `infra/scripts/fixtures/` are synthetic and safe to commit.
 | Preserve PKs | `id` / `key` values copied as-is |
 | Skip tables | Scout: `outreach_handoffs`, jobs, auth, workspaces. Voice: Better Auth (`user`/`session`/`account`), `company_profiles` / knowledge_* (Atlas is SoT) |
 | Voice `call_tasks` | Adds `business_id=''` when missing in source |
+| Post-import FKs | `backfill_fks.py` fills `campaigns.icp_id` / `call_tasks.business_id` when unambiguous (see scripts README) |
 
 ### Table order
 
