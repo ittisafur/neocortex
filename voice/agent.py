@@ -228,7 +228,9 @@ def _build_vad(settings: dict[str, Any]):
 
 
 def _build_llm():
-    return google.LLM(**_filter_kwargs(google.LLM.__init__, {"model": "gemini-2.5-flash"}))
+    # gemini-2.5-flash returns 404 for new API keys; prefer 3.8 flash.
+    model = (os.getenv("GEMINI_LLM_MODEL") or "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+    return google.LLM(**_filter_kwargs(google.LLM.__init__, {"model": model}))
 
 
 def _room_start_kwargs(*, telephony: bool = False):
@@ -531,12 +533,16 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 logger.warning("metrics_collected: %s", exc)
 
         quiet_at: dict[str, float | None] = {"ts": None}
+        opening_in_progress = False
 
         def _on_user_state(ev) -> None:
             try:
                 if getattr(ev, "new_state", None) == "speaking":
                     asyncio.create_task(_log("info", "Lead speaking"))
-                    asyncio.create_task(_interrupt_speech())
+                    # Opening is protected (mic muted + interruptions off). Mid-call
+                    # barge-in cancels Jake when the lead talks over him.
+                    if not opening_in_progress:
+                        asyncio.create_task(_interrupt_speech())
                 if getattr(ev, "old_state", None) == "speaking" and getattr(ev, "new_state", None) == "listening":
                     quiet_at["ts"] = event_ts(ev)
             except Exception as exc:
@@ -754,7 +760,9 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 await _fresh_session("start failed")
             except Exception as exc2:
                 await _log("error", f"Gemini restart failed: {exc2}")
-        await _mute_lead(session, True)
+        # Mute lead until the scripted opener finishes — SIP echo of Jake's
+        # own "Hi," was triggering barge-in and cutting TTS after one syllable.
+        await _mute_lead(session, False)
         await _log(
             "info",
             "Agent session started",
@@ -789,16 +797,21 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             return bool(rec.jake_voiced())
 
         async def _speak_opening() -> None:
+            nonlocal opening_in_progress
             spoken = False
             started = time.time()
-            await _mute_lead(session, True)
+            opening_in_progress = True
+            await _mute_lead(session, False)
             try:
                 spoken = await asyncio.wait_for(
-                    agent.speak_text(opening, allow_interruptions=True),
+                    agent.speak_text(opening, allow_interruptions=False),
                     timeout=OPENING_SAY_TIMEOUT,
                 )
             except Exception as exc:
                 await _log("warning", f"opening say error: {exc}")
+            finally:
+                opening_in_progress = False
+                await _mute_lead(session, True)
             heard = await _jake_heard()
             if spoken and heard:
                 if not any(line.startswith("Jake:") for line in agent._turns):
