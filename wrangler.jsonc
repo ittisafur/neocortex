@@ -61,8 +61,8 @@
     "GEMINI_TTS_VOICE": "Puck",
     "AGENT_PERSONA": "Jake",
     "GEMINI_LANGUAGE": "en-US",
-    "VAD_SILENCE_MS": "1800",
-    "VAD_END_SENSITIVITY": "LOW",
+    "VAD_SILENCE_MS": "800",
+    "VAD_END_SENSITIVITY": "HIGH",
     "VAD_PREFIX_PADDING_MS": "300",
     "RESEND_FROM": "Neocortex Sales <sales-agent@ittisafur.com>"
   },
