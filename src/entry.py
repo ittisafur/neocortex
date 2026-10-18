@@ -50,6 +50,9 @@ def _route_modules():
     from neocortex.scout.icp_routes import handle as handle_icp_import
     from neocortex.scout.insights_routes import handle as handle_insights
     from neocortex.scout.routes import handle as handle_scout
+    from neocortex.voice.internal_routes import handle as handle_voice_internal
+    from neocortex.voice.webhook_routes import handle as handle_voice_webhooks
+    from neocortex.voice.routes import handle as handle_voice
 
     return (
         handle_auth,
@@ -60,6 +63,9 @@ def _route_modules():
         handle_icp_import,
         handle_insights,
         handle_scout,
+        handle_voice_internal,
+        handle_voice_webhooks,
+        handle_voice,
     )
 
 

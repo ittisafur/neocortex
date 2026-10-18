@@ -1,0 +1,163 @@
+"""Scout → Voice handoff: insert a `call_tasks` row directly (no HTTP to
+sales-agent, no `OUTREACH_WEBHOOK_SECRET` callback).
+
+Replaces the lead-gen `HandoffService.queueVoice` path that POSTed to
+`SALES_AGENT_URL/api/call-tasks` with callback URL/secret. Here Scout and
+Voice share the same D1, so handoff is `CallTasksRepo.create` with
+`business_id` set and `scout_callback_url` / `scout_callback_secret` left
+empty.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from neocortex.db.d1 import D1
+from neocortex.db.repos.businesses import BusinessesRepo
+from neocortex.db.repos.call_tasks import CallTasksRepo
+from neocortex.db.repos.contacts import ContactsRepo
+from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
+
+
+def _contact_phone(contacts: list[dict[str, Any]], dossier: dict[str, Any] | None) -> str:
+    for row in contacts:
+        phone = str(row.get("phone") or "").strip()
+        if phone:
+            return phone
+    if dossier:
+        contact = dossier.get("contact") or {}
+        if isinstance(contact, dict):
+            phone = str(contact.get("phone") or "").strip()
+            if phone:
+                return phone
+    return ""
+
+
+def _contact_name(contacts: list[dict[str, Any]], dossier: dict[str, Any] | None) -> str:
+    for row in contacts:
+        name = str(row.get("full_name") or "").strip()
+        if name:
+            return name
+        first = str(row.get("first_name") or "").strip()
+        last = str(row.get("last_name") or "").strip()
+        combined = f"{first} {last}".strip()
+        if combined:
+            return combined
+    if dossier:
+        contact = dossier.get("contact") or {}
+        if isinstance(contact, dict):
+            name = str(
+                contact.get("fullName") or contact.get("full_name") or ""
+            ).strip()
+            if name:
+                return name
+    return ""
+
+
+def _dossier_questions(dossier: dict[str, Any] | None) -> list:
+    if not dossier:
+        return []
+    snapshot = dossier.get("icp_snapshot") or {}
+    if not isinstance(snapshot, dict):
+        return []
+    raw = snapshot.get("qualification_questions")
+    if isinstance(raw, list):
+        return [str(q) for q in raw]
+    return []
+
+
+async def handoff_to_voice(
+    env: Any,
+    *,
+    business_id: str,
+    dossier_id: str = "",
+    campaign_id: str = "",
+    company_profile_id: str = "",
+    phone: str = "",
+    lead_name: str = "",
+    company_name: str = "",
+    call_opener: str = "",
+    messaging_angle: str = "",
+    pain_points: list | None = None,
+    qualification_questions: list | None = None,
+) -> dict[str, Any]:
+    """Create a queued voice `call_task` for `business_id`.
+
+    Resolves phone from ContactsRepo (primary-first) / dossier contact /
+    business.phone when `phone` is empty. Fills opener/angle/pains from
+    LeadDossiersRepo when those kwargs are empty. Leaves
+    `scout_callback_url` and `scout_callback_secret` empty (no webhook).
+
+    `dossier_id` / `campaign_id` are accepted for API compatibility; dossier
+    lookup is always by `business_id`. Returns `{"ok": True, "call_task": ...}`.
+    Raises `ValueError` when the business is missing, phone cannot be
+    resolved, or no company profile id is available.
+    """
+    # dossier_id / campaign_id accepted for API compatibility; not stored on call_tasks.
+    _ = (dossier_id, campaign_id)
+
+    db = D1(env.DB)
+    business = await BusinessesRepo(db).get(business_id)
+    if business is None:
+        raise ValueError("Business not found")
+
+    dossier = await LeadDossiersRepo(db).get_by_business_id(business_id)
+    contacts = await ContactsRepo(db).list_for_business(business_id)
+
+    resolved_phone = str(phone or "").strip() or _contact_phone(contacts, dossier)
+    if not resolved_phone:
+        resolved_phone = str(business.get("phone") or "").strip()
+    if not resolved_phone:
+        raise ValueError("No phone number for voice handoff")
+
+    profile_id = str(company_profile_id or "").strip() or str(
+        getattr(env, "SALES_AGENT_COMPANY_PROFILE_ID", "") or ""
+    ).strip()
+    if not profile_id:
+        raise ValueError(
+            "company_profile_id (or SALES_AGENT_COMPANY_PROFILE_ID) required"
+        )
+
+    resolved_lead = str(lead_name or "").strip() or _contact_name(contacts, dossier)
+    if not resolved_lead:
+        resolved_lead = str(business.get("name") or "")
+
+    resolved_company = str(company_name or "").strip() or str(business.get("name") or "")
+
+    opener = str(call_opener or "").strip()
+    angle = str(messaging_angle or "").strip()
+    pains = list(pain_points) if pain_points is not None else None
+    questions = (
+        list(qualification_questions) if qualification_questions is not None else None
+    )
+
+    if dossier:
+        if not opener:
+            opener = str(dossier.get("call_opener") or "")
+        if not angle:
+            angle = str(dossier.get("angle") or "")
+        if pains is None:
+            pains = list(dossier.get("pain_summary") or [])
+        if questions is None:
+            questions = _dossier_questions(dossier)
+
+    if pains is None:
+        pains = []
+    if questions is None:
+        questions = []
+
+    call_task = await CallTasksRepo(db).create(
+        phone=resolved_phone,
+        company_profile_id=profile_id,
+        lead_name=resolved_lead,
+        company_name=resolved_company,
+        business_id=business_id,
+        call_opener=opener,
+        messaging_angle=angle,
+        pain_points=pains,
+        qualification_questions=questions,
+        scout_handoff_id="",
+        scout_callback_url="",
+        scout_callback_secret="",
+    )
+    return {"ok": True, "call_task": call_task}

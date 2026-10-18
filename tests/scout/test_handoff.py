@@ -1,0 +1,203 @@
+"""Tests for Scout → Voice `handoff_to_voice` and `POST .../handoff`."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from scout_fakes import FakeD1, FakeRawD1Binding, _new_sqlite_conn
+from neocortex.db.d1 import D1
+from neocortex.db.repos.businesses import BusinessesRepo
+from neocortex.db.repos.call_tasks import CallTasksRepo
+from neocortex.db.repos.contacts import ContactsRepo
+from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
+from neocortex.scout.handoff import handoff_to_voice
+from neocortex.scout.routes import handle
+
+_ROOT = Path(__file__).resolve().parents[2]
+_VOICE_MIGRATION = _ROOT / "infra" / "migrations" / "0005_voice.sql"
+
+
+def _conn_with_voice():
+    """Scout migrations (0001–0004) plus Voice `call_tasks` (0005)."""
+    conn = _new_sqlite_conn()
+    conn.executescript(_VOICE_MIGRATION.read_text())
+    conn.commit()
+    return conn
+
+
+class _FakeRequest:
+    def __init__(self, url: str = "", body: Any = None) -> None:
+        self.url = url
+        self._body = body
+
+    async def json(self) -> Any:
+        if self._body is None:
+            raise ValueError("no body")
+        return self._body
+
+    async def text(self) -> str:
+        return json.dumps(self._body)
+
+
+class _FakeEnv:
+    def __init__(self, conn=None, *, company_profile_id: str = "prof_default") -> None:
+        self.DB = FakeRawD1Binding(conn or _conn_with_voice())
+        self.SALES_AGENT_COMPANY_PROFILE_ID = company_profile_id
+
+
+@pytest.mark.asyncio
+async def test_handoff_creates_call_task_from_contact_and_dossier():
+    conn = _conn_with_voice()
+    env = _FakeEnv(conn)
+    db = D1(env.DB)
+
+    biz = await BusinessesRepo(db).create(
+        name="Acme Plumbing",
+        phone="",
+        industry="plumbing",
+    )
+    await ContactsRepo(db).insert(
+        biz["id"],
+        full_name="Ada Owner",
+        phone="+15551212",
+        is_primary=True,
+    )
+    await LeadDossiersRepo(db).upsert(
+        biz["id"],
+        status="ready",
+        angle="booking gaps",
+        call_opener="Quick question about booking.",
+        pain_summary=["no online booking"],
+        contact={"fullName": "Ada Owner", "phone": "+15551212"},
+        icp_snapshot={"qualification_questions": ["Decision maker?"]},
+    )
+
+    result = await handoff_to_voice(env, business_id=biz["id"])
+
+    assert result["ok"] is True
+    task = result["call_task"]
+    assert task["status"] == "queued"
+    assert task["phone"] == "+15551212"
+    assert task["lead_name"] == "Ada Owner"
+    assert task["company_name"] == "Acme Plumbing"
+    assert task["business_id"] == biz["id"]
+    assert task["company_profile_id"] == "prof_default"
+    assert task["call_opener"] == "Quick question about booking."
+    assert task["messaging_angle"] == "booking gaps"
+    assert task["pain_points"] == ["no online booking"]
+    assert task["qualification_questions"] == ["Decision maker?"]
+    assert task["scout_callback_url"] == ""
+    assert task["scout_callback_secret"] == ""
+    assert task["scout_handoff_id"] == ""
+
+    listed = await CallTasksRepo(FakeD1(conn)).list()
+    assert len(listed) == 1
+    assert listed[0]["id"] == task["id"]
+
+
+@pytest.mark.asyncio
+async def test_handoff_falls_back_to_business_phone():
+    conn = _conn_with_voice()
+    env = _FakeEnv(conn)
+    db = D1(env.DB)
+    biz = await BusinessesRepo(db).create(name="Biz Co", phone="+15559999")
+
+    result = await handoff_to_voice(
+        env,
+        business_id=biz["id"],
+        company_profile_id="prof_explicit",
+        call_opener="Hi",
+    )
+
+    assert result["ok"] is True
+    assert result["call_task"]["phone"] == "+15559999"
+    assert result["call_task"]["company_profile_id"] == "prof_explicit"
+    assert result["call_task"]["scout_callback_url"] == ""
+    assert result["call_task"]["scout_callback_secret"] == ""
+
+
+@pytest.mark.asyncio
+async def test_handoff_rejects_missing_phone():
+    conn = _conn_with_voice()
+    env = _FakeEnv(conn)
+    db = D1(env.DB)
+    biz = await BusinessesRepo(db).create(name="No Phone Inc", phone="")
+
+    with pytest.raises(ValueError, match="No phone number"):
+        await handoff_to_voice(env, business_id=biz["id"])
+
+
+@pytest.mark.asyncio
+async def test_handoff_rejects_missing_business():
+    env = _FakeEnv()
+    with pytest.raises(ValueError, match="Business not found"):
+        await handoff_to_voice(env, business_id="biz_missing")
+
+
+@pytest.mark.asyncio
+async def test_handoff_rejects_missing_company_profile():
+    conn = _conn_with_voice()
+    env = _FakeEnv(conn, company_profile_id="")
+    db = D1(env.DB)
+    biz = await BusinessesRepo(db).create(name="X", phone="+1")
+
+    with pytest.raises(ValueError, match="company_profile_id"):
+        await handoff_to_voice(env, business_id=biz["id"])
+
+
+@pytest.mark.asyncio
+async def test_post_handoff_route_creates_task():
+    conn = _conn_with_voice()
+    env = _FakeEnv(conn)
+    db = D1(env.DB)
+    biz = await BusinessesRepo(db).create(name="Route Co", phone="+15550001")
+
+    response = await handle(
+        _FakeRequest(body={"call_opener": "Hello from route"}),
+        env,
+        f"/api/businesses/{biz['id']}/handoff",
+        "POST",
+    )
+
+    assert response.status == 201
+    body = json.loads(response.body)
+    assert body["ok"] is True
+    assert body["call_task"]["phone"] == "+15550001"
+    assert body["call_task"]["call_opener"] == "Hello from route"
+    assert body["call_task"]["scout_callback_url"] == ""
+    assert body["call_task"]["scout_callback_secret"] == ""
+
+
+@pytest.mark.asyncio
+async def test_post_handoff_route_404_unknown_business():
+    env = _FakeEnv()
+    response = await handle(
+        _FakeRequest(body={}),
+        env,
+        "/api/businesses/biz_nope/handoff",
+        "POST",
+    )
+    assert response.status == 404
+
+
+@pytest.mark.asyncio
+async def test_post_handoff_route_400_no_phone():
+    conn = _conn_with_voice()
+    env = _FakeEnv(conn)
+    db = D1(env.DB)
+    biz = await BusinessesRepo(db).create(name="Silent Co", phone="")
+
+    response = await handle(
+        _FakeRequest(body={}),
+        env,
+        f"/api/businesses/{biz['id']}/handoff",
+        "POST",
+    )
+    assert response.status == 400
+    body = json.loads(response.body)
+    assert body["ok"] is False
+    assert "phone" in body["error"].lower()

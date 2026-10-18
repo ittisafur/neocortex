@@ -45,6 +45,7 @@ from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
 from neocortex.db.repos.lead_scores import LeadScoresRepo
 from neocortex.db.repos.opportunities import OpportunitiesRepo
 from neocortex.db.repos.pain_points import PainPointsRepo
+from neocortex.scout.handoff import handoff_to_voice
 from neocortex.scout.research import run_campaign_research
 
 # Port of `CampaignFiltersSchema`'s `maxResults` bounds (positive, <= 200).
@@ -171,6 +172,9 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
 
             if action == "pain-points" and method == "GET":
                 return await _handle_get_business_pain_points(env, business_id)
+
+            if action == "handoff" and method == "POST":
+                return await _handle_post_business_handoff(request, env, business_id)
 
             return None
 
@@ -664,4 +668,55 @@ async def _handle_get_business_pain_points(env: Any, business_id: str) -> Respon
         return biz
     items = await PainPointsRepo(D1(env.DB)).list_for_business(business_id)
     return _json_response({"ok": True, "pain_points": items})
+
+
+async def _handle_post_business_handoff(
+    request: Any, env: Any, business_id: str
+) -> Response:
+    """`POST /api/businesses/{id}/handoff` — direct `call_tasks` insert via
+    `handoff_to_voice` (no sales-agent HTTP, no outreach webhook secret).
+    """
+    biz = await _require_business(env, business_id)
+    if isinstance(biz, Response):
+        return biz
+
+    try:
+        body = await _read_json_body(request)
+    except (ValueError, TypeError):
+        body = {}
+    body = body or {}
+
+    pain_points = body.get("pain_points")
+    if pain_points is not None and not isinstance(pain_points, list):
+        return _json_response(
+            {"ok": False, "error": "pain_points must be a list"}, status=400
+        )
+    qualification_questions = body.get("qualification_questions")
+    if qualification_questions is not None and not isinstance(
+        qualification_questions, list
+    ):
+        return _json_response(
+            {"ok": False, "error": "qualification_questions must be a list"},
+            status=400,
+        )
+
+    try:
+        result = await handoff_to_voice(
+            env,
+            business_id=business_id,
+            dossier_id=str(body.get("dossier_id") or ""),
+            campaign_id=str(body.get("campaign_id") or ""),
+            company_profile_id=str(body.get("company_profile_id") or ""),
+            phone=str(body.get("phone") or ""),
+            lead_name=str(body.get("lead_name") or ""),
+            company_name=str(body.get("company_name") or ""),
+            call_opener=str(body.get("call_opener") or ""),
+            messaging_angle=str(body.get("messaging_angle") or ""),
+            pain_points=pain_points,
+            qualification_questions=qualification_questions,
+        )
+    except ValueError as exc:
+        return _json_response({"ok": False, "error": str(exc)}, status=400)
+
+    return _json_response(result, status=201)
 

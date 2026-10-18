@@ -7,9 +7,6 @@
   "limits": {
     "cpu_ms": 300000
   },
-  "vars": {
-    "ENVIRONMENT": "production"
-  },
   "workers_dev": true,
   "routes": [
     {
@@ -35,8 +32,28 @@
     {
       "binding": "KNOWLEDGE",
       "bucket_name": "neocortex-knowledge"
+    },
+    {
+      "binding": "RECORDINGS",
+      "bucket_name": "neocortex-recordings"
     }
   ],
+  "vars": {
+    "ENVIRONMENT": "production",
+    "AGENT_NAME": "outbound-caller",
+    "AGENT_MARKET": "us",
+    "AGENT_TIMEZONE": "America/Chicago",
+    "TIME_FORMAT": "12h",
+    "ZADARMA_SIP_DOMAIN": "sip.zadarma.com",
+    "GEMINI_MODEL": "gemini-3.1-flash-live-preview",
+    "GEMINI_TTS_VOICE": "Puck",
+    "AGENT_PERSONA": "Jake",
+    "GEMINI_LANGUAGE": "en-US",
+    "VAD_SILENCE_MS": "1800",
+    "VAD_END_SENSITIVITY": "LOW",
+    "VAD_PREFIX_PADDING_MS": "300",
+    "RESEND_FROM": "Neocortex Sales <sales-agent@ittisafur.com>"
+  },
   "vectorize": [
     {
       "binding": "VECTORIZE",

@@ -11,3 +11,5 @@ assert _spec.loader is not None
 _spec.loader.exec_module(_mod)
 
 FakeD1 = _mod.FakeD1
+FakeRawD1Binding = _mod.FakeRawD1Binding
+new_sqlite_conn = _mod.new_sqlite_conn
