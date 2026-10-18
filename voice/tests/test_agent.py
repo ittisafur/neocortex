@@ -376,7 +376,7 @@ class AgentSourceTests(unittest.TestCase):
         self.assertIn("session build failed", source)
         self.assertIn("logged_transcript", source)
         self.assertIn('speaker == "Lead"', source)
-        self.assertIn("end_name = str(settings.get(\"vad_end_sensitivity\") or \"LOW\")", source)
+        self.assertIn("end_name = str(settings.get(\"vad_end_sensitivity\") or \"HIGH\")", source)
 
     def test_end_call_speaks_once_then_shutdown(self):
         tools = (ROOT / "tools.py").read_text(encoding="utf-8")
