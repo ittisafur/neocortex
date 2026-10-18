@@ -12,6 +12,18 @@
     {
       "pattern": "neocortex.ittisafur.com",
       "custom_domain": true
+    },
+    {
+      "pattern": "neocortex.ittisafur.com",
+      "custom_domain": true
+    },
+    {
+      "pattern": "neocortex.ittisafur.com",
+      "custom_domain": true
+    },
+    {
+      "pattern": "neocortex.ittisafur.com",
+      "custom_domain": true
     }
   ],
   "d1_databases": [

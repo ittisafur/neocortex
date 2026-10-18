@@ -90,3 +90,70 @@ ls -lh infra/scripts/dumps/*.sql && python3 -m json.tool infra/scripts/dumps/inv
 ```
 
 Profile collision note (Phase 5 step 1): Atlas `prof_13b7210a-…` ≠ neo smoke `prof_352c3314…` — no PK collision on `company_profiles.id`.
+
+## Re-embed (Vectorize `profile_id` metadata)
+
+After importing Atlas `knowledge_chunks` into D1, semantic search filtered by
+`profile_id` can still return empty hits: Vectorize ignores metadata on vectors
+upserted **before** the `profile_id` metadata index existed until those vectors
+are **re-upserted** (same values + metadata). See `src/neocortex/knowledge/search.py`.
+
+Upsert shape matches `process_document` in `src/neocortex/knowledge/ingestion.py`:
+
+```json
+{"id":"<chunk_id>","values":[...],"metadata":{"profile_id":"...","document_id":"...","text":"<first 500 chars>"}}
+```
+
+### Re-upsert from existing vectors (preferred — no AI token)
+
+All 23 Atlas chunks for `prof_13b7210a-abbe-4a4a-8661-d2ad1960d7bb` already
+exist in `neocortex-index`. The script pulls embeddings via
+`wrangler vectorize get-vectors`, rebuilds NDJSON with D1 metadata, and upserts:
+
+```bash
+# from repo root
+python3 infra/scripts/reembed_chunks.py
+# dry-run (writes infra/scripts/out/reembed_<profile>.ndjson only)
+python3 infra/scripts/reembed_chunks.py --dry-run
+# list Vectorize ids not in this profile's D1 rows (logs only; does not delete)
+python3 infra/scripts/reembed_chunks.py --list-orphans
+```
+
+Defaults: DB `neocortex-db`, index `neocortex-index`, profile
+`prof_13b7210a-abbe-4a4a-8661-d2ad1960d7bb`.
+
+### Missing vectors → Workers AI embed
+
+If a chunk id is absent from the index, export:
+
+```bash
+export CLOUDFLARE_API_TOKEN="..."
+export CLOUDFLARE_ACCOUNT_ID="..."
+python3 infra/scripts/reembed_chunks.py
+```
+
+Uses `@cf/baai/bge-m3` (same as `neocortex.knowledge.embeddings`).
+
+### Manual verify (CLI)
+
+```bash
+npx wrangler vectorize info neocortex-index
+npx wrangler vectorize query neocortex-index \
+  --vector-id chk_65f55a2c-76fe-4b07-9f6e-bab08d4fe8b2 \
+  --top-k 5 --return-metadata all \
+  --filter '{"profile_id":"prof_13b7210a-abbe-4a4a-8661-d2ad1960d7bb"}'
+```
+
+Before re-upsert this filter often returns “Could not find any relevant vectors”
+even when `get-vectors` shows `metadata.profile_id` set.
+
+### Optional HTTP search smoke
+
+```bash
+bash infra/scripts/verify_search.sh
+# or with cookie:
+SEARCH_COOKIE='session=...' bash infra/scripts/verify_search.sh
+```
+
+Skips cleanly when `SEARCH_COOKIE` / `COOKIE` is unset (auth required on
+`POST /api/knowledge/search`).
