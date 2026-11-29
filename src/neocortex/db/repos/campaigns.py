@@ -59,19 +59,25 @@ class CampaignsRepo:
     def __init__(self, db: D1) -> None:
         self._db = db
 
-    async def list(self, *, limit: int | None = None) -> list[dict[str, Any]]:
-        """All campaigns, newest `created_at` first (mirrors
-        `CampaignService.list`'s `orderBy(desc(campaigns.createdAt))`).
-        Optional `limit` caps the result set (desk `?limit=` query)."""
-        if limit is None:
-            rows = await self._db.all(
-                "SELECT * FROM campaigns ORDER BY created_at DESC"
-            )
-        else:
-            rows = await self._db.all(
-                "SELECT * FROM campaigns ORDER BY created_at DESC LIMIT ?",
-                limit,
-            )
+    async def list(
+        self,
+        *,
+        limit: int | None = None,
+        created_by_user_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Campaigns newest-first. When `created_by_user_id` is set, only
+        that owner's rows (desk ACL). Omit for unrestricted viewers."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if created_by_user_id is not None:
+            clauses.append("created_by_user_id = ?")
+            params.append(created_by_user_id)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        sql = f"SELECT * FROM campaigns {where}ORDER BY created_at DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        rows = await self._db.all(sql, *params)
         return [_map_row(row) for row in rows]
 
     async def list_autopilot_campaigns(self) -> list[dict[str, Any]]:
@@ -91,6 +97,20 @@ class CampaignsRepo:
     async def get(self, campaign_id: str) -> dict[str, Any] | None:
         row = await self._db.first("SELECT * FROM campaigns WHERE id = ?", campaign_id)
         return _map_row(row) if row else None
+
+    async def accessible(
+        self,
+        campaign_id: str,
+        *,
+        user_id: str | None,
+        unrestricted: bool,
+    ) -> dict[str, Any] | None:
+        """Return the campaign if it exists and the viewer may see it."""
+        campaign = await self.get(campaign_id)
+        if campaign is None:
+            return None
+        owned = bool(user_id) and campaign.get("created_by_user_id") == user_id
+        return campaign if unrestricted or owned else None
 
     async def count_created_since(self, user_id: str, since_iso: str) -> int:
         row = await self._db.first(

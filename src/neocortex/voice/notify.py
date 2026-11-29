@@ -10,16 +10,13 @@ from typing import Any
 
 from workers import fetch
 
-SUPERADMIN_EMAIL = "me@ittisafur.com"
+from neocortex.auth.roles import SUPERADMIN_EMAIL, is_superadmin
+
 _DEFAULT_FROM = "Neocortex Sales <sales-agent@ittisafur.com>"
 _RESEND_URL = "https://api.resend.com/emails"
 
-
-def is_superadmin(email: str | None = None, role: str | None = None) -> bool:
-    """Match sales-agent `auth/roles.isSuperadmin`."""
-    if role == "superadmin":
-        return True
-    return str(email or "").strip().lower() == SUPERADMIN_EMAIL
+# Re-export for callers that imported from this module.
+__all__ = ["SUPERADMIN_EMAIL", "is_superadmin", "send_desk_email"]
 
 
 async def send_desk_email(env: Any, input: dict[str, Any]) -> dict[str, str]:

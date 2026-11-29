@@ -17,7 +17,10 @@ from urllib.parse import parse_qs, urlparse
 
 from workers import Response
 
+from neocortex.auth.acl import viewer_scope
 from neocortex.auth.middleware import require_operator_auth
+from neocortex.db.d1 import D1
+from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.scout.insights import create_insights_service
 
 
@@ -54,25 +57,37 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
     if denied is not None:
         return denied
 
+    user_id, unrestricted = await viewer_scope(request, env)
+    owner = None if unrestricted else user_id
+    svc = create_insights_service(env)
+
     if path == "/api/insights/funnel":
         campaign_id = _query_param(request, "campaignId") or None
-        data = await create_insights_service(env).funnel(campaign_id)
+        if campaign_id and not unrestricted:
+            campaign = await CampaignsRepo(D1(env.DB)).accessible(
+                campaign_id, user_id=user_id, unrestricted=False
+            )
+            if campaign is None:
+                return _json_response(
+                    {"lifecycle": [], "handoffs": [], "campaignId": campaign_id}
+                )
+        data = await svc.funnel(campaign_id, owner_user_id=owner)
         return _json_response(data)
 
     if path == "/api/insights/segments":
-        data = await create_insights_service(env).segments()
+        data = await svc.segments(owner_user_id=owner)
         return _json_response(data)
 
     if path == "/api/insights/angles":
-        data = await create_insights_service(env).angles()
+        data = await svc.angles(owner_user_id=owner)
         return _json_response(data)
 
     if path == "/api/insights/costs":
-        data = await create_insights_service(env).costs()
+        data = await svc.costs(owner_user_id=owner)
         return _json_response(data)
 
     if path == "/api/insights/digest":
-        data = await create_insights_service(env).weekly_digest()
+        data = await svc.weekly_digest(owner_user_id=owner)
         return _json_response(data)
 
     return None

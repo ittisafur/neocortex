@@ -15,6 +15,9 @@ ALL_ROLES = frozenset({ROLE_OPERATOR, ROLE_ADMIN, ROLE_SUPERADMIN, ROLE_DEMO})
 DEMO_CAMPAIGN_DAILY_LIMIT = 5
 DEMO_TTL_DAYS = 90
 
+# Hardcoded inbox / ACL bypass (same email as voice desk notify fallback).
+SUPERADMIN_EMAIL = "me@ittisafur.com"
+
 
 def is_demo(role: str | None) -> bool:
     return role == ROLE_DEMO
@@ -22,6 +25,14 @@ def is_demo(role: str | None) -> bool:
 
 def is_adminish(role: str | None) -> bool:
     return role in (ROLE_ADMIN, ROLE_SUPERADMIN)
+
+
+def is_superadmin(email: str | None = None, role: str | None = None) -> bool:
+    """True when role is superadmin or email matches SUPERADMIN_EMAIL."""
+    return (
+        role == ROLE_SUPERADMIN
+        or str(email or "").strip().lower() == SUPERADMIN_EMAIL
+    )
 
 
 def _parse_utc(iso: str) -> datetime | None:

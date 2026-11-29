@@ -1,19 +1,60 @@
-# Copy to .dev.vars (gitignored). Production secrets via `wrangler secret put`.
+# Production secrets via `wrangler secret put`. Local via `.dev.vars`. Tooling via `.env.local` (gitignored).
+# Regenerate owned tokens with `scripts/regen_owned_secrets.sh`.
+# Copy this file to `.dev.vars` (gitignored).
+
+# --- Core ---
 ENVIRONMENT=development
 SESSION_SECRET=change-me-to-32-plus-chars-of-random
 SEED_ADMIN_EMAIL=admin@neocortex.local
 # Seed endpoint requires Authorization: Bearer with this value.
 SEED_ADMIN_PASSWORD=change-me-now
 
-# LLM — OpenRouter preferred for analysis / dossier / ICP (Workers AI fallback).
+# --- LLM — OpenRouter preferred for analysis / dossier / ICP (Workers AI fallback). ---
 # Prod: `echo "$KEY" | npx wrangler secret put OPENROUTER_API_KEY`
 OPENROUTER_API_KEY=
 # Optional model override (default: deepseek/deepseek-chat-v3 from router)
 # OPENROUTER_MODEL=openai/gpt-4o-mini
 
-# Demo desk account (role=demo). Provision with:
+# --- Demo desk account (role=demo). Script-only. Provision with: ---
 #   PYTHONPATH=src uv run python scripts/create_demo_user.py
 DEMO_EMAIL=demo@example.com
 DEMO_PASSWORD=replace-me-demo-password
 DEMO_NAME=Demo User
 
+# --- Superadmin local helper (local/script only, not a Worker secret). ---
+SUPERADMIN_EMAIL=me@ittisafur.com
+SUPERADMIN_PASSWORD=replace-me-superadmin-password
+
+# --- Machine auth ---
+AGENT_API_TOKEN=replace-me
+SCOUT_API_TOKEN=replace-me
+
+# --- LiveKit ---
+LIVEKIT_URL=wss://replace-me.livekit.cloud
+LIVEKIT_API_KEY=replace-me
+LIVEKIT_API_SECRET=replace-me
+LIVEKIT_AGENT_ID=replace-me
+
+# --- Voice / telephony ---
+OUTBOUND_TRUNK_ID=replace-me
+ZADARMA_API_KEY=replace-me
+ZADARMA_API_SECRET=replace-me
+ZADARMA_OUTBOUND_NUMBER=replace-me
+ZADARMA_SIP_LOGIN=replace-me
+ZADARMA_SIP_PASSWORD=replace-me
+
+# --- Email ---
+RESEND_API_KEY=replace-me
+
+# --- Scout / enrichment ---
+GOOGLE_MAPS_API_KEY=replace-me
+APOLLO_API_KEY=replace-me
+HUNTER_API_KEY=replace-me
+PDL_API_KEY=replace-me
+SNOV_CLIENT_ID=replace-me
+SNOV_CLIENT_SECRET=replace-me
+MY_ADDR_API_SECRET=replace-me
+MILLIONVERIFIER_API_KEY=replace-me
+ZEROBOUNCE_API_KEY=replace-me
+MANYREACH_API_KEY=replace-me
+SALES_AGENT_COMPANY_PROFILE_ID=replace-me

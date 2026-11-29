@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, urlparse
 
 from workers import Response
 
+from neocortex.auth.acl import viewer_scope
 from neocortex.auth.middleware import require_operator_auth, require_session_user
 from neocortex.auth.roles import DEMO_CAMPAIGN_DAILY_LIMIT
 from neocortex.db.d1 import D1
@@ -167,13 +168,13 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
         parts = [p for p in rest.split("/") if p]
 
         if len(parts) == 1 and method == "GET":
-            return await _handle_get_campaign(env, parts[0])
+            return await _handle_get_campaign(request, env, parts[0])
 
         if len(parts) == 2 and parts[1] == "discover" and method == "POST":
             return await _handle_discover_campaign(request, env, parts[0])
 
         if len(parts) == 2 and parts[1] == "research" and method == "POST":
-            return await _handle_campaign_research(env, parts[0])
+            return await _handle_campaign_research(request, env, parts[0])
 
         return None
 
@@ -185,7 +186,7 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
         parts = [p for p in rest.split("/") if p]
 
         if len(parts) == 1 and method == "GET":
-            return await _handle_get_business(env, parts[0])
+            return await _handle_get_business(request, env, parts[0])
 
         if len(parts) == 2:
             action = parts[1]
@@ -193,7 +194,7 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
 
             if action == "research":
                 if method == "GET":
-                    return await _handle_get_business_research(env, business_id)
+                    return await _handle_get_business_research(request, env, business_id)
                 return await _handle_post_business_research(request, env, business_id)
 
             if action == "analyze" and method == "POST":
@@ -201,28 +202,28 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
 
             if action == "enrich":
                 if method == "GET":
-                    return await _handle_get_business_enrichment(env, business_id)
+                    return await _handle_get_business_enrichment(request, env, business_id)
                 return await _handle_post_business_enrich(request, env, business_id)
 
             if action == "enrichment" and method == "GET":
-                return await _handle_get_business_enrichment(env, business_id)
+                return await _handle_get_business_enrichment(request, env, business_id)
 
             if action == "contacts" and method == "GET":
-                return await _handle_get_business_contacts(env, business_id)
+                return await _handle_get_business_contacts(request, env, business_id)
 
             if action == "dossier":
                 if method == "GET":
-                    return await _handle_get_business_dossier(env, business_id)
+                    return await _handle_get_business_dossier(request, env, business_id)
                 return await _handle_post_business_dossier(request, env, business_id)
 
             if action == "score" and method == "GET":
-                return await _handle_get_business_score(env, business_id)
+                return await _handle_get_business_score(request, env, business_id)
 
             if action == "opportunities" and method == "GET":
-                return await _handle_get_business_opportunities(env, business_id)
+                return await _handle_get_business_opportunities(request, env, business_id)
 
             if action == "pain-points" and method == "GET":
-                return await _handle_get_business_pain_points(env, business_id)
+                return await _handle_get_business_pain_points(request, env, business_id)
 
             if action == "handoff" and method == "POST":
                 return await _handle_post_business_handoff(request, env, business_id)
@@ -235,11 +236,18 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
 
 
 async def _handle_list_campaigns(request: Any, env: Any) -> Response:
+    user_id, unrestricted = await viewer_scope(request, env)
     campaigns = CampaignsRepo(D1(env.DB))
     limit = _int_query_param(request, "limit", _BUSINESS_LIST_LIMIT_DEFAULT)
     limit = max(1, min(limit, _BUSINESS_LIST_LIMIT_CEILING))
+    owner = None if unrestricted else user_id
     return _json_response(
-        {"ok": True, "campaigns": await campaigns.list(limit=limit)}
+        {
+            "ok": True,
+            "campaigns": await campaigns.list(
+                limit=limit, created_by_user_id=owner
+            ),
+        }
     )
 
 
@@ -355,9 +363,12 @@ async def _handle_create_campaign(request: Any, env: Any) -> Response:
     return _json_response({"ok": True, "campaign": created}, status=201)
 
 
-async def _handle_get_campaign(env: Any, campaign_id: str) -> Response:
+async def _handle_get_campaign(request: Any, env: Any, campaign_id: str) -> Response:
+    user_id, unrestricted = await viewer_scope(request, env)
     campaigns = CampaignsRepo(D1(env.DB))
-    campaign = await campaigns.get(campaign_id)
+    campaign = await campaigns.accessible(
+        campaign_id, user_id=user_id, unrestricted=unrestricted
+    )
     if campaign is None:
         return _json_response({"ok": False, "error": "not found"}, status=404)
     stats = await campaigns.get_stats(campaign_id)
@@ -376,8 +387,11 @@ async def _handle_discover_campaign(request: Any, env: Any, campaign_id: str) ->
     that needs this exact filter shape, so a trivial inline query is less
     churn than growing `JobsRepo`'s surface for a single caller.
     """
+    user_id, unrestricted = await viewer_scope(request, env)
     campaigns = CampaignsRepo(D1(env.DB))
-    campaign = await campaigns.get(campaign_id)
+    campaign = await campaigns.accessible(
+        campaign_id, user_id=user_id, unrestricted=unrestricted
+    )
     if campaign is None:
         return _json_response({"ok": False, "error": "not found"}, status=404)
 
@@ -444,15 +458,20 @@ async def _handle_discover_campaign(request: Any, env: Any, campaign_id: str) ->
     return _json_response({"ok": True, "job": job}, status=202)
 
 
-async def _handle_campaign_research(env: Any, campaign_id: str) -> Response:
+async def _handle_campaign_research(
+    request: Any, env: Any, campaign_id: str
+) -> Response:
     """`POST /api/campaigns/{id}/research` — no Workflow needed: this is a
     best-effort fan-out loop over `run_business_research` (which already
     owns its own per-business error handling), called inline exactly like
     `enqueueForCampaign` was itself already a plain loop in the TS, not a
     queued job.
     """
+    user_id, unrestricted = await viewer_scope(request, env)
     campaigns = CampaignsRepo(D1(env.DB))
-    campaign = await campaigns.get(campaign_id)
+    campaign = await campaigns.accessible(
+        campaign_id, user_id=user_id, unrestricted=unrestricted
+    )
     if campaign is None:
         return _json_response({"ok": False, "error": "not found"}, status=404)
 
@@ -461,6 +480,7 @@ async def _handle_campaign_research(env: Any, campaign_id: str) -> Response:
 
 
 async def _handle_list_businesses(request: Any, env: Any) -> Response:
+    user_id, unrestricted = await viewer_scope(request, env)
     campaign_id = _query_param(request, "campaign_id")
     industry = _query_param(request, "industry")
     country = _query_param(request, "country")
@@ -472,6 +492,13 @@ async def _handle_list_businesses(request: Any, env: Any) -> Response:
     limit = max(1, min(limit, _BUSINESS_LIST_LIMIT_CEILING))
     offset = max(0, offset)
 
+    if campaign_id and not unrestricted:
+        campaign = await CampaignsRepo(D1(env.DB)).accessible(
+            campaign_id, user_id=user_id, unrestricted=False
+        )
+        if campaign is None:
+            return _json_response({"ok": True, "items": [], "total": 0})
+
     businesses = BusinessesRepo(D1(env.DB))
     result = await businesses.list(
         campaign_id=campaign_id,
@@ -479,28 +506,35 @@ async def _handle_list_businesses(request: Any, env: Any) -> Response:
         country=country,
         state=state,
         q=q,
+        owner_user_id=None if unrestricted else user_id,
         limit=limit,
         offset=offset,
     )
     return _json_response({"ok": True, **result})
 
 
-async def _handle_get_business(env: Any, business_id: str) -> Response:
-    businesses = BusinessesRepo(D1(env.DB))
-    business = await businesses.get(business_id)
-    if business is None:
-        return _json_response({"ok": False, "error": "not found"}, status=404)
+async def _handle_get_business(
+    request: Any, env: Any, business_id: str
+) -> Response:
+    biz = await _require_business(request, env, business_id)
+    if isinstance(biz, Response):
+        return biz
     sources = BusinessSourcesRepo(D1(env.DB))
     return _json_response(
-        {"ok": True, "business": business, "sources": await sources.list_for_business(business_id)}
+        {
+            "ok": True,
+            "business": biz,
+            "sources": await sources.list_for_business(business_id),
+        }
     )
 
 
-async def _handle_get_business_research(env: Any, business_id: str) -> Response:
-    businesses = BusinessesRepo(D1(env.DB))
-    business = await businesses.get(business_id)
-    if business is None:
-        return _json_response({"ok": False, "error": "not found"}, status=404)
+async def _handle_get_business_research(
+    request: Any, env: Any, business_id: str
+) -> Response:
+    biz = await _require_business(request, env, business_id)
+    if isinstance(biz, Response):
+        return biz
     research_repo = BusinessResearchRepo(D1(env.DB))
     research = await research_repo.get_by_business_id(business_id)
     return _json_response({"ok": True, "research": research})
@@ -517,10 +551,9 @@ async def _handle_post_business_research(request: Any, env: Any, business_id: st
     pollability/consistency, not error-safety — the inline alternative the
     spec also allows would have been equally correct.
     """
-    businesses = BusinessesRepo(D1(env.DB))
-    business = await businesses.get(business_id)
-    if business is None:
-        return _json_response({"ok": False, "error": "not found"}, status=404)
+    business = await _require_business(request, env, business_id)
+    if isinstance(business, Response):
+        return business
 
     try:
         body = await _read_json_body(request)
@@ -552,8 +585,13 @@ async def _handle_post_business_research(request: Any, env: Any, business_id: st
     return _json_response({"ok": True, "job": job}, status=202)
 
 
-async def _require_business(env: Any, business_id: str) -> dict[str, Any] | Response:
-    business = await BusinessesRepo(D1(env.DB)).get(business_id)
+async def _require_business(
+    request: Any, env: Any, business_id: str
+) -> dict[str, Any] | Response:
+    user_id, unrestricted = await viewer_scope(request, env)
+    business = await BusinessesRepo(D1(env.DB)).accessible(
+        business_id, user_id=user_id, unrestricted=unrestricted
+    )
     if business is None:
         return _json_response({"ok": False, "error": "not found"}, status=404)
     return business
@@ -607,7 +645,7 @@ async def _start_business_workflow(
 async def _handle_post_business_analyze(
     request: Any, env: Any, business_id: str
 ) -> Response:
-    biz = await _require_business(env, business_id)
+    biz = await _require_business(request, env, business_id)
     if isinstance(biz, Response):
         return biz
     force = await _read_force_flag(request)
@@ -623,7 +661,7 @@ async def _handle_post_business_analyze(
 async def _handle_post_business_enrich(
     request: Any, env: Any, business_id: str
 ) -> Response:
-    biz = await _require_business(env, business_id)
+    biz = await _require_business(request, env, business_id)
     if isinstance(biz, Response):
         return biz
     if not biz.get("domain") and not biz.get("website_url"):
@@ -661,16 +699,20 @@ async def _handle_post_business_enrich(
     )
 
 
-async def _handle_get_business_enrichment(env: Any, business_id: str) -> Response:
-    biz = await _require_business(env, business_id)
+async def _handle_get_business_enrichment(
+    request: Any, env: Any, business_id: str
+) -> Response:
+    biz = await _require_business(request, env, business_id)
     if isinstance(biz, Response):
         return biz
     enrichment = await BusinessEnrichmentRepo(D1(env.DB)).get_by_business_id(business_id)
     return _json_response({"ok": True, "enrichment": enrichment})
 
 
-async def _handle_get_business_contacts(env: Any, business_id: str) -> Response:
-    biz = await _require_business(env, business_id)
+async def _handle_get_business_contacts(
+    request: Any, env: Any, business_id: str
+) -> Response:
+    biz = await _require_business(request, env, business_id)
     if isinstance(biz, Response):
         return biz
     db = D1(env.DB)
@@ -679,8 +721,10 @@ async def _handle_get_business_contacts(env: Any, business_id: str) -> Response:
     return _json_response({"ok": True, "enrichment": enrichment, "contacts": contacts})
 
 
-async def _handle_get_business_dossier(env: Any, business_id: str) -> Response:
-    biz = await _require_business(env, business_id)
+async def _handle_get_business_dossier(
+    request: Any, env: Any, business_id: str
+) -> Response:
+    biz = await _require_business(request, env, business_id)
     if isinstance(biz, Response):
         return biz
     dossier = await LeadDossiersRepo(D1(env.DB)).get_by_business_id(business_id)
@@ -690,7 +734,7 @@ async def _handle_get_business_dossier(env: Any, business_id: str) -> Response:
 async def _handle_post_business_dossier(
     request: Any, env: Any, business_id: str
 ) -> Response:
-    biz = await _require_business(env, business_id)
+    biz = await _require_business(request, env, business_id)
     if isinstance(biz, Response):
         return biz
     try:
@@ -716,24 +760,30 @@ async def _handle_post_business_dossier(
     )
 
 
-async def _handle_get_business_score(env: Any, business_id: str) -> Response:
-    biz = await _require_business(env, business_id)
+async def _handle_get_business_score(
+    request: Any, env: Any, business_id: str
+) -> Response:
+    biz = await _require_business(request, env, business_id)
     if isinstance(biz, Response):
         return biz
     score = await LeadScoresRepo(D1(env.DB)).get_by_business_id(business_id)
     return _json_response({"ok": True, "score": score})
 
 
-async def _handle_get_business_opportunities(env: Any, business_id: str) -> Response:
-    biz = await _require_business(env, business_id)
+async def _handle_get_business_opportunities(
+    request: Any, env: Any, business_id: str
+) -> Response:
+    biz = await _require_business(request, env, business_id)
     if isinstance(biz, Response):
         return biz
     items = await OpportunitiesRepo(D1(env.DB)).list_for_business(business_id)
     return _json_response({"ok": True, "opportunities": items})
 
 
-async def _handle_get_business_pain_points(env: Any, business_id: str) -> Response:
-    biz = await _require_business(env, business_id)
+async def _handle_get_business_pain_points(
+    request: Any, env: Any, business_id: str
+) -> Response:
+    biz = await _require_business(request, env, business_id)
     if isinstance(biz, Response):
         return biz
     items = await PainPointsRepo(D1(env.DB)).list_for_business(business_id)
@@ -746,7 +796,7 @@ async def _handle_post_business_handoff(
     """`POST /api/businesses/{id}/handoff` — direct `call_tasks` insert via
     `handoff_to_voice` (no sales-agent HTTP, no outreach webhook secret).
     """
-    biz = await _require_business(env, business_id)
+    biz = await _require_business(request, env, business_id)
     if isinstance(biz, Response):
         return biz
 

@@ -12,10 +12,12 @@ from neocortex.auth.roles import (
     ROLE_DEMO,
     ROLE_OPERATOR,
     ROLE_SUPERADMIN,
+    SUPERADMIN_EMAIL,
     demo_expires_at_iso,
     is_adminish,
     is_demo,
     is_demo_expired,
+    is_superadmin,
 )
 
 
@@ -34,6 +36,13 @@ def test_is_demo_and_adminish():
     assert is_adminish(ROLE_SUPERADMIN) is True
     assert is_adminish(ROLE_OPERATOR) is False
     assert is_adminish(ROLE_DEMO) is False
+
+
+def test_is_superadmin_role_and_email():
+    assert is_superadmin(SUPERADMIN_EMAIL, ROLE_OPERATOR) is True
+    assert is_superadmin("other@x.com", ROLE_SUPERADMIN) is True
+    assert is_superadmin("other@x.com", ROLE_ADMIN) is False
+    assert is_superadmin("other@x.com", ROLE_OPERATOR) is False
 
 
 def test_demo_expires_at_iso_adds_90_days():

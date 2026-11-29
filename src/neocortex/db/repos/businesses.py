@@ -20,6 +20,15 @@ from typing import Any
 
 from neocortex.db.d1 import D1
 
+# Desk ACL: business is reachable via a campaign owned by `created_by_user_id`.
+_OWNER_EXISTS = (
+    "EXISTS ("
+    "SELECT 1 FROM campaign_leads cl "
+    "JOIN campaigns c ON c.id = cl.campaign_id "
+    "WHERE cl.business_id = businesses.id AND c.created_by_user_id = ?"
+    ")"
+)
+
 
 class BusinessesRepo:
     def __init__(self, db: D1) -> None:
@@ -33,6 +42,7 @@ class BusinessesRepo:
         country: str = "",
         state: str = "",
         q: str = "",
+        owner_user_id: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -41,6 +51,9 @@ class BusinessesRepo:
         for `industry`/`country`/`state`, and a 3-column `LIKE` search for
         `q` (name/domain/city). Returns `{"items": [...], "total": int}`,
         newest `created_at` first.
+
+        When `owner_user_id` is set, only businesses attached to a campaign
+        owned by that user are returned (desk ACL).
 
         Every filter is omitted from the WHERE clause entirely (not bound
         as a `?` param at all) when its argument is falsy — this repo's D1
@@ -52,6 +65,9 @@ class BusinessesRepo:
         clauses: list[str] = []
         params: list[Any] = []
 
+        if owner_user_id:
+            clauses.append(_OWNER_EXISTS)
+            params.append(owner_user_id)
         if campaign_id:
             clauses.append(
                 "EXISTS (SELECT 1 FROM campaign_leads cl "
@@ -90,6 +106,28 @@ class BusinessesRepo:
 
     async def get(self, business_id: str) -> dict[str, Any] | None:
         return await self._db.first("SELECT * FROM businesses WHERE id = ?", business_id)
+
+    async def accessible(
+        self,
+        business_id: str,
+        *,
+        user_id: str | None,
+        unrestricted: bool,
+    ) -> dict[str, Any] | None:
+        """Return the business if it exists and the viewer may see it."""
+        business = await self.get(business_id)
+        if business is None:
+            return None
+        if unrestricted:
+            return business
+        if not user_id:
+            return None
+        linked = await self._db.first(
+            f"SELECT 1 AS ok FROM businesses WHERE id = ? AND {_OWNER_EXISTS}",
+            business_id,
+            user_id,
+        )
+        return business if linked else None
 
     async def create(
         self,

@@ -10,6 +10,8 @@ neocortex:
     fields return empty / zero with a one-line Phase 3 comment.
   - Never-NULL TEXT columns use `NULLIF(..., '')` before `COALESCE` so
     blank values still surface as `'unknown'`.
+  - Optional `owner_user_id` scopes aggregates to businesses under that
+    user's campaigns (desk ACL); omit for superadmin/machine.
 """
 
 from __future__ import annotations
@@ -32,32 +34,54 @@ _QUALIFIED_PLUS = (
     "won",
 )
 
+_OWNER_BIZ = (
+    "EXISTS ("
+    "SELECT 1 FROM campaign_leads cl "
+    "JOIN campaigns c ON c.id = cl.campaign_id "
+    "WHERE cl.business_id = b.id AND c.created_by_user_id = ?"
+    ")"
+)
+
 
 class InsightsService:
     def __init__(self, env: Any) -> None:
         self._db = D1(env.DB)
 
-    async def funnel(self, campaign_id: str | None = None) -> dict[str, Any]:
+    def _owner_clause(self, owner_user_id: str | None) -> tuple[str, list[Any]]:
+        if not owner_user_id:
+            return "1 = 1", []
+        return _OWNER_BIZ, [owner_user_id]
+
+    async def funnel(
+        self,
+        campaign_id: str | None = None,
+        *,
+        owner_user_id: str | None = None,
+    ) -> dict[str, Any]:
+        owner_sql, owner_params = self._owner_clause(owner_user_id)
         if campaign_id:
             stages = await self._db.all(
-                """
+                f"""
                 SELECT b.lifecycle_status AS stage, COUNT(*) AS count
                 FROM businesses b
                 JOIN campaign_leads cl ON cl.business_id = b.id
-                WHERE cl.campaign_id = ?
+                WHERE cl.campaign_id = ? AND {owner_sql}
                 GROUP BY b.lifecycle_status
                 ORDER BY count DESC
                 """,
                 campaign_id,
+                *owner_params,
             )
         else:
             stages = await self._db.all(
-                """
+                f"""
                 SELECT b.lifecycle_status AS stage, COUNT(*) AS count
                 FROM businesses b
+                WHERE {owner_sql}
                 GROUP BY b.lifecycle_status
                 ORDER BY count DESC
-                """
+                """,
+                *owner_params,
             )
 
         # Phase 3: outreach_handoffs table does not exist yet.
@@ -69,9 +93,10 @@ class InsightsService:
             "campaignId": campaign_id or None,
         }
 
-    async def segments(self) -> dict[str, Any]:
+    async def segments(self, *, owner_user_id: str | None = None) -> dict[str, Any]:
         engaged_in = ", ".join(f"'{s}'" for s in _ENGAGED)
         booked_in = ", ".join(f"'{s}'" for s in _BOOKED)
+        owner_sql, owner_params = self._owner_clause(owner_user_id)
 
         by_industry = await self._db.all(
             f"""
@@ -80,10 +105,12 @@ class InsightsService:
                    SUM(CASE WHEN b.lifecycle_status IN ({engaged_in}) THEN 1 ELSE 0 END) AS engaged,
                    SUM(CASE WHEN b.lifecycle_status IN ({booked_in}) THEN 1 ELSE 0 END) AS booked
             FROM businesses b
+            WHERE {owner_sql}
             GROUP BY industry
             ORDER BY leads DESC
             LIMIT 30
-            """
+            """,
+            *owner_params,
         )
 
         by_geo = await self._db.all(
@@ -93,10 +120,12 @@ class InsightsService:
                    COUNT(*) AS leads,
                    SUM(CASE WHEN b.lifecycle_status IN ({booked_in}) THEN 1 ELSE 0 END) AS booked
             FROM businesses b
+            WHERE {owner_sql}
             GROUP BY state, city
             ORDER BY leads DESC
             LIMIT 40
-            """
+            """,
+            *owner_params,
         )
 
         by_gbp = await self._db.all(
@@ -105,8 +134,10 @@ class InsightsService:
                    COUNT(*) AS leads,
                    SUM(CASE WHEN b.lifecycle_status IN ({booked_in}) THEN 1 ELSE 0 END) AS booked
             FROM businesses b
+            WHERE {owner_sql}
             GROUP BY gbp_claim_status
-            """
+            """,
+            *owner_params,
         )
 
         by_score = await self._db.all(
@@ -121,9 +152,11 @@ class InsightsService:
                    SUM(CASE WHEN b.lifecycle_status IN ({booked_in}) THEN 1 ELSE 0 END) AS booked
             FROM lead_scores ls
             JOIN businesses b ON b.id = ls.business_id
+            WHERE {owner_sql}
             GROUP BY score_band
             ORDER BY score_band DESC
-            """
+            """,
+            *owner_params,
         )
 
         return {
@@ -133,23 +166,28 @@ class InsightsService:
             "byScore": by_score,
         }
 
-    async def angles(self) -> dict[str, Any]:
+    async def angles(self, *, owner_user_id: str | None = None) -> dict[str, Any]:
         # Phase 3: outreach_handoffs join deferred — engaged/booked stay 0.
+        owner_sql, owner_params = self._owner_clause(owner_user_id)
         rows = await self._db.all(
-            """
+            f"""
             SELECT COALESCE(NULLIF(d.angle, ''), 'unknown') AS angle,
                    COUNT(DISTINCT d.business_id) AS dossiers,
                    0 AS engaged,
                    0 AS booked
             FROM lead_dossiers d
+            JOIN businesses b ON b.id = d.business_id
+            WHERE {owner_sql}
             GROUP BY angle
             ORDER BY booked DESC, engaged DESC
             LIMIT 40
-            """
+            """,
+            *owner_params,
         )
         return {"angles": rows}
 
-    async def costs(self) -> dict[str, Any]:
+    async def costs(self, *, owner_user_id: str | None = None) -> dict[str, Any]:
+        # provider_usage has no business FK — leave global for all viewers.
         usage = await self._db.all(
             """
             SELECT provider,
@@ -163,11 +201,13 @@ class InsightsService:
         )
 
         qualified_in = ", ".join(f"'{s}'" for s in _QUALIFIED_PLUS)
+        owner_sql, owner_params = self._owner_clause(owner_user_id)
         qualified = await self._db.first(
             f"""
-            SELECT COUNT(*) AS count FROM businesses
-            WHERE lifecycle_status IN ({qualified_in})
-            """
+            SELECT COUNT(*) AS count FROM businesses b
+            WHERE b.lifecycle_status IN ({qualified_in}) AND {owner_sql}
+            """,
+            *owner_params,
         )
 
         # Phase 3: outreach_handoffs table does not exist yet.
@@ -185,11 +225,11 @@ class InsightsService:
             },
         }
 
-    async def weekly_digest(self) -> dict[str, Any]:
-        funnel = await self.funnel()
-        segments = await self.segments()
-        angles = await self.angles()
-        costs = await self.costs()
+    async def weekly_digest(self, *, owner_user_id: str | None = None) -> dict[str, Any]:
+        funnel = await self.funnel(owner_user_id=owner_user_id)
+        segments = await self.segments(owner_user_id=owner_user_id)
+        angles = await self.angles(owner_user_id=owner_user_id)
+        costs = await self.costs(owner_user_id=owner_user_id)
 
         top_angles = [
             f"{a.get('angle')}: {a.get('booked') or 0} booked / {a.get('engaged') or 0} engaged"
