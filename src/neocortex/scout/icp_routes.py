@@ -16,7 +16,10 @@ from typing import Any
 
 from workers import Response
 
-from neocortex.auth.middleware import require_operator_auth
+from neocortex.auth.middleware import require_session_user
+from neocortex.auth.roles import DEMO_CAMPAIGN_DAILY_LIMIT
+from neocortex.db.d1 import D1
+from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.scout.icp_import import create_campaign_from_icp
 
 
@@ -38,9 +41,9 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
     if path != "/api/campaigns/from-icp" or method != "POST":
         return None
 
-    denied = await require_operator_auth(request, env)
-    if denied is not None:
-        return denied
+    user, session_err = await require_session_user(request, env)
+    if session_err is not None:
+        return session_err
 
     try:
         body = await _read_json_body(request)
@@ -59,8 +62,21 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
             status=400,
         )
 
-    allow_draft = bool(body.get("allow_draft", False))
-    overrides: dict[str, Any] = {"allow_draft": allow_draft}
+    campaigns = CampaignsRepo(D1(env.DB))
+    if await campaigns.demo_daily_limit_reached(user):
+        return _json_response(
+            {
+                "ok": False,
+                "error": "demo_campaign_limit",
+                "limit": DEMO_CAMPAIGN_DAILY_LIMIT,
+            },
+            status=429,
+        )
+
+    overrides: dict[str, Any] = {
+        "allow_draft": bool(body.get("allow_draft", False)),
+        "created_by_user_id": user["id"] if user else "",
+    }
     if name is not None:
         overrides["name"] = name.strip()
 

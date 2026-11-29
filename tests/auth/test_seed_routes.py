@@ -15,6 +15,10 @@ from neocortex.db.repos.users import UsersRepo
 
 _ROOT = Path(__file__).resolve().parents[2]
 _INIT_SQL = (_ROOT / "infra" / "migrations" / "0001_init.sql").read_text()
+# Auth fixtures have users but not campaigns; apply users half of 0007 only.
+_RBAC_USERS_SQL = (
+    "ALTER TABLE users ADD COLUMN expires_at TEXT NOT NULL DEFAULT '';"
+)
 
 
 class _FakeD1Result:
@@ -39,16 +43,15 @@ class _FakeD1Stmt:
     async def run(self) -> _FakeD1Result:
         cur = self._conn.execute(self._sql, self._params)
         self._conn.commit()
-        return _FakeD1Result(cur)
+        result = _FakeD1Result(cur)
+        if self._sql.strip().upper().startswith("SELECT"):
+            result.results = [dict(row) for row in cur.fetchall()]
+        return result
 
     async def first(self) -> dict | None:
         cur = self._conn.execute(self._sql, self._params)
         row = cur.fetchone()
         return dict(row) if row else None
-
-    async def all(self) -> list[dict]:
-        cur = self._conn.execute(self._sql, self._params)
-        return [dict(row) for row in cur.fetchall()]
 
 
 class FakeRawD1:
@@ -57,6 +60,7 @@ class FakeRawD1:
             conn = sqlite3.connect(":memory:")
             conn.row_factory = sqlite3.Row
             conn.executescript(_INIT_SQL)
+            conn.executescript(_RBAC_USERS_SQL)
             conn.commit()
         self._conn = conn
 

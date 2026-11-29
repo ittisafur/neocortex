@@ -14,6 +14,7 @@ import { BusinessesPage } from "@/pages/leads/BusinessesPage";
 import { BusinessDetailPage } from "@/pages/leads/BusinessDetailPage";
 import { LoginPage } from "@/pages/LoginPage";
 import { SettingsPage } from "@/pages/settings/SettingsPage";
+import { UsersPage } from "@/pages/settings/UsersPage";
 import { BookingsPage } from "@/pages/voice/BookingsPage";
 import { CallsPage } from "@/pages/voice/CallsPage";
 import { DialPage } from "@/pages/voice/DialPage";
@@ -47,6 +48,7 @@ export function App() {
           <Route path="insights/digest" element={<DigestPage />} />
 
           <Route path="settings" element={<SettingsPage />} />
+          <Route path="settings/users" element={<UsersPage />} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

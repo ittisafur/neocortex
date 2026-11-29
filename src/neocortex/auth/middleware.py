@@ -6,11 +6,13 @@ May import neocortex.db.d1 and workers.Response (same cold-start class as routes
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from typing import Any
 
 from workers import Response
 
 from neocortex.auth.cookies import parse_cookie_header
+from neocortex.auth.roles import is_adminish, is_demo_expired
 from neocortex.auth.sessions import is_expired
 from neocortex.db.d1 import D1
 from neocortex.db.repos.sessions import SessionsRepo
@@ -23,6 +25,14 @@ def _unauthorized() -> Response:
     return Response(
         json.dumps({"error": "unauthorized"}),
         status=401,
+        headers={"content-type": "application/json"},
+    )
+
+
+def _demo_expired() -> Response:
+    return Response(
+        json.dumps({"error": "demo_expired"}),
+        status=403,
         headers={"content-type": "application/json"},
     )
 
@@ -65,11 +75,55 @@ async def desk_session_user(request: Any, env: Any) -> dict[str, Any] | None:
     return await UsersRepo(db).get_by_id(session["user_id"])
 
 
-async def require_operator_auth(request: Any, env: Any) -> Response | None:
-    """Return 401 Response unless machine Bearer or valid session cookie; else None."""
+async def purge_expired_demo_users(db: D1) -> int:
+    """Delete demo users whose expires_at has passed. Returns how many were removed."""
+    users = UsersRepo(db)
+    expired = await users.list_expired_demos(datetime.now(timezone.utc).isoformat())
+    for user in expired:
+        await users.delete_by_id(user["id"])
+    return len(expired)
+
+
+async def _reject_if_demo_expired(user: dict[str, Any], env: Any) -> Response | None:
+    if not is_demo_expired(user):
+        return None
+    await UsersRepo(D1(env.DB)).delete_by_id(user["id"])
+    return _demo_expired()
+
+
+async def require_session_user(
+    request: Any, env: Any
+) -> tuple[dict[str, Any] | None, Response | None]:
+    """Resolve a desk session user for quota/ownership checks.
+
+    Machine bearer → (None, None) meaning no user identity.
+    Valid session → (user, None). Expired demo → (None, 403). Else (None, 401).
+    """
     if machine_auth_ok(request, env):
-        return None
+        return None, None
+
     user = await desk_session_user(request, env)
-    if user:
-        return None
-    return _unauthorized()
+    if user is None:
+        return None, _unauthorized()
+    denied = await _reject_if_demo_expired(user, env)
+    if denied is not None:
+        return None, denied
+    return user, None
+
+
+async def require_operator_auth(request: Any, env: Any) -> Response | None:
+    """Return 401/403 unless machine Bearer or valid session cookie; else None."""
+    _, err = await require_session_user(request, env)
+    return err
+
+
+async def require_admin_session(
+    request: Any, env: Any
+) -> tuple[dict[str, Any] | None, Response | None]:
+    """Require a desk session with admin or superadmin role (not machine bearer alone)."""
+    user, err = await require_session_user(request, env)
+    if err is not None:
+        return None, err
+    if user is None or not is_adminish(user.get("role")):
+        return None, _unauthorized()
+    return user, None

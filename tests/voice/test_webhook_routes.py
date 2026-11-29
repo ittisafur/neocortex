@@ -72,6 +72,7 @@ _MIGRATIONS = (
     _ROOT / "infra" / "migrations" / "0001_init.sql",
     _ROOT / "infra" / "migrations" / "0005_voice.sql",
 )
+_RBAC_USERS_SQL = "ALTER TABLE users ADD COLUMN expires_at TEXT NOT NULL DEFAULT '';"
 
 
 def _new_conn() -> sqlite3.Connection:
@@ -80,6 +81,7 @@ def _new_conn() -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     for path in _MIGRATIONS:
         conn.executescript(path.read_text())
+    conn.executescript(_RBAC_USERS_SQL)
     conn.commit()
     return conn
 

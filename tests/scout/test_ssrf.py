@@ -28,3 +28,19 @@ def test_blocks_localhost_and_private_ips():
 def test_blocks_non_http_schemes():
     assert is_safe_url("file:///etc/passwd") is False
     assert is_safe_url("ftp://example.com") is False
+
+
+def test_rejects_userinfo():
+    assert is_safe_url("https://user:pass@example.com/") is False
+    assert is_safe_url("https://user@example.com/") is False
+    with pytest.raises(SsrfError):
+        assert_safe_url("http://evil.com@127.0.0.1/")
+
+
+def test_blocks_evil_maps_style_urls():
+    assert is_safe_url("http://127.0.0.1/@google.com/maps") is False
+    assert is_safe_url("http://169.254.169.254/latest/meta-data") is False
+    assert is_safe_url("http://2130706433/") is False
+    assert is_safe_url("http://0x7f000001/") is False
+    with pytest.raises(SsrfError):
+        assert_safe_url("https://user@www.google.com/maps/place/?q=place_id:x")

@@ -40,12 +40,19 @@ export function LoginPage() {
     return <Navigate to="/" replace />;
   }
 
-  const errorMessage =
-    loginMutation.error instanceof ApiError
-      ? loginMutation.error.message
-      : loginMutation.isError
-        ? "Sign-in failed"
-        : null;
+  const errorMessage = (() => {
+    if (loginMutation.error instanceof ApiError) {
+      if (
+        loginMutation.error.status === 403 &&
+        loginMutation.error.message === "demo_expired"
+      ) {
+        return "This demo account has expired. Contact an admin for a new invite.";
+      }
+      return loginMutation.error.message;
+    }
+    if (loginMutation.isError) return "Sign-in failed";
+    return null;
+  })();
 
   function onSubmit(e: FormEvent) {
     e.preventDefault();

@@ -33,7 +33,8 @@ from urllib.parse import parse_qs, urlparse
 
 from workers import Response
 
-from neocortex.auth.middleware import require_operator_auth
+from neocortex.auth.middleware import require_operator_auth, require_session_user
+from neocortex.auth.roles import DEMO_CAMPAIGN_DAILY_LIMIT
 from neocortex.db.d1 import D1
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.business_sources import BusinessSourcesRepo
@@ -298,6 +299,10 @@ def _validate_filters(raw: Any) -> tuple[dict[str, Any] | None, str]:
 
 
 async def _handle_create_campaign(request: Any, env: Any) -> Response:
+    user, session_err = await require_session_user(request, env)
+    if session_err is not None:
+        return session_err
+
     try:
         body = await _read_json_body(request)
     except (ValueError, TypeError):
@@ -329,12 +334,23 @@ async def _handle_create_campaign(request: Any, env: Any) -> Response:
         )
 
     campaigns = CampaignsRepo(D1(env.DB))
+    if await campaigns.demo_daily_limit_reached(user):
+        return _json_response(
+            {
+                "ok": False,
+                "error": "demo_campaign_limit",
+                "limit": DEMO_CAMPAIGN_DAILY_LIMIT,
+            },
+            status=429,
+        )
+
     created = await campaigns.create(
         name=name,
         description=description,
         industry=industry,
         geography=geography,
         filters=filters,
+        created_by_user_id=user["id"] if user else "",
     )
     return _json_response({"ok": True, "campaign": created}, status=201)
 

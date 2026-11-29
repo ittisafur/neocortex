@@ -12,6 +12,10 @@ type AppSidebarProps = {
   loggingOut?: boolean;
 };
 
+function canManageUsers(role: string | undefined): boolean {
+  return role === "admin" || role === "superadmin";
+}
+
 export function AppSidebar({ user, onLogout, loggingOut }: AppSidebarProps) {
   return (
     <aside className="flex h-svh w-60 shrink-0 flex-col border-r border-line bg-panel">
@@ -46,34 +50,40 @@ export function AppSidebar({ user, onLogout, loggingOut }: AppSidebarProps) {
           Home
         </NavLink>
 
-        {navGroups.map((group) => (
-          <div key={group.title} className="mb-4">
-            <p className="mb-1.5 px-2.5 text-[0.65rem] font-semibold uppercase tracking-[0.1em] text-ink/50">
-              {group.title}
-            </p>
-            <ul className="space-y-0.5">
-              {group.items.map((item) => {
-                const Icon = item.icon;
-                return (
-                  <li key={item.href}>
-                    <NavLink
-                      to={item.href}
-                      className={({ isActive }) =>
-                        cn(
-                          "flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-sm text-ink/70 transition-colors hover:bg-accent/8 hover:text-accent",
-                          isActive && "bg-accent/10 font-medium text-accent",
-                        )
-                      }
-                    >
-                      <Icon className="size-4 shrink-0 opacity-80" />
-                      {item.title}
-                    </NavLink>
-                  </li>
-                );
-              })}
-            </ul>
-          </div>
-        ))}
+        {navGroups.map((group) => {
+          const items = group.items.filter(
+            (item) => item.href !== "/settings/users" || canManageUsers(user?.role),
+          );
+          if (items.length === 0) return null;
+          return (
+            <div key={group.title} className="mb-4">
+              <p className="mb-1.5 px-2.5 text-[0.65rem] font-semibold uppercase tracking-[0.1em] text-ink/50">
+                {group.title}
+              </p>
+              <ul className="space-y-0.5">
+                {items.map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <li key={item.href}>
+                      <NavLink
+                        to={item.href}
+                        className={({ isActive }) =>
+                          cn(
+                            "flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-sm text-ink/70 transition-colors hover:bg-accent/8 hover:text-accent",
+                            isActive && "bg-accent/10 font-medium text-accent",
+                          )
+                        }
+                      >
+                        <Icon className="size-4 shrink-0 opacity-80" />
+                        {item.title}
+                      </NavLink>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          );
+        })}
       </nav>
 
       <div className="border-t border-line p-3">

@@ -109,6 +109,7 @@ async def create_campaign_from_icp(
     autopilot_enabled: bool = False,
     autopilot_target_leads: int = 40,
     autopilot_min_score: float = 0.55,
+    created_by_user_id: str = "",
     **_extra: Any,
 ) -> dict[str, Any]:
     """Load an ICP from D1 and create one Scout campaign linked to it.
@@ -163,4 +164,5 @@ async def create_campaign_from_icp(
         autopilot_enabled=autopilot_enabled,
         autopilot_target_leads=autopilot_target_leads,
         autopilot_min_score=autopilot_min_score,
+        created_by_user_id=created_by_user_id,
     )

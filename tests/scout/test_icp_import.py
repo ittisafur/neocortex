@@ -24,6 +24,7 @@ _MIGRATIONS = (
     _ROOT / "infra" / "migrations" / "0001_init.sql",
     _ROOT / "infra" / "migrations" / "0002_atlas.sql",
     _ROOT / "infra" / "migrations" / "0003_scout.sql",
+    _ROOT / "infra" / "migrations" / "0007_rbac_demo.sql",
 )
 
 

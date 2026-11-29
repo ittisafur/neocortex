@@ -18,6 +18,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from neocortex.auth.roles import DEMO_CAMPAIGN_DAILY_LIMIT, is_demo, utc_day_start_iso
 from neocortex.db.d1 import D1
 
 
@@ -91,6 +92,24 @@ class CampaignsRepo:
         row = await self._db.first("SELECT * FROM campaigns WHERE id = ?", campaign_id)
         return _map_row(row) if row else None
 
+    async def count_created_since(self, user_id: str, since_iso: str) -> int:
+        row = await self._db.first(
+            """
+            SELECT COUNT(*) AS c FROM campaigns
+            WHERE created_by_user_id = ? AND created_at >= ?
+            """,
+            user_id,
+            since_iso,
+        )
+        return int(row["c"]) if row else 0
+
+    async def demo_daily_limit_reached(self, user: dict[str, Any] | None) -> bool:
+        """True when `user` is a demo account at/over the daily campaign create cap."""
+        if not user or not is_demo(user.get("role")):
+            return False
+        count = await self.count_created_since(user["id"], utc_day_start_iso())
+        return count >= DEMO_CAMPAIGN_DAILY_LIMIT
+
     async def create(
         self,
         *,
@@ -105,6 +124,7 @@ class CampaignsRepo:
         autopilot_enabled: bool = False,
         autopilot_target_leads: int = 40,
         autopilot_min_score: float = 0.55,
+        created_by_user_id: str = "",
     ) -> dict[str, Any]:
         """Insert a new campaign row: status='draft'. Returns the created
         row via `get()`.
@@ -123,8 +143,8 @@ class CampaignsRepo:
                 id, name, description, industry, geography_json, filters_json,
                 status, atlas_icp_id, atlas_icp_json, atlas_profile_id,
                 autopilot_enabled, autopilot_target_leads, autopilot_min_score,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?)
+                created_by_user_id, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             campaign_id,
             name,
@@ -138,6 +158,7 @@ class CampaignsRepo:
             1 if autopilot_enabled else 0,
             autopilot_target_leads,
             autopilot_min_score,
+            created_by_user_id,
             now,
             now,
         )

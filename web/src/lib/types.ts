@@ -1,10 +1,14 @@
 /** Hand-written API entity shapes (no OpenAPI). Matches D1 + route mappers. */
 
+export type UserRole = "operator" | "admin" | "superadmin" | "demo";
+
 export type User = {
   id: string;
   email: string;
   name: string;
-  role: string;
+  role: UserRole | string;
+  expires_at?: string;
+  created_at?: string;
 };
 
 export type CampaignGeography = {

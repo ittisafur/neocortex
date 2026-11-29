@@ -12,20 +12,32 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
+from datetime import datetime, timezone
 from typing import Any
 
 from workers import Response
 
 from neocortex.db.d1 import D1
 from neocortex.db.repos.sessions import SessionsRepo
-from neocortex.db.repos.users import UsersRepo
+from neocortex.db.repos.users import UsersRepo, public_user
 
 from .cookies import build_set_cookie, parse_cookie_header
+from .middleware import bearer_token, require_admin_session
 from .password import hash_password, verify_password
+from .roles import (
+    ALL_ROLES,
+    ROLE_DEMO,
+    ROLE_OPERATOR,
+    ROLE_SUPERADMIN,
+    demo_expires_at_iso,
+    is_demo_expired,
+)
 from .sessions import SESSION_MAX_AGE_SECONDS, generate_token, is_expired, new_expiry
 
 _DEFAULT_SEED_EMAIL = "admin@neocortex.local"
 _SESSION_COOKIE = "session"
+_USER_ID_RE = re.compile(r"^/api/auth/users/([^/]+)$")
 
 
 def _json_response(
@@ -37,16 +49,6 @@ def _json_response(
     if extra_headers:
         headers.update(extra_headers)
     return Response(json.dumps(body), status=status, headers=headers)
-
-
-def _public_user(user: dict[str, Any]) -> dict[str, Any]:
-    """Strip `password_hash` (and any other internal fields) before returning a user."""
-    return {
-        "id": user["id"],
-        "email": user["email"],
-        "name": user.get("name", ""),
-        "role": user.get("role", "operator"),
-    }
 
 
 async def _read_json_body(request: Any) -> dict[str, Any]:
@@ -87,6 +89,20 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
     if path == "/api/auth/me" and method == "GET":
         return await _handle_me(request, env)
 
+    if path == "/api/auth/users" and method == "GET":
+        return await _handle_list_users(request, env)
+
+    if path == "/api/auth/users" and method == "POST":
+        return await _handle_create_user(request, env)
+
+    # Alias: POST /api/auth/demo-users → create with role=demo
+    if path == "/api/auth/demo-users" and method == "POST":
+        return await _handle_create_user(request, env, force_role=ROLE_DEMO)
+
+    match = _USER_ID_RE.match(path)
+    if match and method == "DELETE":
+        return await _handle_delete_user(request, env, match.group(1))
+
     return None
 
 
@@ -98,11 +114,7 @@ async def _handle_seed(request: Any, env: Any) -> Response:
             status=503,
         )
 
-    headers = getattr(request, "headers", None)
-    auth_header = headers.get("authorization") if headers else None
-    bearer = ""
-    if isinstance(auth_header, str) and auth_header.startswith("Bearer "):
-        bearer = auth_header[7:].strip()
+    bearer = bearer_token(request)
     if not bearer or not hmac.compare_digest(bearer, password):
         return _json_response({"ok": False, "error": "unauthorized"}, status=401)
 
@@ -141,6 +153,10 @@ async def _handle_login(request: Any, env: Any) -> Response:
     if not user or not verify_password(password, user["password_hash"]):
         return _json_response({"ok": False, "error": "invalid credentials"}, status=401)
 
+    if is_demo_expired(user):
+        await users.delete_by_id(user["id"])
+        return _json_response({"ok": False, "error": "demo_expired"}, status=403)
+
     token = generate_token()
     headers = getattr(request, "headers", None)
     ip_address = (headers.get("cf-connecting-ip") if headers else None) or ""
@@ -155,7 +171,7 @@ async def _handle_login(request: Any, env: Any) -> Response:
 
     set_cookie = build_set_cookie(_SESSION_COOKIE, token, SESSION_MAX_AGE_SECONDS)
     return _json_response(
-        {"ok": True, "user": _public_user(user)},
+        {"ok": True, "user": public_user(user)},
         extra_headers={"set-cookie": set_cookie},
     )
 
@@ -187,4 +203,91 @@ async def _handle_me(request: Any, env: Any) -> Response:
     if not user:
         return _json_response({"ok": False, "error": "not authenticated"}, status=401)
 
-    return _json_response({"ok": True, "user": _public_user(user)})
+    if is_demo_expired(user):
+        await users.delete_by_id(user["id"])
+        return _json_response({"ok": False, "error": "demo_expired"}, status=403)
+
+    return _json_response({"ok": True, "user": public_user(user)})
+
+
+async def _handle_list_users(request: Any, env: Any) -> Response:
+    admin, err = await require_admin_session(request, env)
+    if err is not None:
+        return err
+    assert admin is not None
+
+    rows = await UsersRepo(D1(env.DB)).list_all()
+    return _json_response({"ok": True, "users": [public_user(u) for u in rows]})
+
+
+async def _handle_create_user(
+    request: Any, env: Any, *, force_role: str | None = None
+) -> Response:
+    admin, err = await require_admin_session(request, env)
+    if err is not None:
+        return err
+    assert admin is not None
+
+    try:
+        body = await _read_json_body(request)
+    except (ValueError, TypeError):
+        return _json_response({"ok": False, "error": "invalid json body"}, status=400)
+
+    body = body or {}
+    email = body.get("email")
+    password = body.get("password")
+    name = body.get("name") or ""
+    role = force_role or body.get("role") or ROLE_OPERATOR
+
+    if not email or not isinstance(email, str):
+        return _json_response({"ok": False, "error": "email required"}, status=400)
+    if not password or not isinstance(password, str):
+        return _json_response({"ok": False, "error": "password required"}, status=400)
+    if not isinstance(name, str):
+        return _json_response({"ok": False, "error": "name must be a string"}, status=400)
+    if role not in ALL_ROLES:
+        return _json_response({"ok": False, "error": "invalid role"}, status=400)
+    if role == ROLE_SUPERADMIN and admin.get("role") != ROLE_SUPERADMIN:
+        return _json_response({"ok": False, "error": "forbidden"}, status=403)
+
+    users = UsersRepo(D1(env.DB))
+    if await users.get_by_email(email):
+        return _json_response({"ok": False, "error": "email already exists"}, status=409)
+
+    expires_at = (
+        demo_expires_at_iso(datetime.now(timezone.utc).isoformat())
+        if role == ROLE_DEMO
+        else ""
+    )
+
+    await users.create(
+        email=email,
+        name=name,
+        password_hash=hash_password(password),
+        role=role,
+        expires_at=expires_at,
+    )
+    created = await users.get_by_email(email)
+    assert created is not None
+    return _json_response({"ok": True, "user": public_user(created)}, status=201)
+
+
+async def _handle_delete_user(request: Any, env: Any, user_id: str) -> Response:
+    admin, err = await require_admin_session(request, env)
+    if err is not None:
+        return err
+    assert admin is not None
+
+    if user_id == admin["id"]:
+        return _json_response({"ok": False, "error": "cannot delete self"}, status=400)
+
+    users = UsersRepo(D1(env.DB))
+    target = await users.get_by_id(user_id)
+    if not target:
+        return _json_response({"ok": False, "error": "not found"}, status=404)
+
+    if target.get("role") == ROLE_SUPERADMIN and admin.get("role") != ROLE_SUPERADMIN:
+        return _json_response({"ok": False, "error": "forbidden"}, status=403)
+
+    await users.delete_by_id(user_id)
+    return _json_response({"ok": True})

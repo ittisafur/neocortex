@@ -9,6 +9,10 @@ only, no HTTP/URL polyfills) and replicates the exact same hostname/IP
 original (a hostname that merely *looks* like `localhost` or a private IP
 literal is blocked; a public-looking hostname that happens to resolve to a
 private IP at fetch time is NOT caught here, same gap the TS version has).
+
+DNS rebinding after resolve is NOT covered on Workers: this guard only
+inspects the URL string before fetch. A hostname that looks public here
+can still resolve to a private/metadata address at request time.
 """
 
 from __future__ import annotations
@@ -26,21 +30,13 @@ def _is_private_ipv4(hostname: str) -> bool:
     parts = hostname.split(".")
     if len(parts) != 4:
         return False
-    nums: list[int] = []
-    for part in parts:
-        try:
-            n = int(part)
-        except ValueError:
-            return False
-        if n < 0 or n > 255:
-            return False
-        nums.append(n)
-    a, b = nums[0], nums[1]
-    if a == 10:
-        return True
-    if a == 127:
-        return True
-    if a == 0:
+    try:
+        a, b, c, d = (int(p) for p in parts)
+    except ValueError:
+        return False
+    if not all(0 <= n <= 255 for n in (a, b, c, d)):
+        return False
+    if a in (0, 10, 127):
         return True
     if a == 169 and b == 254:
         return True
@@ -56,12 +52,27 @@ def _is_private_ipv4(hostname: str) -> bool:
 def _is_private_ipv6(hostname: str) -> bool:
     h = hostname.lower()
     return (
-        h == "::1"
+        h in ("::1", "0:0:0:0:0:0:0:1")
         or h.startswith("fc")
         or h.startswith("fd")
         or h.startswith("fe80")
-        or h == "0:0:0:0:0:0:0:1"
     )
+
+
+def _looks_like_unusual_ip(hostname: str) -> bool:
+    """Cheap reject for integer / odd-form IP hostnames browsers still fetch.
+
+    Catches decimal (2130706433), hex (0x7f000001), short dotted (127.1),
+    and leading-zero / octal-ish quads (0177.0.0.1). Not a full IP parser.
+    """
+    if hostname.isdigit() or hostname.lower().startswith("0x"):
+        return True
+    parts = hostname.split(".")
+    if not parts or not all(p.isdigit() for p in parts):
+        return False
+    if len(parts) != 4:
+        return True
+    return any(len(p) > 1 and p.startswith("0") for p in parts)
 
 
 class SsrfError(Exception):
@@ -74,6 +85,8 @@ def assert_safe_url(raw: str) -> str:
     version's `URL` object — callers that need the parsed pieces (origin,
     path, ...) should re-parse the returned string with `urlsplit` rather
     than relying on object identity with whatever was passed in.
+
+    DNS rebinding after resolve is NOT covered on Workers.
     """
     try:
         parsed = urlsplit(raw)
@@ -88,6 +101,9 @@ def assert_safe_url(raw: str) -> str:
     if parsed.scheme not in ("http", "https"):
         raise SsrfError("Only http/https URLs are allowed")
 
+    if parsed.username is not None or parsed.password is not None:
+        raise SsrfError("URLs with userinfo are not allowed")
+
     hostname = (hostname or "").lower()
     if not hostname:
         raise SsrfError("Missing hostname")
@@ -97,14 +113,11 @@ def assert_safe_url(raw: str) -> str:
         raise SsrfError(f"Blocked hostname suffix: {hostname}")
     if _is_private_ipv4(hostname) or _is_private_ipv6(hostname):
         raise SsrfError(f"Blocked private/metadata IP: {hostname}")
+    if _looks_like_unusual_ip(hostname):
+        raise SsrfError(f"Blocked unusual IP hostname: {hostname}")
 
     host_for_netloc = f"[{hostname}]" if ":" in hostname else hostname
     netloc = f"{host_for_netloc}:{port}" if port is not None else host_for_netloc
-    if parsed.username:
-        creds = parsed.username
-        if parsed.password:
-            creds = f"{creds}:{parsed.password}"
-        netloc = f"{creds}@{netloc}"
 
     return urlunsplit((parsed.scheme.lower(), netloc, parsed.path, parsed.query, parsed.fragment))
 

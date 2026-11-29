@@ -28,6 +28,8 @@ if str(_SRC) not in sys.path:
 _MIGRATION_0001 = _ROOT / "infra" / "migrations" / "0001_init.sql"
 _MIGRATION_0002 = _ROOT / "infra" / "migrations" / "0002_atlas.sql"
 _MIGRATION_0005 = _ROOT / "infra" / "migrations" / "0005_voice.sql"
+# Voice fixtures lack campaigns; apply users half of 0007 only.
+_RBAC_USERS_SQL = "ALTER TABLE users ADD COLUMN expires_at TEXT NOT NULL DEFAULT '';"
 
 # Minimal fake `workers` so `neocortex.voice.*.py` can import Response
 # outside Pyodide (same pattern as tests/jobs + tests/knowledge).
@@ -124,6 +126,7 @@ def new_sqlite_conn(*, include_atlas: bool = False) -> sqlite3.Connection:
     paths.append(_MIGRATION_0005)
     for path in paths:
         conn.executescript(path.read_text())
+    conn.executescript(_RBAC_USERS_SQL)
     conn.commit()
     return conn
 

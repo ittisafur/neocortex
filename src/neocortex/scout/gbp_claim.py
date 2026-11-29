@@ -23,8 +23,11 @@ from __future__ import annotations
 
 import asyncio
 import re
+from urllib.parse import urlsplit
 
 from workers import fetch
+
+from neocortex.scout.ssrf import SsrfError, assert_safe_url
 
 _CLAIM_PATTERNS = [
     re.compile(r"claim this business", re.IGNORECASE),
@@ -82,12 +85,27 @@ def infer_claim_from_places_signals(
     return {}
 
 
+def _is_google_maps_host(hostname: str) -> bool:
+    host = hostname.lower()
+    return host == "google.com" or host.endswith(".google.com")
+
+
 def maps_place_url(place_id: str, maps_uri: str = "") -> str:
-    """Port of `mapsPlaceUrl`."""
-    if maps_uri:
-        return maps_uri
-    place_id_part = place_id[len("places/") :] if place_id.startswith("places/") else place_id
-    return f"https://www.google.com/maps/place/?q=place_id:{place_id_part}"
+    """Port of `mapsPlaceUrl`.
+
+    Prefers the constructed `place_id` Maps URL unless `maps_uri` passes
+    `assert_safe_url` and its hostname is `google.com` or `*.google.com`.
+    """
+    place_id_part = place_id.removeprefix("places/")
+    constructed = f"https://www.google.com/maps/place/?q=place_id:{place_id_part}"
+    if not maps_uri:
+        return constructed
+    try:
+        safe = assert_safe_url(maps_uri)
+    except SsrfError:
+        return constructed
+    host = urlsplit(safe).hostname or ""
+    return safe if _is_google_maps_host(host) else constructed
 
 
 async def scrape_gbp_claim_status(place_id: str, maps_uri: str = "", retries: int = 2) -> dict:
@@ -100,6 +118,10 @@ async def scrape_gbp_claim_status(place_id: str, maps_uri: str = "", retries: in
     request timeout).
     """
     url = maps_place_url(place_id, maps_uri)
+    try:
+        url = assert_safe_url(url)
+    except SsrfError:
+        return {"status": "unknown", "snippet": "ssrf_blocked"}
 
     for attempt in range(retries + 1):
         try:

@@ -125,6 +125,58 @@ async def test_create_campaign_happy_path():
     assert parsed["campaign"]["name"] == "Plumbers in Texas"
     assert parsed["campaign"]["filters"]["max_results"] == 40
     assert parsed["campaign"]["status"] == "draft"
+    assert parsed["campaign"].get("created_by_user_id", "") == ""
+
+
+@pytest.mark.asyncio
+async def test_demo_user_hits_daily_campaign_limit():
+    from neocortex.auth.password import hash_password
+    from neocortex.auth.roles import DEMO_CAMPAIGN_DAILY_LIMIT
+    from neocortex.auth.sessions import new_expiry
+    from neocortex.db.d1 import D1
+    from neocortex.db.repos.sessions import SessionsRepo
+    from neocortex.db.repos.users import UsersRepo
+
+    env = _FakeEnv()
+    db = D1(env.DB)
+    await UsersRepo(db).create(
+        id="demo1",
+        email="demo@example.com",
+        name="Demo",
+        password_hash=hash_password("x"),
+        role="demo",
+    )
+    token = "demo-sess"
+    await SessionsRepo(db).create(
+        user_id="demo1",
+        token=token,
+        expires_at=new_expiry(),
+    )
+    campaigns = CampaignsRepo(FakeD1(env.DB._conn))
+    for i in range(DEMO_CAMPAIGN_DAILY_LIMIT):
+        await campaigns.create(
+            name=f"Existing {i}",
+            industry="plumbing",
+            geography={"country": "US"},
+            filters={},
+            created_by_user_id="demo1",
+        )
+
+    body = {
+        "name": "One too many",
+        "industry": "plumbing",
+        "geography": {"country": "US", "states": ["TX"]},
+    }
+    response = await handle(
+        _FakeRequest(body=body, headers={"cookie": f"session={token}"}),
+        env,
+        "/api/campaigns",
+        "POST",
+    )
+    assert response.status == 429
+    parsed = json.loads(response.body)
+    assert parsed["error"] == "demo_campaign_limit"
+    assert parsed["limit"] == DEMO_CAMPAIGN_DAILY_LIMIT
 
 
 @pytest.mark.asyncio

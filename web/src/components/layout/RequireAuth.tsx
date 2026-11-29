@@ -23,7 +23,8 @@ export function RequireAuth() {
 
   if (isError || !data?.ok) {
     const status = error instanceof ApiError ? error.status : 401;
-    if (status === 401) {
+    const code = error instanceof ApiError ? error.message : "";
+    if (status === 401 || (status === 403 && code === "demo_expired")) {
       return <Navigate to="/login" replace state={{ from: location.pathname }} />;
     }
     return (

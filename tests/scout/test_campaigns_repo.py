@@ -19,6 +19,7 @@ async def test_create_inserts_a_well_formed_row_and_returns_it():
         industry="plumbing",
         geography={"country": "US", "states": ["TX"], "cities": []},
         filters={"target_decision_makers": [], "target_services": [], "max_results": 40},
+        created_by_user_id="user_abc",
     )
 
     assert created["id"].startswith("camp_")
@@ -30,6 +31,29 @@ async def test_create_inserts_a_well_formed_row_and_returns_it():
     assert created["autopilot_enabled"] is False
     assert created["autopilot_target_leads"] == 40
     assert created["autopilot_min_score"] == 0.55
+    assert created["created_by_user_id"] == "user_abc"
+
+
+@pytest.mark.asyncio
+async def test_count_created_since_filters_by_owner_and_time():
+    repo = CampaignsRepo(FakeD1())
+    await repo.create(
+        name="A",
+        industry="x",
+        geography={"country": "US"},
+        filters={},
+        created_by_user_id="u1",
+    )
+    await repo.create(
+        name="B",
+        industry="x",
+        geography={"country": "US"},
+        filters={},
+        created_by_user_id="u2",
+    )
+    n = await repo.count_created_since("u1", "1970-01-01T00:00:00+00:00")
+    assert n == 1
+    assert await repo.count_created_since("u1", "2999-01-01T00:00:00+00:00") == 0
 
 
 @pytest.mark.asyncio
