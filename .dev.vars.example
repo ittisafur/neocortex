@@ -10,3 +10,10 @@ SEED_ADMIN_PASSWORD=change-me-now
 OPENROUTER_API_KEY=
 # Optional model override (default: deepseek/deepseek-chat-v3 from router)
 # OPENROUTER_MODEL=openai/gpt-4o-mini
+
+# Demo desk account (role=demo). Provision with:
+#   PYTHONPATH=src uv run python scripts/create_demo_user.py
+DEMO_EMAIL=demo@example.com
+DEMO_PASSWORD=replace-me-demo-password
+DEMO_NAME=Demo User
+
