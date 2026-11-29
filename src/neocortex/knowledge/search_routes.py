@@ -20,6 +20,7 @@ from typing import Any
 
 from workers import Response
 
+from neocortex.auth.middleware import require_operator_auth
 from neocortex.knowledge.icp_generation import generate_icp
 from neocortex.knowledge.search import search_knowledge
 
@@ -47,9 +48,15 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
     or return None so `src/entry.py`'s dispatch loop can try the next
     module / fall through to 404 or ASSETS."""
     if path == "/api/knowledge/search" and method == "POST":
+        denied = await require_operator_auth(request, env)
+        if denied is not None:
+            return denied
         return await _handle_search(request, env)
 
     if path == "/api/icps/generate" and method == "POST":
+        denied = await require_operator_auth(request, env)
+        if denied is not None:
+            return denied
         return await _handle_generate_icp(request, env)
 
     return None

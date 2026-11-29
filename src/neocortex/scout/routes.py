@@ -9,8 +9,8 @@ module's own doc comments about convention duplication).
 
 Ported HTTP shapes from `scout-legacy/apps/api/src/routes/{campaigns,
 businesses}.ts`, with two deliberate differences:
-  1. No `requireAuth` middleware — this phase doesn't wire Scout routes
-     through `neocortex.auth` (out of scope; not requested).
+  1. Session cookie or AGENT/SCOUT Bearer is required via
+     `require_operator_auth` (same gate as other operator API modules).
   2. No Cloudflare Queues — `POST /api/campaigns/{id}/discover` and
      `POST /api/businesses/{id}/research` both go through the existing
      generic `jobs` + Workflow harness (`DISCOVERY_WORKFLOW`/
@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, urlparse
 
 from workers import Response
 
+from neocortex.auth.middleware import require_operator_auth
 from neocortex.db.d1 import D1
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.business_sources import BusinessSourcesRepo
@@ -90,6 +91,56 @@ def _int_query_param(request: Any, name: str, default: int) -> int:
         return default
 
 
+def _owns(path: str, method: str) -> bool:
+    if path == "/api/campaigns":
+        return method in ("GET", "POST")
+
+    if path.startswith("/api/campaigns/"):
+        rest = path.removeprefix("/api/campaigns/")
+        parts = [p for p in rest.split("/") if p]
+        if len(parts) == 1 and method == "GET":
+            return True
+        if len(parts) == 2 and parts[1] == "discover" and method == "POST":
+            return True
+        if len(parts) == 2 and parts[1] == "research" and method == "POST":
+            return True
+        return False
+
+    if path == "/api/businesses" and method == "GET":
+        return True
+
+    if path.startswith("/api/businesses/"):
+        rest = path.removeprefix("/api/businesses/")
+        parts = [p for p in rest.split("/") if p]
+        if len(parts) == 1 and method == "GET":
+            return True
+        if len(parts) == 2:
+            action = parts[1]
+            if action == "research" and method in ("GET", "POST"):
+                return True
+            if action == "analyze" and method == "POST":
+                return True
+            if action == "enrich" and method in ("GET", "POST"):
+                return True
+            if action == "enrichment" and method == "GET":
+                return True
+            if action == "contacts" and method == "GET":
+                return True
+            if action == "dossier" and method in ("GET", "POST"):
+                return True
+            if action == "score" and method == "GET":
+                return True
+            if action == "opportunities" and method == "GET":
+                return True
+            if action == "pain-points" and method == "GET":
+                return True
+            if action == "handoff" and method == "POST":
+                return True
+        return False
+
+    return False
+
+
 async def handle(request: Any, env: Any, path: str, method: str) -> Response | None:
     """Dispatch a `/api/campaigns/*` or `/api/businesses/*` route, or
     return None so `src/entry.py`'s dispatch loop can try the next module.
@@ -98,12 +149,17 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
     separately in `entry.py`) — kept out of this module to avoid
     duplicating the fuller InsightsService implementation.
     """
+    if not _owns(path, method):
+        return None
+
+    denied = await require_operator_auth(request, env)
+    if denied is not None:
+        return denied
+
     if path == "/api/campaigns":
         if method == "GET":
             return await _handle_list_campaigns(request, env)
-        if method == "POST":
-            return await _handle_create_campaign(request, env)
-        return None
+        return await _handle_create_campaign(request, env)
 
     if path.startswith("/api/campaigns/"):
         rest = path.removeprefix("/api/campaigns/")
@@ -137,9 +193,7 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
             if action == "research":
                 if method == "GET":
                     return await _handle_get_business_research(env, business_id)
-                if method == "POST":
-                    return await _handle_post_business_research(request, env, business_id)
-                return None
+                return await _handle_post_business_research(request, env, business_id)
 
             if action == "analyze" and method == "POST":
                 return await _handle_post_business_analyze(request, env, business_id)
@@ -147,9 +201,7 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
             if action == "enrich":
                 if method == "GET":
                     return await _handle_get_business_enrichment(env, business_id)
-                if method == "POST":
-                    return await _handle_post_business_enrich(request, env, business_id)
-                return None
+                return await _handle_post_business_enrich(request, env, business_id)
 
             if action == "enrichment" and method == "GET":
                 return await _handle_get_business_enrichment(env, business_id)
@@ -160,9 +212,7 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
             if action == "dossier":
                 if method == "GET":
                     return await _handle_get_business_dossier(env, business_id)
-                if method == "POST":
-                    return await _handle_post_business_dossier(request, env, business_id)
-                return None
+                return await _handle_post_business_dossier(request, env, business_id)
 
             if action == "score" and method == "GET":
                 return await _handle_get_business_score(env, business_id)

@@ -35,9 +35,10 @@ class _FakeWorkflowBinding:
 
 
 class _FakeRequest:
-    def __init__(self, url: str = "", body: Any = None) -> None:
+    def __init__(self, url: str = "", body: Any = None, headers: dict | None = None) -> None:
         self.url = url
         self._body = body
+        self.headers = headers or {}
 
     async def json(self) -> Any:
         if self._body is None:
@@ -56,6 +57,11 @@ class _FakeEnv:
         self.ANALYZE_WORKFLOW = _FakeWorkflowBinding()
         self.ENRICH_WORKFLOW = _FakeWorkflowBinding()
         self.DOSSIER_WORKFLOW = _FakeWorkflowBinding()
+        self.AGENT_API_TOKEN = "test-agent-token"
+
+
+def _auth_headers(env: _FakeEnv) -> dict[str, str]:
+    return {"authorization": f"Bearer {env.AGENT_API_TOKEN}"}
 
 
 @pytest.mark.asyncio
@@ -65,9 +71,16 @@ async def test_handle_returns_none_for_unowned_path():
 
 
 @pytest.mark.asyncio
-async def test_list_campaigns_empty():
+async def test_requires_auth_without_bearer():
     env = _FakeEnv()
     response = await handle(_FakeRequest(), env, "/api/campaigns", "GET")
+    assert response.status == 401
+
+
+@pytest.mark.asyncio
+async def test_list_campaigns_empty():
+    env = _FakeEnv()
+    response = await handle(_FakeRequest(headers=_auth_headers(env)), env, "/api/campaigns", "GET")
     body = json.loads(response.body)
     assert response.status == 200
     assert body == {"ok": True, "campaigns": []}
@@ -85,7 +98,7 @@ async def test_list_campaigns_respects_limit():
             filters={},
         )
     response = await handle(
-        _FakeRequest(url="https://example.test/api/campaigns?limit=2"),
+        _FakeRequest(url="https://example.test/api/campaigns?limit=2", headers=_auth_headers(env)),
         env,
         "/api/campaigns",
         "GET",
@@ -104,7 +117,7 @@ async def test_create_campaign_happy_path():
         "industry": "plumbing",
         "geography": {"country": "US", "states": ["TX"]},
     }
-    response = await handle(_FakeRequest(body=body), env, "/api/campaigns", "POST")
+    response = await handle(_FakeRequest(body=body, headers=_auth_headers(env)), env, "/api/campaigns", "POST")
 
     assert response.status == 201
     parsed = json.loads(response.body)
@@ -118,7 +131,7 @@ async def test_create_campaign_happy_path():
 async def test_create_campaign_rejects_missing_name():
     env = _FakeEnv()
     body = {"industry": "plumbing", "geography": {"country": "US"}}
-    response = await handle(_FakeRequest(body=body), env, "/api/campaigns", "POST")
+    response = await handle(_FakeRequest(body=body, headers=_auth_headers(env)), env, "/api/campaigns", "POST")
     assert response.status == 400
 
 
@@ -126,7 +139,7 @@ async def test_create_campaign_rejects_missing_name():
 async def test_create_campaign_rejects_missing_geography_country():
     env = _FakeEnv()
     body = {"name": "X", "industry": "plumbing", "geography": {}}
-    response = await handle(_FakeRequest(body=body), env, "/api/campaigns", "POST")
+    response = await handle(_FakeRequest(body=body, headers=_auth_headers(env)), env, "/api/campaigns", "POST")
     assert response.status == 400
 
 
@@ -139,14 +152,14 @@ async def test_create_campaign_rejects_out_of_range_max_results():
         "geography": {"country": "US"},
         "filters": {"max_results": 999},
     }
-    response = await handle(_FakeRequest(body=body), env, "/api/campaigns", "POST")
+    response = await handle(_FakeRequest(body=body, headers=_auth_headers(env)), env, "/api/campaigns", "POST")
     assert response.status == 400
 
 
 @pytest.mark.asyncio
 async def test_get_campaign_404():
     env = _FakeEnv()
-    response = await handle(_FakeRequest(), env, "/api/campaigns/does-not-exist", "GET")
+    response = await handle(_FakeRequest(headers=_auth_headers(env)), env, "/api/campaigns/does-not-exist", "GET")
     assert response.status == 404
 
 
@@ -159,7 +172,7 @@ async def test_get_campaign_happy_path_includes_stats():
         name="X", industry="plumbing", geography={"country": "US"}, filters={}
     )
 
-    response = await handle(_FakeRequest(), env, f"/api/campaigns/{campaign['id']}", "GET")
+    response = await handle(_FakeRequest(headers=_auth_headers(env)), env, f"/api/campaigns/{campaign['id']}", "GET")
 
     assert response.status == 200
     body = json.loads(response.body)
@@ -171,7 +184,7 @@ async def test_get_campaign_happy_path_includes_stats():
 @pytest.mark.asyncio
 async def test_discover_campaign_404_for_unknown_campaign():
     env = _FakeEnv()
-    response = await handle(_FakeRequest(body={}), env, "/api/campaigns/nope/discover", "POST")
+    response = await handle(_FakeRequest(body={}, headers=_auth_headers(env)), env, "/api/campaigns/nope/discover", "POST")
     assert response.status == 404
 
 
@@ -185,7 +198,7 @@ async def test_discover_campaign_happy_path_creates_job_and_workflow():
     )
 
     response = await handle(
-        _FakeRequest(body={"max_results": 10}), env, f"/api/campaigns/{campaign['id']}/discover", "POST"
+        _FakeRequest(body={"max_results": 10}, headers=_auth_headers(env)), env, f"/api/campaigns/{campaign['id']}/discover", "POST"
     )
 
     assert response.status == 202
@@ -209,12 +222,12 @@ async def test_discover_campaign_returns_existing_active_job_instead_of_creating
     )
 
     first = await handle(
-        _FakeRequest(body={}), env, f"/api/campaigns/{campaign['id']}/discover", "POST"
+        _FakeRequest(body={}, headers=_auth_headers(env)), env, f"/api/campaigns/{campaign['id']}/discover", "POST"
     )
     first_job_id = json.loads(first.body)["job"]["id"]
 
     second = await handle(
-        _FakeRequest(body={}), env, f"/api/campaigns/{campaign['id']}/discover", "POST"
+        _FakeRequest(body={}, headers=_auth_headers(env)), env, f"/api/campaigns/{campaign['id']}/discover", "POST"
     )
 
     assert second.status == 202
@@ -235,7 +248,7 @@ async def test_discover_campaign_rejects_bad_max_results():
     )
 
     response = await handle(
-        _FakeRequest(body={"max_results": -1}), env, f"/api/campaigns/{campaign['id']}/discover", "POST"
+        _FakeRequest(body={"max_results": -1}, headers=_auth_headers(env)), env, f"/api/campaigns/{campaign['id']}/discover", "POST"
     )
     assert response.status == 400
 
@@ -243,7 +256,7 @@ async def test_discover_campaign_rejects_bad_max_results():
 @pytest.mark.asyncio
 async def test_campaign_research_404_for_unknown_campaign():
     env = _FakeEnv()
-    response = await handle(_FakeRequest(), env, "/api/campaigns/nope/research", "POST")
+    response = await handle(_FakeRequest(headers=_auth_headers(env)), env, "/api/campaigns/nope/research", "POST")
     assert response.status == 404
 
 
@@ -257,7 +270,7 @@ async def test_campaign_research_happy_path_runs_inline_no_workflow():
     )
 
     response = await handle(
-        _FakeRequest(), env, f"/api/campaigns/{campaign['id']}/research", "POST"
+        _FakeRequest(headers=_auth_headers(env)), env, f"/api/campaigns/{campaign['id']}/research", "POST"
     )
 
     assert response.status == 202
@@ -268,7 +281,7 @@ async def test_campaign_research_happy_path_runs_inline_no_workflow():
 @pytest.mark.asyncio
 async def test_list_businesses_empty():
     env = _FakeEnv()
-    response = await handle(_FakeRequest(url="/api/businesses"), env, "/api/businesses", "GET")
+    response = await handle(_FakeRequest(url="/api/businesses", headers=_auth_headers(env)), env, "/api/businesses", "GET")
     body = json.loads(response.body)
     assert body == {"ok": True, "items": [], "total": 0}
 
@@ -282,7 +295,7 @@ async def test_list_businesses_applies_query_params():
     await businesses.create(name="Beta Roofing", industry="roofing")
 
     response = await handle(
-        _FakeRequest(url="https://x.test/api/businesses?industry=plumbing"),
+        _FakeRequest(url="https://x.test/api/businesses?industry=plumbing", headers=_auth_headers(env)),
         env,
         "/api/businesses",
         "GET",
@@ -296,7 +309,7 @@ async def test_list_businesses_applies_query_params():
 @pytest.mark.asyncio
 async def test_get_business_404():
     env = _FakeEnv()
-    response = await handle(_FakeRequest(), env, "/api/businesses/does-not-exist", "GET")
+    response = await handle(_FakeRequest(headers=_auth_headers(env)), env, "/api/businesses/does-not-exist", "GET")
     assert response.status == 404
 
 
@@ -307,7 +320,7 @@ async def test_get_business_happy_path_includes_sources():
     businesses = BusinessesRepo(FakeD1(conn))
     biz = await businesses.create(name="Acme")
 
-    response = await handle(_FakeRequest(), env, f"/api/businesses/{biz['id']}", "GET")
+    response = await handle(_FakeRequest(headers=_auth_headers(env)), env, f"/api/businesses/{biz['id']}", "GET")
 
     assert response.status == 200
     body = json.loads(response.body)
@@ -318,7 +331,7 @@ async def test_get_business_happy_path_includes_sources():
 @pytest.mark.asyncio
 async def test_get_business_research_404_for_unknown_business():
     env = _FakeEnv()
-    response = await handle(_FakeRequest(), env, "/api/businesses/nope/research", "GET")
+    response = await handle(_FakeRequest(headers=_auth_headers(env)), env, "/api/businesses/nope/research", "GET")
     assert response.status == 404
 
 
@@ -329,7 +342,7 @@ async def test_get_business_research_returns_null_when_not_yet_researched():
     businesses = BusinessesRepo(FakeD1(conn))
     biz = await businesses.create(name="Acme")
 
-    response = await handle(_FakeRequest(), env, f"/api/businesses/{biz['id']}/research", "GET")
+    response = await handle(_FakeRequest(headers=_auth_headers(env)), env, f"/api/businesses/{biz['id']}/research", "GET")
 
     assert response.status == 200
     body = json.loads(response.body)
@@ -339,7 +352,7 @@ async def test_get_business_research_returns_null_when_not_yet_researched():
 @pytest.mark.asyncio
 async def test_post_business_research_404_for_unknown_business():
     env = _FakeEnv()
-    response = await handle(_FakeRequest(body={}), env, "/api/businesses/nope/research", "POST")
+    response = await handle(_FakeRequest(body={}, headers=_auth_headers(env)), env, "/api/businesses/nope/research", "POST")
     assert response.status == 404
 
 
@@ -351,7 +364,7 @@ async def test_post_business_research_happy_path_creates_job_and_workflow():
     biz = await businesses.create(name="Acme", website_url="https://acme.example.com")
 
     response = await handle(
-        _FakeRequest(body={"force": True}), env, f"/api/businesses/{biz['id']}/research", "POST"
+        _FakeRequest(body={"force": True}, headers=_auth_headers(env)), env, f"/api/businesses/{biz['id']}/research", "POST"
     )
 
     assert response.status == 202
@@ -372,7 +385,7 @@ async def test_post_business_analyze_creates_job():
     biz = await businesses.create(name="Acme", website_url="https://acme.example.com")
 
     response = await handle(
-        _FakeRequest(body={"force": False}), env, f"/api/businesses/{biz['id']}/analyze", "POST"
+        _FakeRequest(body={"force": False}, headers=_auth_headers(env)), env, f"/api/businesses/{biz['id']}/analyze", "POST"
     )
 
     assert response.status == 202
@@ -391,7 +404,7 @@ async def test_post_business_enrich_requires_domain():
     biz = await businesses.create(name="No Domain")
 
     response = await handle(
-        _FakeRequest(body={}), env, f"/api/businesses/{biz['id']}/enrich", "POST"
+        _FakeRequest(body={}, headers=_auth_headers(env)), env, f"/api/businesses/{biz['id']}/enrich", "POST"
     )
     assert response.status == 400
 
@@ -406,7 +419,7 @@ async def test_post_business_enrich_creates_job():
     )
 
     response = await handle(
-        _FakeRequest(body={}), env, f"/api/businesses/{biz['id']}/enrich", "POST"
+        _FakeRequest(body={}, headers=_auth_headers(env)), env, f"/api/businesses/{biz['id']}/enrich", "POST"
     )
     assert response.status == 202
     body = json.loads(response.body)
@@ -421,25 +434,25 @@ async def test_get_score_contacts_enrichment_dossier():
     biz = await businesses.create(name="Acme", website_url="https://acme.example")
 
     score_resp = await handle(
-        _FakeRequest(), env, f"/api/businesses/{biz['id']}/score", "GET"
+        _FakeRequest(headers=_auth_headers(env)), env, f"/api/businesses/{biz['id']}/score", "GET"
     )
     assert score_resp.status == 200
     assert json.loads(score_resp.body)["score"] is None
 
     enrich_resp = await handle(
-        _FakeRequest(), env, f"/api/businesses/{biz['id']}/enrichment", "GET"
+        _FakeRequest(headers=_auth_headers(env)), env, f"/api/businesses/{biz['id']}/enrichment", "GET"
     )
     assert enrich_resp.status == 200
     assert json.loads(enrich_resp.body)["enrichment"] is None
 
     contacts_resp = await handle(
-        _FakeRequest(), env, f"/api/businesses/{biz['id']}/contacts", "GET"
+        _FakeRequest(headers=_auth_headers(env)), env, f"/api/businesses/{biz['id']}/contacts", "GET"
     )
     assert contacts_resp.status == 200
     assert json.loads(contacts_resp.body)["contacts"] == []
 
     dossier_resp = await handle(
-        _FakeRequest(), env, f"/api/businesses/{biz['id']}/dossier", "GET"
+        _FakeRequest(headers=_auth_headers(env)), env, f"/api/businesses/{biz['id']}/dossier", "GET"
     )
     assert dossier_resp.status == 200
     assert json.loads(dossier_resp.body)["dossier"] is None
@@ -453,7 +466,7 @@ async def test_post_dossier_creates_workflow_job():
     biz = await businesses.create(name="Acme", website_url="https://acme.example")
 
     response = await handle(
-        _FakeRequest(body={"force": True, "campaign_id": "camp_x"}),
+        _FakeRequest(body={"force": True, "campaign_id": "camp_x"}, headers=_auth_headers(env)),
         env,
         f"/api/businesses/{biz['id']}/dossier",
         "POST",

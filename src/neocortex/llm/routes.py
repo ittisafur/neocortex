@@ -11,6 +11,7 @@ import json
 
 from workers import Response
 
+from neocortex.auth.middleware import require_operator_auth
 from neocortex.db import D1
 from neocortex.llm import budget
 from neocortex.llm.router import known_providers
@@ -18,10 +19,14 @@ from neocortex.llm.router import known_providers
 
 async def handle(request, env, path: str, method: str) -> Response | None:
     """Dispatch an LLM route, or return None if this module doesn't own `path`."""
-    if path == "/api/llm/budget" and method == "GET":
-        return await _handle_budget(env)
+    if path != "/api/llm/budget" or method != "GET":
+        return None
 
-    return None
+    denied = await require_operator_auth(request, env)
+    if denied is not None:
+        return denied
+
+    return await _handle_budget(env)
 
 
 async def _handle_budget(env) -> Response:

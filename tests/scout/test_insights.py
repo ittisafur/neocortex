@@ -16,13 +16,19 @@ _SCOUT_AI_MIGRATION = _ROOT / "infra" / "migrations" / "0004_scout_ai.sql"
 
 
 class _FakeRequest:
-    def __init__(self, url: str = "") -> None:
+    def __init__(self, url: str = "", headers: dict | None = None) -> None:
         self.url = url
+        self.headers = headers or {}
 
 
 class _FakeEnv:
     def __init__(self, conn=None) -> None:
         self.DB = FakeRawD1Binding(conn)
+        self.AGENT_API_TOKEN = "test-agent-token"
+
+
+def _auth_headers(env: _FakeEnv) -> dict[str, str]:
+    return {"authorization": f"Bearer {env.AGENT_API_TOKEN}"}
 
 
 def _seed_conn():
@@ -139,9 +145,16 @@ async def test_handle_returns_none_for_unowned_path():
 
 
 @pytest.mark.asyncio
-async def test_funnel_empty():
+async def test_requires_auth_without_bearer():
     env = _FakeEnv()
     response = await handle(_FakeRequest(), env, "/api/insights/funnel", "GET")
+    assert response.status == 401
+
+
+@pytest.mark.asyncio
+async def test_funnel_empty():
+    env = _FakeEnv()
+    response = await handle(_FakeRequest(headers=_auth_headers(env)), env, "/api/insights/funnel", "GET")
     body = _body(response)
     assert response.status == 200
     assert body["lifecycle"] == []
@@ -152,7 +165,7 @@ async def test_funnel_empty():
 @pytest.mark.asyncio
 async def test_funnel_with_seeded_lifecycle():
     env = _FakeEnv(_seed_conn())
-    response = await handle(_FakeRequest(), env, "/api/insights/funnel", "GET")
+    response = await handle(_FakeRequest(headers=_auth_headers(env)), env, "/api/insights/funnel", "GET")
     body = _body(response)
     assert response.status == 200
     stages = {row["stage"]: row["count"] for row in body["lifecycle"]}
@@ -167,7 +180,7 @@ async def test_funnel_with_seeded_lifecycle():
 async def test_funnel_filtered_by_campaign():
     env = _FakeEnv(_seed_conn())
     response = await handle(
-        _FakeRequest(url="/api/insights/funnel?campaignId=camp_1"),
+        _FakeRequest(url="/api/insights/funnel?campaignId=camp_1", headers=_auth_headers(env)),
         env,
         "/api/insights/funnel",
         "GET",
@@ -182,7 +195,7 @@ async def test_funnel_filtered_by_campaign():
 @pytest.mark.asyncio
 async def test_segments_shape():
     env = _FakeEnv(_seed_conn())
-    response = await handle(_FakeRequest(), env, "/api/insights/segments", "GET")
+    response = await handle(_FakeRequest(headers=_auth_headers(env)), env, "/api/insights/segments", "GET")
     body = _body(response)
     assert response.status == 200
     assert set(body.keys()) == {"byIndustry", "byGeo", "byGbp", "byScore"}
@@ -202,7 +215,7 @@ async def test_segments_shape():
 @pytest.mark.asyncio
 async def test_angles_shape():
     env = _FakeEnv(_seed_conn())
-    response = await handle(_FakeRequest(), env, "/api/insights/angles", "GET")
+    response = await handle(_FakeRequest(headers=_auth_headers(env)), env, "/api/insights/angles", "GET")
     body = _body(response)
     assert response.status == 200
     assert "angles" in body
@@ -216,7 +229,7 @@ async def test_angles_shape():
 @pytest.mark.asyncio
 async def test_costs_shape():
     env = _FakeEnv(_seed_conn())
-    response = await handle(_FakeRequest(), env, "/api/insights/costs", "GET")
+    response = await handle(_FakeRequest(headers=_auth_headers(env)), env, "/api/insights/costs", "GET")
     body = _body(response)
     assert response.status == 200
     assert body["qualifiedLeads"] == 3  # qualified + meeting_booked + won
@@ -231,7 +244,7 @@ async def test_costs_shape():
 @pytest.mark.asyncio
 async def test_digest_shape():
     env = _FakeEnv(_seed_conn())
-    response = await handle(_FakeRequest(), env, "/api/insights/digest", "GET")
+    response = await handle(_FakeRequest(headers=_auth_headers(env)), env, "/api/insights/digest", "GET")
     body = _body(response)
     assert response.status == 200
     assert "generatedAt" in body

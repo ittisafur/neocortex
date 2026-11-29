@@ -164,12 +164,12 @@ require "SPA root" GET "/" 200 'Neocortex'
 echo
 echo "-- OPTIONAL (auth: seed -> login -> me -> logout -> me) --"
 
-# IMPORTANT: POST /api/auth/seed does NOT take credentials from the request
-# body (by design — no public arbitrary signup). It only creates a user from
-# env.SEED_ADMIN_EMAIL / env.SEED_ADMIN_PASSWORD (secrets set via
-# `wrangler secret put`), and only when the users table is empty. So this
-# script authenticates with THOSE credentials, supplied via env vars here,
-# not with a per-run random identity.
+# IMPORTANT: POST /api/auth/seed requires Authorization: Bearer
+# SEED_ADMIN_PASSWORD (and ignores the request body — no public signup).
+# It creates a user from env.SEED_ADMIN_EMAIL / env.SEED_ADMIN_PASSWORD
+# (secrets set via `wrangler secret put`), and only when the users table
+# is empty. This script authenticates with THOSE credentials, supplied
+# via env vars here, not with a per-run random identity.
 #
 # Local dev:  read from .dev.vars.
 # CI/smoke:   SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD passed in as env vars
@@ -185,6 +185,7 @@ else
 
 optional "auth seed" POST "/api/auth/seed" 200 '"ok": true' \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ${SEED_ADMIN_PASSWORD}" \
   -d "{}"
 SEED_STATUS=$?
 

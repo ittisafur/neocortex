@@ -91,8 +91,9 @@ def _seed_icp(
 
 
 class _FakeRequest:
-    def __init__(self, body: Any = None) -> None:
+    def __init__(self, body: Any = None, headers: dict | None = None) -> None:
         self._body = body
+        self.headers = headers or {}
 
     async def json(self) -> Any:
         if self._body is None:
@@ -107,6 +108,11 @@ class _FakeEnv:
     def __init__(self, conn: sqlite3.Connection | None = None) -> None:
         self._conn = conn or _new_conn()
         self.DB = FakeRawD1Binding(self._conn)
+        self.AGENT_API_TOKEN = "test-agent-token"
+
+
+def _auth_headers(env: _FakeEnv) -> dict[str, str]:
+    return {"authorization": f"Bearer {env.AGENT_API_TOKEN}"}
 
 
 # ---------------------------------------------------------------------------
@@ -221,13 +227,20 @@ async def test_handle_returns_none_for_unowned_path():
 
 
 @pytest.mark.asyncio
+async def test_requires_auth_without_bearer():
+    env = _FakeEnv()
+    resp = await handle(_FakeRequest(body={}), env, "/api/campaigns/from-icp", "POST")
+    assert resp.status == 401
+
+
+@pytest.mark.asyncio
 async def test_route_creates_campaign_from_icp():
     conn = _new_conn()
     _seed_icp(conn)
     env = _FakeEnv(conn)
 
     resp = await handle(
-        _FakeRequest(body={"icp_id": "icp_approved_1", "name": "From Route"}),
+        _FakeRequest(body={"icp_id": "icp_approved_1", "name": "From Route"}, headers=_auth_headers(env)),
         env,
         "/api/campaigns/from-icp",
         "POST",
@@ -244,7 +257,7 @@ async def test_route_creates_campaign_from_icp():
 async def test_route_rejects_missing_icp_id():
     env = _FakeEnv()
     resp = await handle(
-        _FakeRequest(body={}), env, "/api/campaigns/from-icp", "POST"
+        _FakeRequest(body={}, headers=_auth_headers(env)), env, "/api/campaigns/from-icp", "POST"
     )
     assert resp.status == 400
     assert "icp_id" in json.loads(resp.body)["error"]
@@ -257,7 +270,7 @@ async def test_route_rejects_unapproved_icp():
     env = _FakeEnv(conn)
 
     resp = await handle(
-        _FakeRequest(body={"icp_id": "icp_draft_1"}),
+        _FakeRequest(body={"icp_id": "icp_draft_1"}, headers=_auth_headers(env)),
         env,
         "/api/campaigns/from-icp",
         "POST",
@@ -273,7 +286,7 @@ async def test_route_allow_draft_flag():
     env = _FakeEnv(conn)
 
     resp = await handle(
-        _FakeRequest(body={"icp_id": "icp_draft_1", "allow_draft": True}),
+        _FakeRequest(body={"icp_id": "icp_draft_1", "allow_draft": True}, headers=_auth_headers(env)),
         env,
         "/api/campaigns/from-icp",
         "POST",

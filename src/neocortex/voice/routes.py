@@ -21,8 +21,7 @@ from urllib.parse import parse_qs, urlparse
 
 from workers import Response
 
-from neocortex.auth.cookies import parse_cookie_header
-from neocortex.auth.sessions import is_expired
+from neocortex.auth.middleware import machine_auth_ok, require_operator_auth
 from neocortex.db.d1 import D1
 from neocortex.db.repos.appointments import AppointmentsRepo
 from neocortex.db.repos.call_logs import CallLogsRepo
@@ -33,8 +32,6 @@ from neocortex.db.repos.latency_metrics import LatencyMetricsRepo
 from neocortex.db.repos.profiles import ProfilesRepo
 from neocortex.db.repos.recordings import RecordingsRepo
 from neocortex.db.repos.runtime_settings import RuntimeSettingsRepo
-from neocortex.db.repos.sessions import SessionsRepo
-from neocortex.db.repos.users import UsersRepo
 from neocortex.voice.dispatch import (
     configured,
     count_active_rooms,
@@ -64,7 +61,6 @@ from neocortex.voice.internal_routes import (
 from neocortex.voice.livekit_jwt import room_join_token
 from neocortex.voice.phone import to_e164, to_e164_loose
 
-_SESSION_COOKIE = "session"
 _LIVE_ROOM = re.compile(r"^(call-|sandbox-)")
 _CALL_TASK_EDITABLE = frozenset({"queued", "failed"})
 
@@ -138,61 +134,6 @@ def _int_query(request: Any, name: str, default: int) -> int:
         return int(raw)
     except ValueError:
         return default
-
-
-def _auth_header(request: Any) -> str:
-    headers = getattr(request, "headers", None)
-    if headers is None:
-        return ""
-    if hasattr(headers, "get"):
-        return headers.get("authorization") or headers.get("Authorization") or ""
-    return ""
-
-
-def _bearer_token(request: Any) -> str:
-    header = _auth_header(request)
-    if header.startswith("Bearer "):
-        return header[7:].strip()
-    return ""
-
-
-def _machine_auth_ok(request: Any, env: Any) -> bool:
-    token = _bearer_token(request)
-    if not token:
-        return False
-    allowed = [
-        t
-        for t in (
-            getattr(env, "SCOUT_API_TOKEN", None) or "",
-            getattr(env, "AGENT_API_TOKEN", None) or "",
-        )
-        if t
-    ]
-    return token in allowed
-
-
-async def _desk_session_user(request: Any, env: Any) -> dict[str, Any] | None:
-    headers = getattr(request, "headers", None)
-    cookie_header = headers.get("cookie") if headers and hasattr(headers, "get") else None
-    token = parse_cookie_header(cookie_header).get(_SESSION_COOKIE)
-    if not token:
-        return None
-    db = D1(env.DB)
-    session = await SessionsRepo(db).get_by_token(token)
-    if not session or is_expired(session["expires_at"]):
-        return None
-    user = await UsersRepo(db).get_by_id(session["user_id"])
-    return user
-
-
-async def _require_operator_auth(request: Any, env: Any) -> Response | None:
-    """401 unless machine Bearer or valid session cookie."""
-    if _machine_auth_ok(request, env):
-        return None
-    user = await _desk_session_user(request, env)
-    if user:
-        return None
-    return _fail("unauthorized", 401)
 
 
 def _default_timezone(market: str) -> str:
@@ -637,10 +578,10 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
 
     # Auth: call-tasks POST = machine Bearer; everything else = machine OR session
     if path == "/api/call-tasks" and method == "POST":
-        if not _machine_auth_ok(request, env):
+        if not machine_auth_ok(request, env):
             return _fail("unauthorized", 401)
     else:
-        denied = await _require_operator_auth(request, env)
+        denied = await require_operator_auth(request, env)
         if denied is not None:
             return denied
 

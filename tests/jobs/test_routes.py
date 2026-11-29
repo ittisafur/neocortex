@@ -164,26 +164,45 @@ class _FakeWorkflowBinding:
         return self.instances[instance_id]
 
 
+class _FakeRequest:
+    def __init__(self, headers: dict | None = None) -> None:
+        self.headers = headers or {}
+
+
 class _FakeEnv:
     def __init__(self) -> None:
         self.DB = _FakeD1Binding()
         self.SPIKE_WORKFLOW = _FakeWorkflowBinding()
+        self.AGENT_API_TOKEN = "test-agent-token"
+
+
+def _auth_headers(env: _FakeEnv) -> dict[str, str]:
+    return {"authorization": f"Bearer {env.AGENT_API_TOKEN}"}
 
 
 @pytest.mark.asyncio
 async def test_handle_returns_none_for_unowned_path():
     env = _FakeEnv()
-    assert await handle(None, env, "/api/other/thing", "GET") is None
-    assert await handle(None, env, "/api/jobs/spike", "GET") is not None  # owned: GET /api/jobs/{id}
-    assert await handle(None, env, "/api/jobs/", "GET") is None  # empty id
-    assert await handle(None, env, "/api/jobs/abc/extra", "GET") is None  # deeper subpath
+    assert await handle(_FakeRequest(), env, "/api/other/thing", "GET") is None
+    assert await handle(_FakeRequest(), env, "/api/jobs/", "GET") is None  # empty id
+    assert await handle(_FakeRequest(), env, "/api/jobs/abc/extra", "GET") is None  # deeper subpath
+
+
+@pytest.mark.asyncio
+async def test_requires_auth_without_bearer():
+    env = _FakeEnv()
+    response = await handle(_FakeRequest(), env, "/api/jobs/spike", "POST")
+    assert response is not None
+    assert response.status == 401
 
 
 @pytest.mark.asyncio
 async def test_post_jobs_spike_happy_path():
     env = _FakeEnv()
 
-    response = await handle(None, env, "/api/jobs/spike", "POST")
+    response = await handle(
+        _FakeRequest(headers=_auth_headers(env)), env, "/api/jobs/spike", "POST"
+    )
 
     assert response is not None
     assert response.status == 200
@@ -201,7 +220,9 @@ async def test_post_jobs_spike_happy_path():
 @pytest.mark.asyncio
 async def test_get_job_happy_path_refreshes_live_status():
     env = _FakeEnv()
-    post_response = await handle(None, env, "/api/jobs/spike", "POST")
+    post_response = await handle(
+        _FakeRequest(headers=_auth_headers(env)), env, "/api/jobs/spike", "POST"
+    )
     job_id = json.loads(post_response.body)["job_id"]
 
     # The live Workflow has since completed.
@@ -210,7 +231,9 @@ async def test_get_job_happy_path_refreshes_live_status():
         workflow_instance_id, status_data={"status": "complete", "output": {"ok": True}}
     )
 
-    response = await handle(None, env, f"/api/jobs/{job_id}", "GET")
+    response = await handle(
+        _FakeRequest(headers=_auth_headers(env)), env, f"/api/jobs/{job_id}", "GET"
+    )
 
     assert response is not None
     assert response.status == 200
@@ -230,7 +253,9 @@ async def test_get_job_happy_path_refreshes_live_status():
 async def test_get_job_404_for_unknown_id():
     env = _FakeEnv()
 
-    response = await handle(None, env, "/api/jobs/does-not-exist", "GET")
+    response = await handle(
+        _FakeRequest(headers=_auth_headers(env)), env, "/api/jobs/does-not-exist", "GET"
+    )
 
     assert response is not None
     assert response.status == 404
@@ -241,7 +266,9 @@ async def test_get_job_404_for_unknown_id():
 @pytest.mark.asyncio
 async def test_get_job_falls_back_to_db_status_when_live_call_raises():
     env = _FakeEnv()
-    post_response = await handle(None, env, "/api/jobs/spike", "POST")
+    post_response = await handle(
+        _FakeRequest(headers=_auth_headers(env)), env, "/api/jobs/spike", "POST"
+    )
     job_id = json.loads(post_response.body)["job_id"]
 
     workflow_instance_id = env.DB.rows[job_id]["workflow_instance_id"]
@@ -249,7 +276,9 @@ async def test_get_job_falls_back_to_db_status_when_live_call_raises():
         workflow_instance_id, raise_on_status=True
     )
 
-    response = await handle(None, env, f"/api/jobs/{job_id}", "GET")
+    response = await handle(
+        _FakeRequest(headers=_auth_headers(env)), env, f"/api/jobs/{job_id}", "GET"
+    )
 
     # Never a 500 — falls back to the DB's last-known status ("running",
     # set by the POST /api/jobs/spike handler).

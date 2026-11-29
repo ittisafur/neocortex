@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlparse
 
 from workers import Response
 
+from neocortex.auth.middleware import require_operator_auth
 from neocortex.db.d1 import D1
 from neocortex.db.repos.documents import DocumentsRepo
 from neocortex.db.repos.icps import VALID_STATUSES, IcpsRepo
@@ -104,17 +105,56 @@ def _query_param(request: Any, name: str) -> str:
     return values[0] if values else ""
 
 
+def _owns(path: str, method: str) -> bool:
+    if path == "/api/profiles":
+        return method in ("GET", "POST")
+
+    if path.startswith("/api/profiles/"):
+        rest = path.removeprefix("/api/profiles/")
+        parts = [p for p in rest.split("/") if p]
+        if len(parts) == 1:
+            return method in ("GET", "PATCH", "DELETE")
+        if len(parts) == 2 and parts[1] == "documents":
+            return method in ("GET", "POST")
+        return False
+
+    if path.startswith("/api/documents/"):
+        rest = path.removeprefix("/api/documents/")
+        if not rest or "/" in rest:
+            return False
+        return method in ("DELETE", "PATCH")
+
+    if path == "/api/icps" and method == "GET":
+        return True
+
+    if path.startswith("/api/icps/"):
+        rest = path.removeprefix("/api/icps/")
+        parts = [p for p in rest.split("/") if p]
+        if len(parts) == 1 and method == "GET":
+            return True
+        if len(parts) == 2 and parts[1] == "status" and method == "POST":
+            return True
+        return False
+
+    return False
+
+
 async def handle(request: Any, env: Any, path: str, method: str) -> Response | None:
     """Dispatch a `/api/profiles/*`, `/api/documents/*`, or `/api/icps/*`
     route owned by this phase, or return None so `src/entry.py`'s dispatch
     loop can try the next module / fall through to 404 or ASSETS.
     """
+    if not _owns(path, method):
+        return None
+
+    denied = await require_operator_auth(request, env)
+    if denied is not None:
+        return denied
+
     if path == "/api/profiles":
         if method == "GET":
             return await _handle_list_profiles(env)
-        if method == "POST":
-            return await _handle_create_profile(request, env)
-        return None
+        return await _handle_create_profile(request, env)
 
     if path.startswith("/api/profiles/"):
         rest = path.removeprefix("/api/profiles/")
@@ -126,30 +166,20 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
                 return await _handle_get_profile(env, profile_id)
             if method == "PATCH":
                 return await _handle_update_profile(request, env, profile_id)
-            if method == "DELETE":
-                return await _handle_delete_profile(env, profile_id)
-            return None
+            return await _handle_delete_profile(env, profile_id)
 
         if len(parts) == 2 and parts[1] == "documents":
             if method == "GET":
                 return await _handle_list_documents(env, parts[0])
-            if method == "POST":
-                return await _handle_upload_document(request, env, parts[0])
-            return None
+            return await _handle_upload_document(request, env, parts[0])
 
-        # Anything deeper (e.g. a future search endpoint under this
-        # profile) isn't ours.
         return None
 
     if path.startswith("/api/documents/"):
         rest = path.removeprefix("/api/documents/")
-        if not rest or "/" in rest:
-            return None
         if method == "DELETE":
             return await _handle_delete_document(env, rest)
-        if method == "PATCH":
-            return await _handle_patch_document(request, env, rest)
-        return None
+        return await _handle_patch_document(request, env, rest)
 
     if path == "/api/icps" and method == "GET":
         return await _handle_list_icps(request, env)
@@ -164,7 +194,6 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
         if len(parts) == 2 and parts[1] == "status" and method == "POST":
             return await _handle_set_icp_status(request, env, parts[0])
 
-        # e.g. `/api/icps/generate` (POST) belongs to someone else.
         return None
 
     return None

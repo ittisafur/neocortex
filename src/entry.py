@@ -124,7 +124,13 @@ class Default(WorkerEntrypoint):
                 response = await _handle_health(self.env)
             elif path == "/api/spike/workflow" and method == "POST":
                 handler = "spike_workflow"
-                response = await _handle_spike_workflow(self.env)
+                from neocortex.auth.middleware import require_operator_auth
+
+                denied = await require_operator_auth(request, self.env)
+                if denied is not None:
+                    response = denied
+                else:
+                    response = await _handle_spike_workflow(self.env)
             else:
                 response = None
                 for module_handle in _route_modules():

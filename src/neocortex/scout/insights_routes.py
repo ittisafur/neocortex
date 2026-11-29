@@ -5,8 +5,8 @@ module owns campaigns/businesses dispatch and may be edited by a parallel
 agent. Mirrors `neocortex.knowledge.search_routes` conventions:
 `handle(request, env, path, method) -> Response | None`.
 
-Ported from lead-gen `apps/api/src/routes/insights.ts` (no auth middleware
-in this phase — same as other Scout route modules).
+Ported from lead-gen `apps/api/src/routes/insights.ts`. Session cookie or
+AGENT/SCOUT Bearer is required via `require_operator_auth`.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 
 from workers import Response
 
+from neocortex.auth.middleware import require_operator_auth
 from neocortex.scout.insights import create_insights_service
 
 
@@ -35,13 +36,23 @@ def _query_param(request: Any, name: str) -> str:
     return values[0] if values else ""
 
 
+_OWNED_GETS = (
+    "/api/insights/funnel",
+    "/api/insights/segments",
+    "/api/insights/angles",
+    "/api/insights/costs",
+    "/api/insights/digest",
+)
+
+
 async def handle(request: Any, env: Any, path: str, method: str) -> Response | None:
     """Dispatch `/api/insights/*` GETs, or return None for the next module."""
-    if not path.startswith("/api/insights"):
+    if method != "GET" or path not in _OWNED_GETS:
         return None
 
-    if method != "GET":
-        return None
+    denied = await require_operator_auth(request, env)
+    if denied is not None:
+        return denied
 
     if path == "/api/insights/funnel":
         campaign_id = _query_param(request, "campaignId") or None

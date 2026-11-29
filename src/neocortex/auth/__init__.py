@@ -8,7 +8,7 @@ we've already blown it twice today (FastAPI, then Starlette). So:
   - `password.py` and `cookies.py` are pure stdlib, no `workers`/`js` imports,
     directly pytest-testable under plain CPython.
   - `sessions.py` is stdlib-only helpers for session token/expiry math.
-  - Only `routes.py` may import `neocortex.db.d1` and `workers.Response`.
+  - Only `routes.py` and `middleware.py` may import `neocortex.db.d1` and `workers.Response`.
 
 Do not import anything heavy at module level in this package.
 """

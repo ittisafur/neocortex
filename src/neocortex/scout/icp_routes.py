@@ -16,6 +16,7 @@ from typing import Any
 
 from workers import Response
 
+from neocortex.auth.middleware import require_operator_auth
 from neocortex.scout.icp_import import create_campaign_from_icp
 
 
@@ -34,10 +35,12 @@ async def _read_json_body(request: Any) -> dict[str, Any]:
 
 async def handle(request: Any, env: Any, path: str, method: str) -> Response | None:
     """Dispatch `POST /api/campaigns/from-icp`, or return None for the next module."""
-    if path != "/api/campaigns/from-icp":
+    if path != "/api/campaigns/from-icp" or method != "POST":
         return None
-    if method != "POST":
-        return None
+
+    denied = await require_operator_auth(request, env)
+    if denied is not None:
+        return denied
 
     try:
         body = await _read_json_body(request)

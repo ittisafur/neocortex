@@ -25,6 +25,7 @@ import json
 
 from workers import Response
 
+from neocortex.auth.middleware import require_operator_auth
 from neocortex.db.d1 import D1, _to_py
 from neocortex.db.repos.jobs import JobsRepo
 
@@ -52,19 +53,25 @@ async def handle(request, env, path: str, method: str) -> Response | None:
     """Dispatch a `/api/jobs/*` route, or return None if this module doesn't
     own `path`/`method`, so `entry.py`'s dispatch loop can try the next
     module."""
+    owned = False
+    if path == "/api/jobs/spike" and method == "POST":
+        owned = True
+    elif path.startswith("/api/jobs/") and method == "GET":
+        job_id = path.removeprefix("/api/jobs/")
+        if job_id and "/" not in job_id:
+            owned = True
+    if not owned:
+        return None
+
+    denied = await require_operator_auth(request, env)
+    if denied is not None:
+        return denied
+
     if path == "/api/jobs/spike" and method == "POST":
         return await _handle_create_spike_job(env)
 
-    if path.startswith("/api/jobs/") and method == "GET":
-        job_id = path.removeprefix("/api/jobs/")
-        if not job_id or "/" in job_id:
-            # Either `/api/jobs/` with nothing after it, or a deeper
-            # subpath (e.g. `/api/jobs/{id}/something`) that some other
-            # future module might own — not ours.
-            return None
-        return await _handle_get_job(env, job_id)
-
-    return None
+    job_id = path.removeprefix("/api/jobs/")
+    return await _handle_get_job(env, job_id)
 
 
 async def _handle_create_spike_job(env) -> Response:

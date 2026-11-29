@@ -85,7 +85,7 @@ verify → deploy → smoke). Repo secrets required: `CLOUDFLARE_API_TOKEN`,
 
 - `GET /api/health` — service status + registered route modules
 - `POST /api/spike/workflow` — kicks off `SpikeWorkflow`, returns an `instance_id`
-- `POST /api/auth/seed` — one-time bootstrap of the admin user from `env.SEED_ADMIN_EMAIL`/`SEED_ADMIN_PASSWORD` (ignores request body by design — no public signup)
+- `POST /api/auth/seed` — one-time bootstrap of the admin user from `env.SEED_ADMIN_EMAIL`/`SEED_ADMIN_PASSWORD`; requires `Authorization: Bearer <SEED_ADMIN_PASSWORD>` (`SEED_ADMIN_PASSWORD` must be set via `wrangler secret put`; ignores request body by design — no public signup)
 - `POST /api/auth/login` / `GET /api/auth/me` / `POST /api/auth/logout`
 - `GET /api/llm/budget` — today's per-provider usage against budget caps
 - `GET /` — SPA placeholder (real UI lands in Phase 4)

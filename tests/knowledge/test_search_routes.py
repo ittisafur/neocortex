@@ -22,8 +22,9 @@ class FakeRequest:
     """Stand-in for `workers.Request` — just enough surface (`.json()`)
     for `search_routes`."""
 
-    def __init__(self, body: Any = None) -> None:
+    def __init__(self, body: Any = None, headers: dict | None = None) -> None:
         self._body = body
+        self.headers = headers or {}
 
     async def json(self) -> Any:
         if self._body is None:
@@ -32,7 +33,12 @@ class FakeRequest:
 
 
 class _FakeEnv:
-    pass
+    def __init__(self) -> None:
+        self.AGENT_API_TOKEN = "test-agent-token"
+
+
+def _auth_headers(env: _FakeEnv) -> dict[str, str]:
+    return {"authorization": f"Bearer {env.AGENT_API_TOKEN}"}
 
 
 @pytest.mark.asyncio
@@ -42,6 +48,18 @@ async def test_unrecognized_path_falls_through_to_none():
     assert await handle(FakeRequest(), env, "/api/profiles", "POST") is None
     assert await handle(FakeRequest(), env, "/api/knowledge/search", "GET") is None
     assert await handle(FakeRequest(), env, "/api/icps/generate", "GET") is None
+
+
+@pytest.mark.asyncio
+async def test_requires_auth_without_bearer():
+    env = _FakeEnv()
+    resp = await handle(
+        FakeRequest(body={"profile_id": "prof_1", "question": "q"}),
+        env,
+        "/api/knowledge/search",
+        "POST",
+    )
+    assert resp.status == 401
 
 
 # --- POST /api/knowledge/search ----------------------------------------------
@@ -57,9 +75,13 @@ async def test_search_happy_path(monkeypatch):
 
     monkeypatch.setattr(search_routes, "search_knowledge", fake_search_knowledge)
 
+    env = _FakeEnv()
     resp = await handle(
-        FakeRequest(body={"profile_id": "prof_1", "question": "what are your hours?"}),
-        _FakeEnv(),
+        FakeRequest(
+            body={"profile_id": "prof_1", "question": "what are your hours?"},
+            headers=_auth_headers(env),
+        ),
+        env,
         "/api/knowledge/search",
         "POST",
     )
@@ -81,9 +103,13 @@ async def test_search_passes_through_custom_top_k(monkeypatch):
 
     monkeypatch.setattr(search_routes, "search_knowledge", fake_search_knowledge)
 
+    env = _FakeEnv()
     await handle(
-        FakeRequest(body={"profile_id": "prof_1", "question": "q", "top_k": 12}),
-        _FakeEnv(),
+        FakeRequest(
+            body={"profile_id": "prof_1", "question": "q", "top_k": 12},
+            headers=_auth_headers(env),
+        ),
+        env,
         "/api/knowledge/search",
         "POST",
     )
@@ -93,9 +119,10 @@ async def test_search_passes_through_custom_top_k(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_search_400_when_profile_id_missing():
+    env = _FakeEnv()
     resp = await handle(
-        FakeRequest(body={"question": "what are your hours?"}),
-        _FakeEnv(),
+        FakeRequest(body={"question": "what are your hours?"}, headers=_auth_headers(env)),
+        env,
         "/api/knowledge/search",
         "POST",
     )
@@ -105,9 +132,10 @@ async def test_search_400_when_profile_id_missing():
 
 @pytest.mark.asyncio
 async def test_search_400_when_question_missing():
+    env = _FakeEnv()
     resp = await handle(
-        FakeRequest(body={"profile_id": "prof_1"}),
-        _FakeEnv(),
+        FakeRequest(body={"profile_id": "prof_1"}, headers=_auth_headers(env)),
+        env,
         "/api/knowledge/search",
         "POST",
     )
@@ -117,7 +145,13 @@ async def test_search_400_when_question_missing():
 
 @pytest.mark.asyncio
 async def test_search_400_on_invalid_json_body():
-    resp = await handle(FakeRequest(body=None), _FakeEnv(), "/api/knowledge/search", "POST")
+    env = _FakeEnv()
+    resp = await handle(
+        FakeRequest(body=None, headers=_auth_headers(env)),
+        env,
+        "/api/knowledge/search",
+        "POST",
+    )
 
     assert resp.status == 400
 
@@ -134,9 +168,13 @@ async def test_generate_icp_happy_path(monkeypatch):
 
     monkeypatch.setattr(search_routes, "generate_icp", fake_generate_icp)
 
+    env = _FakeEnv()
     resp = await handle(
-        FakeRequest(body={"profile_id": "prof_1", "prompt": "find me leads"}),
-        _FakeEnv(),
+        FakeRequest(
+            body={"profile_id": "prof_1", "prompt": "find me leads"},
+            headers=_auth_headers(env),
+        ),
+        env,
         "/api/icps/generate",
         "POST",
     )
@@ -149,8 +187,12 @@ async def test_generate_icp_happy_path(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_generate_icp_400_when_profile_id_missing():
+    env = _FakeEnv()
     resp = await handle(
-        FakeRequest(body={"prompt": "find me leads"}), _FakeEnv(), "/api/icps/generate", "POST"
+        FakeRequest(body={"prompt": "find me leads"}, headers=_auth_headers(env)),
+        env,
+        "/api/icps/generate",
+        "POST",
     )
 
     assert resp.status == 400
@@ -158,8 +200,12 @@ async def test_generate_icp_400_when_profile_id_missing():
 
 @pytest.mark.asyncio
 async def test_generate_icp_400_when_prompt_missing():
+    env = _FakeEnv()
     resp = await handle(
-        FakeRequest(body={"profile_id": "prof_1"}), _FakeEnv(), "/api/icps/generate", "POST"
+        FakeRequest(body={"profile_id": "prof_1"}, headers=_auth_headers(env)),
+        env,
+        "/api/icps/generate",
+        "POST",
     )
 
     assert resp.status == 400
@@ -167,7 +213,13 @@ async def test_generate_icp_400_when_prompt_missing():
 
 @pytest.mark.asyncio
 async def test_generate_icp_400_on_invalid_json_body():
-    resp = await handle(FakeRequest(body=None), _FakeEnv(), "/api/icps/generate", "POST")
+    env = _FakeEnv()
+    resp = await handle(
+        FakeRequest(body=None, headers=_auth_headers(env)),
+        env,
+        "/api/icps/generate",
+        "POST",
+    )
 
     assert resp.status == 400
 
@@ -179,9 +231,13 @@ async def test_generate_icp_404_when_profile_not_found(monkeypatch):
 
     monkeypatch.setattr(search_routes, "generate_icp", fake_generate_icp)
 
+    env = _FakeEnv()
     resp = await handle(
-        FakeRequest(body={"profile_id": "does-not-exist", "prompt": "x"}),
-        _FakeEnv(),
+        FakeRequest(
+            body={"profile_id": "does-not-exist", "prompt": "x"},
+            headers=_auth_headers(env),
+        ),
+        env,
         "/api/icps/generate",
         "POST",
     )
@@ -197,9 +253,10 @@ async def test_generate_icp_500_on_other_value_error(monkeypatch):
 
     monkeypatch.setattr(search_routes, "generate_icp", fake_generate_icp)
 
+    env = _FakeEnv()
     resp = await handle(
-        FakeRequest(body={"profile_id": "prof_1", "prompt": "x"}),
-        _FakeEnv(),
+        FakeRequest(body={"profile_id": "prof_1", "prompt": "x"}, headers=_auth_headers(env)),
+        env,
         "/api/icps/generate",
         "POST",
     )
@@ -215,9 +272,10 @@ async def test_generate_icp_500_on_unexpected_exception(monkeypatch):
 
     monkeypatch.setattr(search_routes, "generate_icp", fake_generate_icp)
 
+    env = _FakeEnv()
     resp = await handle(
-        FakeRequest(body={"profile_id": "prof_1", "prompt": "x"}),
-        _FakeEnv(),
+        FakeRequest(body={"profile_id": "prof_1", "prompt": "x"}, headers=_auth_headers(env)),
+        env,
         "/api/icps/generate",
         "POST",
     )

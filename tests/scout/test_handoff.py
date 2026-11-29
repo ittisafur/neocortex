@@ -30,9 +30,10 @@ def _conn_with_voice():
 
 
 class _FakeRequest:
-    def __init__(self, url: str = "", body: Any = None) -> None:
+    def __init__(self, url: str = "", body: Any = None, headers: dict | None = None) -> None:
         self.url = url
         self._body = body
+        self.headers = headers or {}
 
     async def json(self) -> Any:
         if self._body is None:
@@ -47,6 +48,11 @@ class _FakeEnv:
     def __init__(self, conn=None, *, company_profile_id: str = "prof_default") -> None:
         self.DB = FakeRawD1Binding(conn or _conn_with_voice())
         self.SALES_AGENT_COMPANY_PROFILE_ID = company_profile_id
+        self.AGENT_API_TOKEN = "test-agent-token"
+
+
+def _auth_headers(env: _FakeEnv) -> dict[str, str]:
+    return {"authorization": f"Bearer {env.AGENT_API_TOKEN}"}
 
 
 @pytest.mark.asyncio
@@ -165,6 +171,13 @@ async def test_handoff_falls_back_to_first_knowledge_profile():
     assert result["call_task"]["company_profile_id"] == profile["id"]
 
 @pytest.mark.asyncio
+async def test_requires_auth_without_bearer():
+    env = _FakeEnv()
+    response = await handle(_FakeRequest(body={}), env, "/api/businesses/biz_x/handoff", "POST")
+    assert response.status == 401
+
+
+@pytest.mark.asyncio
 async def test_post_handoff_route_creates_task():
     conn = _conn_with_voice()
     env = _FakeEnv(conn)
@@ -172,7 +185,7 @@ async def test_post_handoff_route_creates_task():
     biz = await BusinessesRepo(db).create(name="Route Co", phone="+15550001")
 
     response = await handle(
-        _FakeRequest(body={"call_opener": "Hello from route"}),
+        _FakeRequest(body={"call_opener": "Hello from route"}, headers=_auth_headers(env)),
         env,
         f"/api/businesses/{biz['id']}/handoff",
         "POST",
@@ -191,7 +204,7 @@ async def test_post_handoff_route_creates_task():
 async def test_post_handoff_route_404_unknown_business():
     env = _FakeEnv()
     response = await handle(
-        _FakeRequest(body={}),
+        _FakeRequest(body={}, headers=_auth_headers(env)),
         env,
         "/api/businesses/biz_nope/handoff",
         "POST",
@@ -207,7 +220,7 @@ async def test_post_handoff_route_400_no_phone():
     biz = await BusinessesRepo(db).create(name="Silent Co", phone="")
 
     response = await handle(
-        _FakeRequest(body={}),
+        _FakeRequest(body={}, headers=_auth_headers(env)),
         env,
         f"/api/businesses/{biz['id']}/handoff",
         "POST",

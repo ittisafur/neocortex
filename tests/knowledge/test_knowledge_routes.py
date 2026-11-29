@@ -350,6 +350,7 @@ class FakeEnv:
     ) -> None:
         self.DB = db
         self.KNOWLEDGE = r2 if r2 is not None else FakeR2Bucket()
+        self.AGENT_API_TOKEN = "test-agent-token"
         if workflow is not None:
             self.KNOWLEDGE_INDEX_WORKFLOW = workflow
 
@@ -358,14 +359,24 @@ class FakeRequest:
     """Stand-in for `workers.Request` — just enough surface for
     `neocortex.knowledge.routes` (`.json()`, `.url`)."""
 
-    def __init__(self, url: str = "https://worker.example/api", body: Any = None) -> None:
+    def __init__(
+        self,
+        url: str = "https://worker.example/api",
+        body: Any = None,
+        headers: dict | None = None,
+    ) -> None:
         self.url = url
         self._body = body
+        self.headers = headers or {}
 
     async def json(self) -> Any:
         if self._body is None:
             raise ValueError("no body")
         return self._body
+
+
+def _auth_headers(env: FakeEnv) -> dict[str, str]:
+    return {"authorization": f"Bearer {env.AGENT_API_TOKEN}"}
 
 
 @pytest.mark.asyncio
@@ -377,17 +388,24 @@ async def test_unrecognized_path_falls_through_to_none():
 
 
 @pytest.mark.asyncio
+async def test_requires_auth_without_bearer():
+    env = FakeEnv(FakeD1())
+    resp = await handle(FakeRequest(), env, "/api/profiles", "GET")
+    assert resp.status == 401
+
+
+@pytest.mark.asyncio
 async def test_create_and_list_profiles():
     env = FakeEnv(FakeD1())
 
     create_resp = await handle(
-        FakeRequest(body={"name": "Acme"}), env, "/api/profiles", "POST"
+        FakeRequest(body={"name": "Acme"}, headers=_auth_headers(env)), env, "/api/profiles", "POST"
     )
     assert create_resp.status == 201
     created = json.loads(create_resp.body)["profile"]
     assert created["name"] == "Acme"
 
-    list_resp = await handle(FakeRequest(), env, "/api/profiles", "GET")
+    list_resp = await handle(FakeRequest(headers=_auth_headers(env)), env, "/api/profiles", "GET")
     assert list_resp.status == 200
     body = json.loads(list_resp.body)
     assert body["ok"] is True
@@ -398,7 +416,7 @@ async def test_create_and_list_profiles():
 async def test_create_profile_requires_name():
     env = FakeEnv(FakeD1())
 
-    resp = await handle(FakeRequest(body={}), env, "/api/profiles", "POST")
+    resp = await handle(FakeRequest(body={}, headers=_auth_headers(env)), env, "/api/profiles", "POST")
 
     assert resp.status == 400
 
@@ -407,7 +425,7 @@ async def test_create_profile_requires_name():
 async def test_get_profile_404_when_missing():
     env = FakeEnv(FakeD1())
 
-    resp = await handle(FakeRequest(), env, "/api/profiles/does-not-exist", "GET")
+    resp = await handle(FakeRequest(headers=_auth_headers(env)), env, "/api/profiles/does-not-exist", "GET")
 
     assert resp.status == 404
 
@@ -416,25 +434,25 @@ async def test_get_profile_404_when_missing():
 async def test_get_update_delete_profile_round_trip():
     env = FakeEnv(FakeD1())
     created = json.loads(
-        (await handle(FakeRequest(body={"name": "Acme"}), env, "/api/profiles", "POST")).body
+        (await handle(FakeRequest(body={"name": "Acme"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")).body
     )["profile"]
     profile_id = created["id"]
 
-    get_resp = await handle(FakeRequest(), env, f"/api/profiles/{profile_id}", "GET")
+    get_resp = await handle(FakeRequest(headers=_auth_headers(env)), env, f"/api/profiles/{profile_id}", "GET")
     assert get_resp.status == 200
     assert json.loads(get_resp.body)["profile"]["id"] == profile_id
 
     patch_resp = await handle(
-        FakeRequest(body={"name": "Acme Renamed"}), env, f"/api/profiles/{profile_id}", "PATCH"
+        FakeRequest(body={"name": "Acme Renamed"}, headers=_auth_headers(env)), env, f"/api/profiles/{profile_id}", "PATCH"
     )
     assert patch_resp.status == 200
     assert json.loads(patch_resp.body)["profile"]["name"] == "Acme Renamed"
 
-    delete_resp = await handle(FakeRequest(), env, f"/api/profiles/{profile_id}", "DELETE")
+    delete_resp = await handle(FakeRequest(headers=_auth_headers(env)), env, f"/api/profiles/{profile_id}", "DELETE")
     assert delete_resp.status == 200
     assert json.loads(delete_resp.body) == {"ok": True}
 
-    missing_resp = await handle(FakeRequest(), env, f"/api/profiles/{profile_id}", "GET")
+    missing_resp = await handle(FakeRequest(headers=_auth_headers(env)), env, f"/api/profiles/{profile_id}", "GET")
     assert missing_resp.status == 404
 
 
@@ -442,7 +460,7 @@ async def test_get_update_delete_profile_round_trip():
 async def test_patch_profile_404_when_missing():
     env = FakeEnv(FakeD1())
 
-    resp = await handle(FakeRequest(body={"name": "x"}), env, "/api/profiles/does-not-exist", "PATCH")
+    resp = await handle(FakeRequest(body={"name": "x"}, headers=_auth_headers(env)), env, "/api/profiles/does-not-exist", "PATCH")
 
     assert resp.status == 404
 
@@ -451,7 +469,7 @@ async def test_patch_profile_404_when_missing():
 async def test_delete_profile_404_when_missing():
     env = FakeEnv(FakeD1())
 
-    resp = await handle(FakeRequest(), env, "/api/profiles/does-not-exist", "DELETE")
+    resp = await handle(FakeRequest(headers=_auth_headers(env)), env, "/api/profiles/does-not-exist", "DELETE")
 
     assert resp.status == 404
 
@@ -461,7 +479,7 @@ async def test_list_documents_for_profile():
     db = FakeD1()
     env = FakeEnv(db)
     created = json.loads(
-        (await handle(FakeRequest(body={"name": "Acme"}), env, "/api/profiles", "POST")).body
+        (await handle(FakeRequest(body={"name": "Acme"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")).body
     )["profile"]
     db.documents["doc_1"] = {
         "id": "doc_1",
@@ -478,7 +496,7 @@ async def test_list_documents_for_profile():
         "processed_at": "",
     }
 
-    resp = await handle(FakeRequest(), env, f"/api/profiles/{created['id']}/documents", "GET")
+    resp = await handle(FakeRequest(headers=_auth_headers(env)), env, f"/api/profiles/{created['id']}/documents", "GET")
 
     assert resp.status == 200
     docs = json.loads(resp.body)["documents"]
@@ -490,7 +508,7 @@ async def test_list_documents_for_profile():
 async def test_delete_document_404_when_missing():
     env = FakeEnv(FakeD1())
 
-    resp = await handle(FakeRequest(), env, "/api/documents/does-not-exist", "DELETE")
+    resp = await handle(FakeRequest(headers=_auth_headers(env)), env, "/api/documents/does-not-exist", "DELETE")
 
     assert resp.status == 404
 
@@ -514,7 +532,7 @@ async def test_delete_document_removes_it():
         "processed_at": "",
     }
 
-    resp = await handle(FakeRequest(), env, "/api/documents/doc_1", "DELETE")
+    resp = await handle(FakeRequest(headers=_auth_headers(env)), env, "/api/documents/doc_1", "DELETE")
 
     assert resp.status == 200
     assert json.loads(resp.body) == {"ok": True}
@@ -538,7 +556,7 @@ async def test_list_icps_without_profile_id_query_param():
         "updated_at": "2026-01-01T00:00:00+00:00",
     }
 
-    resp = await handle(FakeRequest(url="https://worker.example/api/icps"), env, "/api/icps", "GET")
+    resp = await handle(FakeRequest(url="https://worker.example/api/icps", headers=_auth_headers(env)), env, "/api/icps", "GET")
 
     assert resp.status == 200
     icps = json.loads(resp.body)["icps"]
@@ -576,7 +594,7 @@ async def test_list_icps_filters_by_profile_id_query_param():
     }
 
     resp = await handle(
-        FakeRequest(url="https://worker.example/api/icps?profile_id=prof_1"), env, "/api/icps", "GET"
+        FakeRequest(url="https://worker.example/api/icps?profile_id=prof_1", headers=_auth_headers(env)), env, "/api/icps", "GET"
     )
 
     assert resp.status == 200
@@ -588,7 +606,7 @@ async def test_list_icps_filters_by_profile_id_query_param():
 async def test_get_icp_404_when_missing():
     env = FakeEnv(FakeD1())
 
-    resp = await handle(FakeRequest(), env, "/api/icps/does-not-exist", "GET")
+    resp = await handle(FakeRequest(headers=_auth_headers(env)), env, "/api/icps/does-not-exist", "GET")
 
     assert resp.status == 404
 
@@ -610,7 +628,7 @@ async def test_get_icp_found():
         "updated_at": "2026-01-01T00:00:00+00:00",
     }
 
-    resp = await handle(FakeRequest(), env, "/api/icps/icp_1", "GET")
+    resp = await handle(FakeRequest(headers=_auth_headers(env)), env, "/api/icps/icp_1", "GET")
 
     assert resp.status == 200
     assert json.loads(resp.body)["icp"]["icp"] == {"call_opener": "hi"}
@@ -621,7 +639,7 @@ async def test_set_icp_status_404_when_missing():
     env = FakeEnv(FakeD1())
 
     resp = await handle(
-        FakeRequest(body={"status": "approved"}), env, "/api/icps/does-not-exist/status", "POST"
+        FakeRequest(body={"status": "approved"}, headers=_auth_headers(env)), env, "/api/icps/does-not-exist/status", "POST"
     )
 
     assert resp.status == 404
@@ -645,7 +663,7 @@ async def test_set_icp_status_400_on_invalid_status():
     }
 
     resp = await handle(
-        FakeRequest(body={"status": "not-a-real-status"}), env, "/api/icps/icp_1/status", "POST"
+        FakeRequest(body={"status": "not-a-real-status"}, headers=_auth_headers(env)), env, "/api/icps/icp_1/status", "POST"
     )
 
     assert resp.status == 400
@@ -669,7 +687,7 @@ async def test_set_icp_status_to_approved_succeeds():
     }
 
     resp = await handle(
-        FakeRequest(body={"status": "approved"}), env, "/api/icps/icp_1/status", "POST"
+        FakeRequest(body={"status": "approved"}, headers=_auth_headers(env)), env, "/api/icps/icp_1/status", "POST"
     )
 
     assert resp.status == 200
@@ -689,7 +707,7 @@ async def test_upload_document_happy_path_returns_201_with_job_id():
     workflow = FakeWorkflowBinding()
     env = FakeEnv(db, workflow=workflow)
     created = json.loads(
-        (await handle(FakeRequest(body={"name": "Acme"}), env, "/api/profiles", "POST")).body
+        (await handle(FakeRequest(body={"name": "Acme"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")).body
     )["profile"]
     profile_id = created["id"]
 
@@ -701,7 +719,7 @@ async def test_upload_document_happy_path_returns_201_with_job_id():
     }
 
     resp = await handle(
-        FakeRequest(body=body), env, f"/api/profiles/{profile_id}/documents", "POST"
+        FakeRequest(body=body, headers=_auth_headers(env)), env, f"/api/profiles/{profile_id}/documents", "POST"
     )
 
     assert resp.status == 201
@@ -735,7 +753,7 @@ async def test_upload_document_404_for_unknown_profile():
         "content_base64": base64.b64encode(b"hi").decode("ascii"),
     }
     resp = await handle(
-        FakeRequest(body=body), env, "/api/profiles/does-not-exist/documents", "POST"
+        FakeRequest(body=body, headers=_auth_headers(env)), env, "/api/profiles/does-not-exist/documents", "POST"
     )
 
     assert resp.status == 404
@@ -746,12 +764,15 @@ async def test_upload_document_400_when_missing_required_fields():
     db = FakeD1()
     env = FakeEnv(db)
     created = json.loads(
-        (await handle(FakeRequest(body={"name": "Acme"}), env, "/api/profiles", "POST")).body
+        (await handle(FakeRequest(body={"name": "Acme"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")).body
     )["profile"]
     profile_id = created["id"]
 
     missing_filename = await handle(
-        FakeRequest(body={"content_base64": base64.b64encode(b"hi").decode("ascii")}),
+        FakeRequest(
+            body={"content_base64": base64.b64encode(b"hi").decode("ascii")},
+            headers=_auth_headers(env),
+        ),
         env,
         f"/api/profiles/{profile_id}/documents",
         "POST",
@@ -759,7 +780,7 @@ async def test_upload_document_400_when_missing_required_fields():
     assert missing_filename.status == 400
 
     missing_content = await handle(
-        FakeRequest(body={"filename": "a.pdf"}),
+        FakeRequest(body={"filename": "a.pdf"}, headers=_auth_headers(env)),
         env,
         f"/api/profiles/{profile_id}/documents",
         "POST",
@@ -772,7 +793,7 @@ async def test_upload_document_400_when_payload_exceeds_max_bytes():
     db = FakeD1()
     env = FakeEnv(db)
     created = json.loads(
-        (await handle(FakeRequest(body={"name": "Acme"}), env, "/api/profiles", "POST")).body
+        (await handle(FakeRequest(body={"name": "Acme"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")).body
     )["profile"]
     profile_id = created["id"]
 
@@ -780,7 +801,7 @@ async def test_upload_document_400_when_payload_exceeds_max_bytes():
 
     oversized = base64.b64encode(b"x" * (MAX_DOC_BYTES + 1)).decode("ascii")
     resp = await handle(
-        FakeRequest(body={"filename": "big.pdf", "content_base64": oversized}),
+        FakeRequest(body={"filename": "big.pdf", "content_base64": oversized}, headers=_auth_headers(env)),
         env,
         f"/api/profiles/{profile_id}/documents",
         "POST",
@@ -799,7 +820,7 @@ async def test_upload_document_works_without_a_live_workflow_binding():
     db = FakeD1()
     env = FakeEnv(db)  # no `workflow=` kwarg -> no KNOWLEDGE_INDEX_WORKFLOW attr
     created = json.loads(
-        (await handle(FakeRequest(body={"name": "Acme"}), env, "/api/profiles", "POST")).body
+        (await handle(FakeRequest(body={"name": "Acme"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")).body
     )["profile"]
     profile_id = created["id"]
 
@@ -808,7 +829,7 @@ async def test_upload_document_works_without_a_live_workflow_binding():
         "content_base64": base64.b64encode(b"hello world").decode("ascii"),
     }
     resp = await handle(
-        FakeRequest(body=body), env, f"/api/profiles/{profile_id}/documents", "POST"
+        FakeRequest(body=body, headers=_auth_headers(env)), env, f"/api/profiles/{profile_id}/documents", "POST"
     )
 
     assert resp.status == 201
@@ -829,7 +850,7 @@ async def test_patch_document_replaces_content_and_reindexes():
     workflow = FakeWorkflowBinding()
     env = FakeEnv(db, workflow=workflow)
     created = json.loads(
-        (await handle(FakeRequest(body={"name": "Acme"}), env, "/api/profiles", "POST")).body
+        (await handle(FakeRequest(body={"name": "Acme"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")).body
     )["profile"]
     profile_id = created["id"]
     old_key = f"knowledge/{profile_id}/doc_1/old.pdf"
@@ -856,7 +877,8 @@ async def test_patch_document_replaces_content_and_reindexes():
                 "filename": "notes.txt",
                 "content_base64": base64.b64encode(new_bytes).decode("ascii"),
                 "content_type": "text/plain",
-            }
+            },
+            headers=_auth_headers(env),
         ),
         env,
         "/api/documents/doc_1",
@@ -882,10 +904,10 @@ async def test_patch_document_moves_profile_and_copies_r2_object():
     db = FakeD1()
     env = FakeEnv(db)
     prof_a = json.loads(
-        (await handle(FakeRequest(body={"name": "A"}), env, "/api/profiles", "POST")).body
+        (await handle(FakeRequest(body={"name": "A"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")).body
     )["profile"]["id"]
     prof_b = json.loads(
-        (await handle(FakeRequest(body={"name": "B"}), env, "/api/profiles", "POST")).body
+        (await handle(FakeRequest(body={"name": "B"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")).body
     )["profile"]["id"]
     old_key = f"knowledge/{prof_a}/doc_1/file.pdf"
     payload_bytes = b"%PDF-bytes"
@@ -906,7 +928,7 @@ async def test_patch_document_moves_profile_and_copies_r2_object():
     }
 
     resp = await handle(
-        FakeRequest(body={"profile_id": prof_b, "reindex": True}),
+        FakeRequest(body={"profile_id": prof_b, "reindex": True}, headers=_auth_headers(env)),
         env,
         "/api/documents/doc_1",
         "PATCH",
@@ -927,7 +949,7 @@ async def test_patch_document_404_for_missing_document_or_profile():
     db = FakeD1()
     env = FakeEnv(db)
     prof = json.loads(
-        (await handle(FakeRequest(body={"name": "A"}), env, "/api/profiles", "POST")).body
+        (await handle(FakeRequest(body={"name": "A"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")).body
     )["profile"]["id"]
     db.documents["doc_1"] = {
         "id": "doc_1",
@@ -946,12 +968,12 @@ async def test_patch_document_404_for_missing_document_or_profile():
     env.KNOWLEDGE.objects["k/a"] = b"x"
 
     missing_doc = await handle(
-        FakeRequest(body={"reindex": True}), env, "/api/documents/nope", "PATCH"
+        FakeRequest(body={"reindex": True}, headers=_auth_headers(env)), env, "/api/documents/nope", "PATCH"
     )
     assert missing_doc.status == 404
 
     bad_profile = await handle(
-        FakeRequest(body={"profile_id": "prof_missing"}), env, "/api/documents/doc_1", "PATCH"
+        FakeRequest(body={"profile_id": "prof_missing"}, headers=_auth_headers(env)), env, "/api/documents/doc_1", "PATCH"
     )
     assert bad_profile.status == 404
 
@@ -962,7 +984,7 @@ async def test_patch_document_reindex_only_without_meta_change():
     workflow = FakeWorkflowBinding()
     env = FakeEnv(db, workflow=workflow)
     prof = json.loads(
-        (await handle(FakeRequest(body={"name": "A"}), env, "/api/profiles", "POST")).body
+        (await handle(FakeRequest(body={"name": "A"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")).body
     )["profile"]["id"]
     key = f"knowledge/{prof}/doc_1/a.pdf"
     env.KNOWLEDGE.objects[key] = b"data"
@@ -982,7 +1004,7 @@ async def test_patch_document_reindex_only_without_meta_change():
     }
 
     resp = await handle(
-        FakeRequest(body={"reindex": True}), env, "/api/documents/doc_1", "PATCH"
+        FakeRequest(body={"reindex": True}, headers=_auth_headers(env)), env, "/api/documents/doc_1", "PATCH"
     )
 
     assert resp.status == 200

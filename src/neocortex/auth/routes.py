@@ -10,8 +10,8 @@ cold-start budget.
 
 from __future__ import annotations
 
+import hmac
 import json
-import secrets
 from typing import Any
 
 from workers import Response
@@ -76,7 +76,7 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
     `src/entry.py`) can try the next module in its route chain.
     """
     if path == "/api/auth/seed" and method == "POST":
-        return await _handle_seed(env)
+        return await _handle_seed(request, env)
 
     if path == "/api/auth/login" and method == "POST":
         return await _handle_login(request, env)
@@ -90,14 +90,28 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
     return None
 
 
-async def _handle_seed(env: Any) -> Response:
+async def _handle_seed(request: Any, env: Any) -> Response:
+    password = getattr(env, "SEED_ADMIN_PASSWORD", None) or ""
+    if not password:
+        return _json_response(
+            {"ok": False, "error": "SEED_ADMIN_PASSWORD not configured"},
+            status=503,
+        )
+
+    headers = getattr(request, "headers", None)
+    auth_header = headers.get("authorization") if headers else None
+    bearer = ""
+    if isinstance(auth_header, str) and auth_header.startswith("Bearer "):
+        bearer = auth_header[7:].strip()
+    if not bearer or not hmac.compare_digest(bearer, password):
+        return _json_response({"ok": False, "error": "unauthorized"}, status=401)
+
     users = UsersRepo(D1(env.DB))
 
     if await users.count() > 0:
         return _json_response({"ok": True, "seeded": False})
 
     email = getattr(env, "SEED_ADMIN_EMAIL", None) or _DEFAULT_SEED_EMAIL
-    password = getattr(env, "SEED_ADMIN_PASSWORD", None) or secrets.token_urlsafe(24)
 
     await users.create(
         email=email,
