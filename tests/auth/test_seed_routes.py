@@ -138,7 +138,7 @@ async def test_seed_creates_admin_when_users_empty():
 
 
 @pytest.mark.asyncio
-async def test_seed_returns_seeded_false_when_user_exists():
+async def test_seed_creates_admin_when_other_users_exist():
     env = FakeEnv()
     await UsersRepo(D1(env.DB)).create(
         email="existing@example.com",
@@ -153,5 +153,31 @@ async def test_seed_returns_seeded_false_when_user_exists():
         "POST",
     )
     assert resp.status == 200
-    assert json.loads(resp.body) == {"ok": True, "seeded": False}
-    assert await UsersRepo(D1(env.DB)).count() == 1
+    assert json.loads(resp.body) == {"ok": True, "seeded": True}
+    assert await UsersRepo(D1(env.DB)).count() == 2
+
+
+@pytest.mark.asyncio
+async def test_seed_syncs_password_when_admin_exists():
+    from neocortex.auth.password import hash_password, verify_password
+
+    env = FakeEnv()
+    env.SEED_ADMIN_EMAIL = "admin@neocortex.local"
+    await UsersRepo(D1(env.DB)).create(
+        email="admin@neocortex.local",
+        name="Admin",
+        password_hash=hash_password("old-password"),
+        role="admin",
+    )
+    resp = await handle(
+        FakeRequest(headers={"authorization": f"Bearer {env.SEED_ADMIN_PASSWORD}"}),
+        env,
+        "/api/auth/seed",
+        "POST",
+    )
+    assert resp.status == 200
+    body = json.loads(resp.body)
+    assert body == {"ok": True, "seeded": False, "password_synced": True}
+    user = await UsersRepo(D1(env.DB)).get_by_email("admin@neocortex.local")
+    assert user is not None
+    assert verify_password(env.SEED_ADMIN_PASSWORD, user["password_hash"])

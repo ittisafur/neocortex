@@ -119,19 +119,22 @@ async def _handle_seed(request: Any, env: Any) -> Response:
         return _json_response({"ok": False, "error": "unauthorized"}, status=401)
 
     users = UsersRepo(D1(env.DB))
-
-    if await users.count() > 0:
-        return _json_response({"ok": True, "seeded": False})
-
     email = getattr(env, "SEED_ADMIN_EMAIL", None) or _DEFAULT_SEED_EMAIL
+    pw_hash = hash_password(password)
 
-    await users.create(
-        email=email,
-        name="Admin",
-        password_hash=hash_password(password),
-        role="admin",
-    )
-    return _json_response({"ok": True, "seeded": True})
+    existing = await users.get_by_email(email)
+    if existing is None:
+        await users.create(
+            email=email,
+            name="Admin",
+            password_hash=pw_hash,
+            role="admin",
+        )
+        return _json_response({"ok": True, "seeded": True})
+
+    # Keep smoke/login aligned when SEED_ADMIN_PASSWORD is rotated remotely.
+    await users.set_password_hash(existing["id"], pw_hash)
+    return _json_response({"ok": True, "seeded": False, "password_synced": True})
 
 
 async def _handle_login(request: Any, env: Any) -> Response:

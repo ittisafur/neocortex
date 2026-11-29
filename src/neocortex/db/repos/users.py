@@ -81,3 +81,12 @@ class UsersRepo:
             now,
             now,
         )
+
+    async def set_password_hash(self, user_id: str, password_hash: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        await self._db.run(
+            "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+            password_hash,
+            now,
+            user_id,
+        )
