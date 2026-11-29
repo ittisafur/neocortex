@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 # Smoke test Neocortex against a live base URL.
 #
-# REQUIRED checks (health, spike workflow, SPA root) must always pass — the
-# script exits non-zero if any of them fail.
+# REQUIRED checks (health, SPA, authenticated spike/jobs) must always pass —
+# the script exits non-zero if any of them fail.
 #
-# OPTIONAL checks (auth seed/login/me/logout, llm budget) probe endpoints
-# that sibling workstreams are adding in this session. If an optional
-# endpoint 404s, we SKIP it with a warning instead of failing the script,
-# since we can't know their exact finish time. If it responds with anything
-# other than 404, we verify its behavior strictly and fail on mismatch.
+# Authenticated Worker APIs (spike, jobs, llm budget) require a desk session.
+# When SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD are set, the script seeds (Bearer
+# password), logs in, and reuses the session cookie jar for those checks.
 #
 # NOTE: this script intentionally does NOT `set -e` — individual curl calls
 # for optional endpoints are allowed to "fail" (404, connection hiccup) and
@@ -24,6 +22,7 @@ trap 'rm -f "${COOKIE_JAR}"' EXIT
 FAILURES=0
 PASS_COUNT=0
 SKIP_COUNT=0
+AUTHED=0
 
 # check NAME METHOD PATH EXPECTED_STATUS BODY_SUBSTRING [CURL_EXTRA_ARGS...]
 #
@@ -119,119 +118,108 @@ optional() {
 echo "== Neocortex smoke test against ${BASE_URL} =="
 echo
 
-echo "-- REQUIRED --"
+echo "-- REQUIRED (public) --"
 require "health check" GET "/api/health" 200 '"ok": true'
-require "spike workflow starts" POST "/api/spike/workflow" 200 'instance_id'
-
-# Phase 0e generic jobs harness: POST starts a job + Workflow instance and
-# returns a job_id; GET polls that job_id back. We don't assert an exact
-# status value (queued/running/complete are all fine — Workflow timing is
-# nondeterministic), just that the id round-trips and a status field exists.
-#
-# NOTE: calling `check` directly here (not `require`) because we need its
-# real pass/fail return value to decide whether to run the dependent GET
-# check — `require`'s own return status isn't meaningful for that (its last
-# statement is always a truthy arithmetic increment), so we track
-# PASS_COUNT/FAILURES by hand instead, same bookkeeping `require` does.
-if check "jobs: POST /api/jobs/spike creates a job" POST "/api/jobs/spike" 200 'job_id' \
-  -H "Content-Type: application/json" \
-  -d "{}"; then
-  PASS_COUNT=$((PASS_COUNT + 1))
-  JOB_ID="$(printf '%s' "${LAST_BODY}" | sed -n 's/.*"job_id": *"\([^"]*\)".*/\1/p')"
-  if [ -z "${JOB_ID}" ]; then
-    echo "FAIL: jobs: could not extract job_id from POST /api/jobs/spike response"
-    echo "      body: ${LAST_BODY}"
-    FAILURES=$((FAILURES + 1))
-  else
-    if check "jobs: GET /api/jobs/{id} returns the job" GET "/api/jobs/${JOB_ID}" 200 "${JOB_ID}"; then
-      PASS_COUNT=$((PASS_COUNT + 1))
-      if [[ "${LAST_BODY}" != *'"status"'* ]]; then
-        echo "FAIL: jobs: GET /api/jobs/{id} — expected body to contain a 'status' field"
-        echo "      body: ${LAST_BODY}"
-        FAILURES=$((FAILURES + 1))
-      fi
-    else
-      FAILURES=$((FAILURES + 1))
-    fi
-  fi
-else
-  FAILURES=$((FAILURES + 1))
-  echo "FAIL: jobs: GET /api/jobs/{id} — skipped, POST /api/jobs/spike did not succeed"
-fi
-
 require "SPA root" GET "/" 200 'Neocortex'
 
 echo
-echo "-- OPTIONAL (auth: seed -> login -> me -> logout -> me) --"
+echo "-- REQUIRED (auth bootstrap for operator APIs) --"
 
-# IMPORTANT: POST /api/auth/seed requires Authorization: Bearer
-# SEED_ADMIN_PASSWORD (and ignores the request body — no public signup).
-# It creates a user from env.SEED_ADMIN_EMAIL / env.SEED_ADMIN_PASSWORD
-# (secrets set via `wrangler secret put`), and only when the users table
-# is empty. This script authenticates with THOSE credentials, supplied
-# via env vars here, not with a per-run random identity.
-#
-# Local dev:  read from .dev.vars.
-# CI/smoke:   SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD passed in as env vars
-#             from GitHub Actions secrets (see .github/workflows/deploy.yml).
-#
-# If neither is set, auth checks SKIP with a warning instead of guessing —
-# posting the wrong credentials would just produce a correct-but-useless
-# 401 FAIL, not a real signal.
+# POST /api/auth/seed requires Authorization: Bearer SEED_ADMIN_PASSWORD.
+# Login stores the session cookie for subsequent operator API checks.
 if [ -z "${SEED_ADMIN_EMAIL:-}" ] || [ -z "${SEED_ADMIN_PASSWORD:-}" ]; then
-  echo "SKIP: auth seed/login/me/logout — SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD not set in this environment"
-  SKIP_COUNT=$((SKIP_COUNT + 4))
+  echo "FAIL: SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD required to exercise authenticated Worker APIs"
+  FAILURES=$((FAILURES + 1))
 else
+  require "auth seed" POST "/api/auth/seed" 200 '"ok": true' \
+    -H "Content-Type: application/json" \
+    -H "Authorization: Bearer ${SEED_ADMIN_PASSWORD}" \
+    -d "{}"
 
-optional "auth seed" POST "/api/auth/seed" 200 '"ok": true' \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer ${SEED_ADMIN_PASSWORD}" \
-  -d "{}"
-SEED_STATUS=$?
-
-if [ "${SEED_STATUS}" -eq 0 ]; then
-  # Seed responded (not 404) — try the rest of the auth chain using the
-  # real admin credentials from the environment, not a per-run identity.
-  optional "auth login" POST "/api/auth/login" 200 '"ok": true' \
+  if check "auth login" POST "/api/auth/login" 200 '"ok": true' \
     -H "Content-Type: application/json" \
     -c "${COOKIE_JAR}" \
-    -d "{\"email\":\"${SEED_ADMIN_EMAIL}\",\"password\":\"${SEED_ADMIN_PASSWORD}\"}"
-  LOGIN_STATUS=$?
-
-  if [ "${LOGIN_STATUS}" -eq 0 ]; then
-    optional "auth me (authenticated)" GET "/api/auth/me" 200 "${SEED_ADMIN_EMAIL}" \
-      -b "${COOKIE_JAR}"
-
-    optional "auth logout" POST "/api/auth/logout" 200 '"ok": true' \
-      -b "${COOKIE_JAR}" -c "${COOKIE_JAR}"
-    LOGOUT_STATUS=$?
-
-    if [ "${LOGOUT_STATUS}" -eq 0 ]; then
-      optional "auth me (after logout, expect 401)" GET "/api/auth/me" 401 '' \
-        -b "${COOKIE_JAR}"
-    else
-      echo "SKIP: auth me (after logout) — logout did not complete, skipping dependent check"
-      SKIP_COUNT=$((SKIP_COUNT + 1))
-    fi
+    -d "{\"email\":\"${SEED_ADMIN_EMAIL}\",\"password\":\"${SEED_ADMIN_PASSWORD}\"}"; then
+    PASS_COUNT=$((PASS_COUNT + 1))
+    AUTHED=1
   else
-    echo "SKIP: auth me / logout — login did not complete, skipping dependent checks"
-    SKIP_COUNT=$((SKIP_COUNT + 2))
+    FAILURES=$((FAILURES + 1))
   fi
-else
-  echo "SKIP: auth login / me / logout — seed not wired yet, skipping dependent checks"
-  SKIP_COUNT=$((SKIP_COUNT + 3))
 fi
 
-fi # end SEED_ADMIN_EMAIL/PASSWORD guard
+echo
+echo "-- REQUIRED (authenticated operator APIs) --"
+
+if [ "${AUTHED}" -ne 1 ]; then
+  echo "FAIL: spike / jobs — skipped, no desk session (login did not succeed)"
+  FAILURES=$((FAILURES + 3))
+else
+  require "spike workflow starts" POST "/api/spike/workflow" 200 'instance_id' \
+    -b "${COOKIE_JAR}"
+
+  # Phase 0e generic jobs harness: POST starts a job + Workflow instance and
+  # returns a job_id; GET polls that job_id back. We don't assert an exact
+  # status value (queued/running/complete are all fine — Workflow timing is
+  # nondeterministic), just that the id round-trips and a status field exists.
+  if check "jobs: POST /api/jobs/spike creates a job" POST "/api/jobs/spike" 200 'job_id' \
+    -H "Content-Type: application/json" \
+    -b "${COOKIE_JAR}" \
+    -d "{}"; then
+    PASS_COUNT=$((PASS_COUNT + 1))
+    JOB_ID="$(printf '%s' "${LAST_BODY}" | sed -n 's/.*"job_id": *"\([^"]*\)".*/\1/p')"
+    if [ -z "${JOB_ID}" ]; then
+      echo "FAIL: jobs: could not extract job_id from POST /api/jobs/spike response"
+      echo "      body: ${LAST_BODY}"
+      FAILURES=$((FAILURES + 1))
+    else
+      if check "jobs: GET /api/jobs/{id} returns the job" GET "/api/jobs/${JOB_ID}" 200 "${JOB_ID}" \
+        -b "${COOKIE_JAR}"; then
+        PASS_COUNT=$((PASS_COUNT + 1))
+        if [[ "${LAST_BODY}" != *'"status"'* ]]; then
+          echo "FAIL: jobs: GET /api/jobs/{id} — expected body to contain a 'status' field"
+          echo "      body: ${LAST_BODY}"
+          FAILURES=$((FAILURES + 1))
+        fi
+      else
+        FAILURES=$((FAILURES + 1))
+      fi
+    fi
+  else
+    FAILURES=$((FAILURES + 1))
+    echo "FAIL: jobs: GET /api/jobs/{id} — skipped, POST /api/jobs/spike did not succeed"
+  fi
+fi
 
 echo
-echo "-- OPTIONAL (llm budget) --"
-optional "llm budget" GET "/api/llm/budget" 200 '"ok": true'
-BUDGET_STATUS=$?
-if [ "${BUDGET_STATUS}" -eq 0 ] && [[ "${LAST_BODY}" != *'"usage"'* ]]; then
-  echo "FAIL: llm budget — expected body to contain a 'usage' object"
-  echo "      body: ${LAST_BODY}"
-  FAILURES=$((FAILURES + 1))
+echo "-- OPTIONAL (session me / logout / llm budget) --"
+
+if [ "${AUTHED}" -ne 1 ]; then
+  echo "SKIP: auth me / logout / llm budget — no desk session"
+  SKIP_COUNT=$((SKIP_COUNT + 4))
+else
+  optional "auth me (authenticated)" GET "/api/auth/me" 200 "${SEED_ADMIN_EMAIL}" \
+    -b "${COOKIE_JAR}"
+
+  optional "llm budget" GET "/api/llm/budget" 200 '"ok": true' \
+    -b "${COOKIE_JAR}"
+  BUDGET_STATUS=$?
+  if [ "${BUDGET_STATUS}" -eq 0 ] && [[ "${LAST_BODY}" != *'"usage"'* ]]; then
+    echo "FAIL: llm budget — expected body to contain a 'usage' object"
+    echo "      body: ${LAST_BODY}"
+    FAILURES=$((FAILURES + 1))
+  fi
+
+  optional "auth logout" POST "/api/auth/logout" 200 '"ok": true' \
+    -b "${COOKIE_JAR}" -c "${COOKIE_JAR}"
+  LOGOUT_STATUS=$?
+
+  if [ "${LOGOUT_STATUS}" -eq 0 ]; then
+    optional "auth me (after logout, expect 401)" GET "/api/auth/me" 401 '' \
+      -b "${COOKIE_JAR}"
+  else
+    echo "SKIP: auth me (after logout) — logout did not complete, skipping dependent check"
+    SKIP_COUNT=$((SKIP_COUNT + 1))
+  fi
 fi
 
 echo
