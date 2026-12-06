@@ -15,7 +15,7 @@ from neocortex.db.repos.icps import IcpsRepo
 from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
 from neocortex.db.repos.pain_points import PainPointsRepo
 from neocortex.db.repos.profiles import ProfilesRepo
-from neocortex.scout.dossier import run_generate_dossier
+from neocortex.scout.dossier import dossier_system, run_generate_dossier
 
 
 class _FakeAI:
@@ -121,3 +121,51 @@ async def test_dossier_skip_when_ready():
     assert result["skipped"] is True
     assert result["dossier"]["angle"] == "existing"
     assert not env.AI.calls
+
+
+def _system_prompt(env: _FakeEnv) -> str:
+    _model, payload = env.AI.calls[0]
+    return next(m["content"] for m in payload["messages"] if m["role"] == "system")
+
+
+async def _dossier_for_kind(kind: str | None) -> str:
+    env = _FakeEnv('{"angle":"a","call_opener":"b","email_snippet":"c","talk_track":[]}')
+    db = D1(env.DB)
+    campaign_kwargs = {}
+    if kind is not None:
+        profile = await ProfilesRepo(db).create(name="Seller Co", kind=kind)
+        icp = await IcpsRepo(db).create(
+            profile_id=profile["id"],
+            title="ICP",
+            prompt="plumbers",
+            icp={"target_industries": [], "geographies": [], "pain_hypotheses": []},
+        )
+        campaign_kwargs["atlas_icp_id"] = icp["id"]
+    campaign = await CampaignsRepo(db).create(
+        name="c", industry="plumbing", geography={}, filters={}, **campaign_kwargs
+    )
+    biz = await BusinessesRepo(db).create(name="Acme", website_url="https://acme.example")
+    await CampaignLeadsRepo(db).attach(campaign_id=campaign["id"], business_id=biz["id"])
+    await run_generate_dossier(env, biz["id"])
+    return _system_prompt(env)
+
+
+@pytest.mark.asyncio
+async def test_dossier_prompt_freelancer_writes_as_i():
+    system = await _dossier_for_kind("freelancer")
+    assert "Seller: Seller Co is an independent freelancer" in system
+    assert '"I"' in system
+
+
+@pytest.mark.asyncio
+async def test_dossier_prompt_agency_writes_as_we():
+    system = await _dossier_for_kind("agency")
+    assert "Seller: Seller Co is a small agency" in system
+    assert '"we", "our team"' in system
+
+
+@pytest.mark.asyncio
+async def test_dossier_prompt_is_neutral_without_a_profile():
+    system = await _dossier_for_kind(None)
+    assert system == dossier_system(None)
+    assert "Seller:" not in system

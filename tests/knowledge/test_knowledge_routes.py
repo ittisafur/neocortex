@@ -33,6 +33,7 @@ _PROFILE_COLUMNS = (
     "escalation_phone",
     "escalation_email",
     "website_url",
+    "kind",
     "created_at",
     "updated_at",
 )
@@ -55,6 +56,7 @@ _UPDATE_SET_COLUMNS = (
     "escalation_phone",
     "escalation_email",
     "website_url",
+    "kind",
     "updated_at",
 )
 
@@ -419,6 +421,69 @@ async def test_create_profile_requires_name():
     resp = await handle(FakeRequest(body={}, headers=_auth_headers(env)), env, "/api/profiles", "POST")
 
     assert resp.status == 400
+
+
+@pytest.mark.asyncio
+async def test_create_profile_defaults_kind_to_freelancer():
+    env = FakeEnv(FakeD1())
+
+    resp = await handle(FakeRequest(body={"name": "Jane"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")
+
+    assert resp.status == 201
+    assert json.loads(resp.body)["profile"]["kind"] == "freelancer"
+
+
+@pytest.mark.asyncio
+async def test_create_profile_accepts_agency_kind_case_insensitively():
+    env = FakeEnv(FakeD1())
+
+    resp = await handle(
+        FakeRequest(body={"name": "Northwind", "kind": " Agency "}, headers=_auth_headers(env)),
+        env,
+        "/api/profiles",
+        "POST",
+    )
+
+    assert resp.status == 201
+    assert json.loads(resp.body)["profile"]["kind"] == "agency"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_kind", ["studio", "", None, 3, ["agency"]])
+async def test_create_profile_rejects_invalid_kind(bad_kind):
+    db = FakeD1()
+    env = FakeEnv(db)
+
+    resp = await handle(
+        FakeRequest(body={"name": "Jane", "kind": bad_kind}, headers=_auth_headers(env)),
+        env,
+        "/api/profiles",
+        "POST",
+    )
+
+    assert resp.status == 400
+    assert "kind must be one of: freelancer, agency" in json.loads(resp.body)["error"]
+    assert db.profiles == {}
+
+
+@pytest.mark.asyncio
+async def test_patch_profile_kind_validates_and_updates():
+    env = FakeEnv(FakeD1())
+    created = json.loads(
+        (await handle(FakeRequest(body={"name": "Acme"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")).body
+    )["profile"]
+    path = f"/api/profiles/{created['id']}"
+
+    bad = await handle(FakeRequest(body={"kind": "enterprise"}, headers=_auth_headers(env)), env, path, "PATCH")
+    assert bad.status == 400
+
+    ok = await handle(FakeRequest(body={"kind": "agency"}, headers=_auth_headers(env)), env, path, "PATCH")
+    assert ok.status == 200
+    assert json.loads(ok.body)["profile"]["kind"] == "agency"
+
+    # A patch that omits kind keeps the stored value.
+    renamed = await handle(FakeRequest(body={"name": "Acme Co"}, headers=_auth_headers(env)), env, path, "PATCH")
+    assert json.loads(renamed.body)["profile"]["kind"] == "agency"
 
 
 @pytest.mark.asyncio

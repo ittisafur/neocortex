@@ -24,8 +24,10 @@ from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
 from neocortex.db.repos.lead_scores import LeadScoresRepo
 from neocortex.db.repos.opportunities import OpportunitiesRepo
 from neocortex.db.repos.pain_points import PainPointsRepo
+from neocortex.db.repos.profiles import ProfilesRepo
 from neocortex.knowledge.icp_generation import extract_json
 from neocortex.llm.complete import chat_complete
+from neocortex.llm.prompts import seller_framing
 
 _MAX_TOKENS = 800
 _DOSSIER_SYSTEM = (
@@ -33,6 +35,32 @@ _DOSSIER_SYSTEM = (
     "{ angle, call_opener, email_snippet, talk_track: string[] }. "
     "Keep call_opener under 40 words. email_snippet under 80 words. talk_track 3-5 bullets."
 )
+
+
+def dossier_system(seller: dict[str, Any] | None) -> str:
+    """`_DOSSIER_SYSTEM` plus the seller's voice (I vs we) when the campaign's
+    company profile is known; neutral otherwise."""
+    if not seller:
+        return _DOSSIER_SYSTEM
+    framing = seller_framing(seller.get("kind") or "freelancer", seller.get("name") or "")
+    return f"{_DOSSIER_SYSTEM} Write call_opener, email_snippet and talk_track as the seller. {framing}"
+
+
+async def _resolve_seller(
+    db: D1, campaign_id: str, icp_id: str
+) -> dict[str, Any] | None:
+    """The company profile selling to this lead: the campaign's
+    `atlas_profile_id`, else the profile that owns the campaign's ICP."""
+    profile_id = ""
+    if campaign_id:
+        campaign = await CampaignsRepo(db).get(campaign_id)
+        profile_id = str((campaign or {}).get("atlas_profile_id") or "")
+    if not profile_id and icp_id:
+        icp_row = await IcpsRepo(db).get(icp_id)
+        profile_id = str((icp_row or {}).get("profile_id") or "")
+    if not profile_id:
+        return None
+    return await ProfilesRepo(db).get(profile_id)
 
 
 async def _resolve_icp(
@@ -113,6 +141,8 @@ async def run_generate_dossier(
         email_opener_hint,
     ) = await _resolve_icp(db, resolved_campaign_id)
 
+    seller = await _resolve_seller(db, resolved_campaign_id, icp_id)
+
     pains = await PainPointsRepo(db).list_for_business(business_id)
     opps = await OpportunitiesRepo(db).list_for_business(business_id)
     score_row = await LeadScoresRepo(db).get_by_business_id(business_id)
@@ -176,7 +206,7 @@ async def run_generate_dossier(
             env,
             task="dossier",
             messages=[
-                {"role": "system", "content": _DOSSIER_SYSTEM},
+                {"role": "system", "content": dossier_system(seller)},
                 {"role": "user", "content": user_prompt},
             ],
             max_tokens=_MAX_TOKENS,

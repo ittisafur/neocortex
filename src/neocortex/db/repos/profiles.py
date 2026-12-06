@@ -29,6 +29,21 @@ _JSON_FIELDS = (
     "objection_responses",
 )
 
+# What kind of seller a profile describes (`0013_profile_kind.sql`). Prompts
+# use it to choose "I" (freelancer) vs "we / our team" (agency) framing.
+PROFILE_KINDS = ("freelancer", "agency")
+DEFAULT_PROFILE_KIND = "freelancer"
+
+
+def normalize_kind(value: Any) -> str | None:
+    """Return the canonical kind for `value`, or None if it isn't one of
+    `PROFILE_KINDS` (case/whitespace-insensitive)."""
+    if not isinstance(value, str):
+        return None
+    kind = value.strip().lower()
+    return kind if kind in PROFILE_KINDS else None
+
+
 # Plain string columns that accept a partial-update override in `update()`.
 _STRING_FIELDS = (
     "name",
@@ -44,6 +59,7 @@ _STRING_FIELDS = (
     "escalation_phone",
     "escalation_email",
     "website_url",
+    "kind",
 )
 
 
@@ -55,6 +71,7 @@ def _map_row(row: dict[str, Any]) -> dict[str, Any]:
     for field in _JSON_FIELDS:
         raw = mapped.pop(f"{field}_json", "[]")
         mapped[field] = json.loads(raw) if raw else []
+    mapped["kind"] = normalize_kind(mapped.get("kind")) or DEFAULT_PROFILE_KIND
     return mapped
 
 
@@ -95,6 +112,7 @@ class ProfilesRepo:
         escalation_phone: str = "",
         escalation_email: str = "",
         website_url: str = "",
+        kind: str = DEFAULT_PROFILE_KIND,
     ) -> dict[str, Any]:
         """Insert a new profile and return the created row via `get()`."""
         profile_id = "prof_" + uuid.uuid4().hex
@@ -106,8 +124,8 @@ class ProfilesRepo:
                 benefits, booking_rules, prohibited_claims, sales_tone,
                 services_json, faqs_json, qualification_questions_json,
                 objection_responses_json, escalation_phone, escalation_email,
-                website_url, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                website_url, kind, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             profile_id,
             name,
@@ -127,6 +145,7 @@ class ProfilesRepo:
             escalation_phone,
             escalation_email,
             website_url,
+            kind,
             now,
             now,
         )
@@ -161,7 +180,7 @@ class ProfilesRepo:
                 sales_tone = ?, services_json = ?, faqs_json = ?,
                 qualification_questions_json = ?, objection_responses_json = ?,
                 escalation_phone = ?, escalation_email = ?, website_url = ?,
-                updated_at = ?
+                kind = ?, updated_at = ?
             WHERE id = ?
             """,
             merged_strings["name"],
@@ -181,6 +200,7 @@ class ProfilesRepo:
             merged_strings["escalation_phone"],
             merged_strings["escalation_email"],
             merged_strings["website_url"],
+            merged_strings["kind"],
             now,
             profile_id,
         )

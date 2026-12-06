@@ -41,6 +41,7 @@ _PROFILE_COLUMNS = (
     "escalation_phone",
     "escalation_email",
     "website_url",
+    "kind",
     "created_at",
     "updated_at",
 )
@@ -63,6 +64,7 @@ _UPDATE_SET_COLUMNS = (
     "escalation_phone",
     "escalation_email",
     "website_url",
+    "kind",
     "updated_at",
 )
 
@@ -290,3 +292,33 @@ async def test_full_round_trip_create_get_update_delete():
 
     assert await repo.delete(created["id"]) is True
     assert await repo.get(created["id"]) is None
+
+
+@pytest.mark.asyncio
+async def test_kind_defaults_to_freelancer_and_round_trips_agency():
+    db = FakeD1()
+    repo = ProfilesRepo(db)
+
+    solo = await repo.create(name="Jane")
+    team = await repo.create(name="Northwind", kind="agency")
+
+    assert solo["kind"] == "freelancer"
+    assert team["kind"] == "agency"
+    assert db.rows[team["id"]]["kind"] == "agency"
+
+    updated = await repo.update(solo["id"], kind="agency")
+    assert updated["kind"] == "agency"
+    kept = await repo.update(solo["id"], name="Jane Doe")
+    assert kept["kind"] == "agency"
+
+
+@pytest.mark.asyncio
+async def test_row_without_kind_reads_as_freelancer():
+    """Rows written before `0013_profile_kind.sql` (or a fake without the
+    column) still read as the default kind."""
+    db = FakeD1()
+    repo = ProfilesRepo(db)
+    created = await repo.create(name="Legacy Co")
+    db.rows[created["id"]].pop("kind")
+
+    assert (await repo.get(created["id"]))["kind"] == "freelancer"

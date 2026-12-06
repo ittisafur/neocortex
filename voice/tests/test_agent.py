@@ -143,6 +143,30 @@ class PromptTests(unittest.TestCase):
         self.assertIn("No approved company profile is loaded", missing)
 
 
+    def test_freelancer_profile_speaks_as_i(self):
+        from prompts import build_prompt
+
+        text = build_prompt(profile={"name": "Jane Doe Design", "kind": "freelancer"})
+        self.assertIn("Seller: Jane Doe Design is an independent freelancer", text)
+        self.assertIn('first-person singular ("I"', text)
+        self.assertIn('Never say "we" or "our team"', text)
+        self.assertIn("Follow the Seller line in company facts", text)
+
+    def test_agency_profile_speaks_as_we(self):
+        from prompts import build_prompt
+
+        text = build_prompt(profile={"name": "Northwind Studio", "kind": "agency"})
+        self.assertIn("Seller: Northwind Studio is a small agency", text)
+        self.assertIn('"we", "our team"', text)
+        self.assertNotIn("is an independent freelancer", text)
+
+    def test_profile_without_kind_reads_as_freelancer(self):
+        from prompts import seller_line
+
+        self.assertIn("independent freelancer", seller_line({"name": "Legacy Co"}))
+        self.assertEqual(seller_line(None), "")
+
+
 class MemoryDbTests(unittest.IsolatedAsyncioTestCase):
     async def test_slot_and_booking(self):
         from datetime import datetime, timedelta

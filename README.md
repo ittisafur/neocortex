@@ -1,8 +1,8 @@
 # Neocortex — A GTM for Freelancers
 
-Neocortex is a go-to-market workspace for **freelancers and independent consultants**. It puts what you sell, who you sell it to, and how you reach them into **one** Cloudflare Python Worker:
+Neocortex is a go-to-market workspace for **freelancers, independent consultants, and small agencies**. It puts what you sell, who you sell it to, and how you reach them into **one** Cloudflare Python Worker:
 
-- **Knowledge** — a company profile for your practice, uploaded documents (chunked, embedded, searchable), and versioned ICPs (Ideal Customer Profiles) generated from your own material.
+- **Knowledge** — a company profile for your practice or agency, uploaded documents (chunked, embedded, searchable), and versioned ICPs (Ideal Customer Profiles) generated from your own material.
 - **Leads** — campaign-driven discovery of local/B2B prospects, website research with transparent deterministic scores, AI analysis of pain points and opportunities, contact enrichment, and lead dossiers, plus an autopilot workflow that keeps the pipeline moving.
 - **Voice** — an outbound voice desk (LiveKit agent in [`voice/`](voice/)) that qualifies leads and books appointments using your profile's facts, in English or Bangla.
 - **Insights** — funnel, segment, and digest views across campaigns and calls.
@@ -11,7 +11,7 @@ Built and maintained by [Ittisafur](https://ittisafur.com), independent contract
 
 **URL:** `https://neocortex.ittisafur.com` (fallback: `https://neocortex.ittiworker.workers.dev`).
 
-The seller identity used in prompts (business name, services, tone, facts) comes from the company profile you create in the Knowledge section, so the same deploy works for any freelancer's practice.
+The seller identity used in prompts (business name, services, tone, facts) comes from the company profile you create in the Knowledge section, so the same deploy works for any freelancer's practice or small agency. Each profile has a **kind** — `freelancer` (default) or `agency` — that sets how prompts speak for the seller: a freelancer profile writes and speaks in the first person singular ("I", independent), an agency profile as the team ("we", "our team"). This applies to ICP openers, lead dossiers/call openers, and the voice agent.
 
 ## Stack
 

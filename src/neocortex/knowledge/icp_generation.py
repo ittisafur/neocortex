@@ -19,11 +19,13 @@ from neocortex.db.repos.icps import IcpsRepo
 from neocortex.db.repos.profiles import ProfilesRepo
 from neocortex.knowledge.search import NO_COMPANY_INFO, search_knowledge
 from neocortex.llm.complete import chat_complete
+from neocortex.llm.prompts import seller_framing
 
 # Port of `SYSTEM` in icp.ts (identity line rebranded).
 SYSTEM = """You are Neocortex's ICP architect: you design Ideal Customer Profiles (ICPs).
 Given a company knowledge base and a short operator prompt, produce a structured ICP JSON.
 Be specific and actionable for local/B2B outbound (discovery campaigns + voice/email outreach).
+Write call_opener, email_opener, messaging_angles and objection_handlers in the seller's own voice, following the "Seller:" line in the company context (independent freelancer: "I"; agency: "we" / "our team").
 Return ONLY valid JSON matching this shape:
 {
   "target_industries": string[],
@@ -74,6 +76,9 @@ def profile_to_context(profile: dict) -> str:
     """Port of `profileToContext` in profiles.ts: a multi-line plain-text
     summary of `profile`, skipping empty fields."""
     lines = [f"Company: {profile.get('name', '')}"]
+    seller = seller_framing(profile.get("kind") or "freelancer", profile.get("name", ""))
+    if seller:
+        lines.append(seller)
 
     simple_fields = (
         ("description", "Description"),

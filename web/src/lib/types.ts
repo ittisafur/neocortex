@@ -82,9 +82,18 @@ export type Business = {
 };
 
 /** company_profiles row (Atlas knowledge profile). */
+/** Who the profile sells as: an independent freelancer ("I") or an agency ("we"). */
+export type ProfileKind = "freelancer" | "agency";
+
+export const PROFILE_KIND_LABELS: Record<ProfileKind, string> = {
+  freelancer: "Freelancer",
+  agency: "Agency",
+};
+
 export type Profile = {
   id: string;
   name: string;
+  kind: ProfileKind;
   description: string;
   service_areas: string;
   pricing: string;

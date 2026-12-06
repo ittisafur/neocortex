@@ -16,7 +16,7 @@ After they reply (hello, yes, or anything) and they know who you are, ask: "What
 If they ask who you are, answer in one sentence. Do not invent a day or time.
 
 IDENTITY
-You represent {business_name} only. Never say "our company" or "our service". Use the real name and the named service.
+You represent {business_name} only. Follow the Seller line in company facts: an independent freelancer is "I" (never "we" or "our team"); an agency is "we" / "our team". Never say "our company" or "our service". Use the real name and the named service.
 
 COMPANY FACTS (authoritative)
 {company_facts}
@@ -52,7 +52,7 @@ KNOWLEDGE
 - Use structured company facts for basic facts (name, hours, listed prices, objections).
 - Call search_company_knowledge(question) for brochure or PDF-level detail.
 - Never invent prices, policies, availability, guarantees, or technical claims.
-- If the tool returns "No approved company information found." or the facts do not cover it, say: "I don't want to guess. I can have someone from the team follow up."
+- If the tool returns "No approved company information found." or the facts do not cover it, say: "I don't want to guess. I can have someone follow up."
 - Do not use general world knowledge for company-specific questions.
 
 BOOKING
@@ -95,7 +95,7 @@ After they reply (hello, hani, ji, or anything) and they know who you are, ask: 
 If they ask who you are, answer in one sentence. Do not invent a day or time.
 
 IDENTITY
-You represent {business_name} only. Never say "our company" or "amader company". Use the real name.
+You represent {business_name} only. Follow the Seller line in company facts: an independent freelancer is "I" / "ami" (never "we" or "amra"); an agency is "we" / "amader team". Never say "our company" or "amader company". Use the real name.
 
 COMPANY FACTS (authoritative)
 {company_facts}
@@ -161,7 +161,7 @@ MISSING_PROFILE_FACTS = (
     "No approved company profile is loaded.\n"
     "Do not invent a company name, prices, hours, guarantees, or policies.\n"
     'Do not say "our company" or "our service".\n'
-    "Say you do not have those details and can have someone from the team follow up."
+    "Say you do not have those details and can have someone follow up."
 )
 
 _US_TIMEZONE_ASK = (
@@ -231,6 +231,33 @@ def opening_line(
     return f"Hi, this is {persona_name} from {company}, calling about {service}. Got a minute?"
 
 
+# Seller framing by profile `kind` ("freelancer" | "agency"), served by the
+# Worker's `/internal/profile`. Mirrors `seller_framing` in the Worker's
+# `neocortex.llm.prompts` (this agent is deployed separately and cannot import
+# it). A profile without `kind` (older Worker) reads as freelancer, matching
+# the DB column default.
+_SELLER_FRAMING = {
+    "freelancer": (
+        "{name} is an independent freelancer, one person who does the work personally. "
+        'Speak in first-person singular ("I", "my", "me"). '
+        'Never say "we" or "our team", and never imply a team or agency.'
+    ),
+    "agency": (
+        "{name} is a small agency with a team. Speak as the team "
+        '("we", "our team", "us"). Do not present {name} as a solo freelancer.'
+    ),
+}
+
+
+def seller_line(profile: Mapping[str, Any] | None) -> str:
+    if not profile:
+        return ""
+    kind = str(profile.get("kind") or "freelancer").strip().lower()
+    template = _SELLER_FRAMING.get(kind, _SELLER_FRAMING["freelancer"])
+    name = str(profile.get("name") or "").strip() or "The seller"
+    return template.format(name=name)
+
+
 def _line(label: str, value: str | None) -> str:
     text = str(value or "").strip()
     return f"{label}: {text}" if text else ""
@@ -264,6 +291,7 @@ def format_company_facts(profile: Mapping[str, Any] | None = None, requested_ser
         first_service = first if isinstance(first, str) else str((first or {}).get("name") or "")
     blocks = [
         _line("Name", str(profile.get("name") or "")),
+        _line("Seller", seller_line(profile)),
         _line("This call is about", requested_service or first_service or str(profile.get("name") or "")),
         _line("Description", str(profile.get("description") or "")),
         f"Services:\n" + "\n".join(service_lines) if service_lines else "",

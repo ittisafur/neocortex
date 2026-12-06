@@ -6,7 +6,7 @@ from pathlib import Path
 
 import neocortex.llm.prompts as prompts_mod
 import neocortex.voice.internal_routes as routes_mod
-from neocortex.llm.prompts import BANGLA_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT
+from neocortex.llm.prompts import BANGLA_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT, seller_framing
 
 
 def test_default_system_prompt_has_key_placeholders():
@@ -25,3 +25,34 @@ def test_internal_routes_imports_prompts_from_shared_module():
     source = Path(routes_mod.__file__).read_text(encoding="utf-8")
     assert "from neocortex.llm.prompts import" in source
     assert "DEFAULT_SYSTEM_PROMPT =" not in source
+
+
+def test_seller_framing_freelancer_is_first_person_singular():
+    line = seller_framing("freelancer", "Jane Doe Design")
+    assert line.startswith("Seller: Jane Doe Design is an independent freelancer")
+    assert '"I"' in line
+    assert 'Never say "we" or "our team"' in line
+
+
+def test_seller_framing_agency_speaks_as_the_team():
+    line = seller_framing("agency", "Northwind Studio")
+    assert line.startswith("Seller: Northwind Studio is a small agency")
+    assert '"we", "our team"' in line
+
+
+def test_seller_framing_unknown_kind_is_neutral():
+    assert seller_framing("", "X") == ""
+    assert seller_framing(None, "X") == ""
+    assert seller_framing("enterprise", "X") == ""
+
+
+def test_voice_templates_defer_to_seller_line_and_are_accepted():
+    for template in (DEFAULT_SYSTEM_PROMPT, BANGLA_SYSTEM_PROMPT):
+        assert "Follow the Seller line in company facts" in template
+        assert routes_mod._template_body_ok(template)
+    assert "someone from the team" not in DEFAULT_SYSTEM_PROMPT
+
+
+def test_stale_stored_template_without_seller_line_is_refreshed():
+    stale = DEFAULT_SYSTEM_PROMPT.replace("Follow the Seller line in company facts", "")
+    assert not routes_mod._template_body_ok(stale)

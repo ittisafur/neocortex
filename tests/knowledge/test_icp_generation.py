@@ -83,7 +83,27 @@ def test_profile_to_context_mostly_empty_profile_skips_blank_fields():
 
     context = profile_to_context(profile)
 
-    assert context == "Company: Bare Co"
+    # Only the name plus the seller line (no `kind` reads as the DB default,
+    # freelancer); every blank optional field is skipped.
+    lines = context.split("\n")
+    assert lines[0] == "Company: Bare Co"
+    assert len(lines) == 2 and lines[1].startswith("Seller: Bare Co is an independent freelancer")
+
+
+def test_profile_to_context_freelancer_speaks_in_first_person_singular():
+    context = profile_to_context({"name": "Jane Doe Design", "kind": "freelancer"})
+
+    assert "Seller: Jane Doe Design is an independent freelancer" in context
+    assert '"I"' in context
+    assert 'Never say "we" or "our team"' in context
+
+
+def test_profile_to_context_agency_speaks_as_the_team():
+    context = profile_to_context({"name": "Northwind Studio", "kind": "agency"})
+
+    assert "Seller: Northwind Studio is a small agency" in context
+    assert '"we", "our team"' in context
+    assert "independent freelancer," not in context
 
 
 # --- generate_icp --------------------------------------------------------------

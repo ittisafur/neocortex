@@ -28,6 +28,7 @@ if str(_SRC) not in sys.path:
 _MIGRATION_0001 = _ROOT / "infra" / "migrations" / "0001_init.sql"
 _MIGRATION_0002 = _ROOT / "infra" / "migrations" / "0002_atlas.sql"
 _MIGRATION_0005 = _ROOT / "infra" / "migrations" / "0005_voice.sql"
+_MIGRATION_0013 = _ROOT / "infra" / "migrations" / "0013_profile_kind.sql"
 # Voice fixtures lack campaigns; apply users half of 0007 only.
 _RBAC_USERS_SQL = "ALTER TABLE users ADD COLUMN expires_at TEXT NOT NULL DEFAULT '';"
 
@@ -122,7 +123,7 @@ def new_sqlite_conn(*, include_atlas: bool = False) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     paths = [_MIGRATION_0001]
     if include_atlas:
-        paths.append(_MIGRATION_0002)
+        paths.extend((_MIGRATION_0002, _MIGRATION_0013))
     paths.append(_MIGRATION_0005)
     for path in paths:
         conn.executescript(path.read_text())

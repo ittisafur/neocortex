@@ -35,7 +35,12 @@ from neocortex.db.d1 import D1
 from neocortex.db.repos.documents import DocumentsRepo
 from neocortex.db.repos.icps import VALID_STATUSES, IcpsRepo
 from neocortex.db.repos.jobs import JobsRepo
-from neocortex.db.repos.profiles import ProfilesRepo
+from neocortex.db.repos.profiles import (
+    DEFAULT_PROFILE_KIND,
+    PROFILE_KINDS,
+    ProfilesRepo,
+    normalize_kind,
+)
 from neocortex.knowledge.ingestion import _read_r2_object_bytes, document_object_key
 
 # Port of `MAX_DOC_BYTES` in `atlas-legacy/src/services/knowledge.ts`.
@@ -199,6 +204,9 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
     return None
 
 
+_INVALID_KIND = "kind must be one of: " + ", ".join(PROFILE_KINDS)
+
+
 async def _handle_list_profiles(env: Any) -> Response:
     profiles = ProfilesRepo(D1(env.DB))
     return _json_response({"ok": True, "profiles": await profiles.list()})
@@ -213,6 +221,10 @@ async def _handle_create_profile(request: Any, env: Any) -> Response:
     name = (body or {}).get("name")
     if not name:
         return _json_response({"ok": False, "error": "name required"}, status=400)
+
+    kind = normalize_kind(body.get("kind", DEFAULT_PROFILE_KIND))
+    if kind is None:
+        return _json_response({"ok": False, "error": _INVALID_KIND}, status=400)
 
     profiles = ProfilesRepo(D1(env.DB))
     created = await profiles.create(
@@ -233,6 +245,7 @@ async def _handle_create_profile(request: Any, env: Any) -> Response:
         escalation_phone=body.get("escalation_phone", ""),
         escalation_email=body.get("escalation_email", ""),
         website_url=body.get("website_url", ""),
+        kind=kind,
     )
     return _json_response({"ok": True, "profile": created}, status=201)
 
@@ -251,8 +264,15 @@ async def _handle_update_profile(request: Any, env: Any, profile_id: str) -> Res
     except (ValueError, TypeError):
         return _json_response({"ok": False, "error": "invalid json body"}, status=400)
 
+    patch = dict(body or {})
+    if "kind" in patch:
+        kind = normalize_kind(patch["kind"])
+        if kind is None:
+            return _json_response({"ok": False, "error": _INVALID_KIND}, status=400)
+        patch["kind"] = kind
+
     profiles = ProfilesRepo(D1(env.DB))
-    updated = await profiles.update(profile_id, **(body or {}))
+    updated = await profiles.update(profile_id, **patch)
     if updated is None:
         return _json_response({"ok": False, "error": "not found"}, status=404)
     return _json_response({"ok": True, "profile": updated})

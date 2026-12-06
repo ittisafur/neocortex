@@ -214,6 +214,7 @@ def _template_body_ok(body: str) -> bool:
         "{timezone_ask}" in body
         and "search_company_knowledge" in body
         and "{company_facts}" in body
+        and "Seller line" in body
         and "Never exceed 25 words" not in body
         and "Silence ~5s" not in body
         and "The system speaks the opening" not in body
