@@ -13,10 +13,12 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Brand guard (no legacy names in tracked files)
         run: bash scripts/check_brand.sh
-      - uses: astral-sh/setup-uv@v5
+      # setup-uv stopped publishing floating major tags at v8 (immutable
+      # releases only), so this pins the exact release.
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
       - run: uv sync --group dev
@@ -27,11 +29,11 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
 
@@ -73,7 +75,7 @@ jobs:
     needs: deploy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Production smoke
         env:
           # Not https://neocortex.ittisafur.com: that custom domain inherits
