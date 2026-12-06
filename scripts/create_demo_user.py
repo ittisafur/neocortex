@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from neocortex.auth.password import hash_password
-from neocortex.auth.roles import demo_expires_at_iso
+from neocortex.auth.roles import demo_expires_at_iso, normalize_email
 
 
 def _load_dev_vars(path: Path) -> dict[str, str]:
@@ -40,7 +40,10 @@ def q(s: str) -> str:
 def main() -> None:
     root = Path(__file__).resolve().parents[1]
     vars_ = _load_dev_vars(root / ".dev.vars")
-    email = vars_.get("DEMO_EMAIL") or "demo@example.com"
+    # Same normalization as the auth code (`neocortex.auth.roles.normalize_email`):
+    # stored emails are trimmed + lowercased, so the delete/insert/verify
+    # below match the row login will look up.
+    email = normalize_email(vars_.get("DEMO_EMAIL") or "demo@example.com")
     password = vars_.get("DEMO_PASSWORD")
     name = vars_.get("DEMO_NAME") or "Demo User"
     if not password:

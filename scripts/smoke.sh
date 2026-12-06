@@ -197,8 +197,15 @@ if [ "${AUTHED}" -ne 1 ]; then
   echo "SKIP: auth me / logout / llm budget — no desk session"
   SKIP_COUNT=$((SKIP_COUNT + 4))
 else
-  optional "auth me (authenticated)" GET "/api/auth/me" 200 "${SEED_ADMIN_EMAIL}" \
+  # Emails are stored normalized (lowercase), so compare case-insensitively
+  # instead of requiring the secret's exact casing in the body.
+  optional "auth me (authenticated)" GET "/api/auth/me" 200 '' \
     -b "${COOKIE_JAR}"
+  ME_STATUS=$?
+  if [ "${ME_STATUS}" -eq 0 ] && [[ "${LAST_BODY,,}" != *"${SEED_ADMIN_EMAIL,,}"* ]]; then
+    echo "FAIL: auth me — expected body to contain the seed admin email (case-insensitive)"
+    FAILURES=$((FAILURES + 1))
+  fi
 
   optional "llm budget" GET "/api/llm/budget" 200 '"ok": true' \
     -b "${COOKIE_JAR}"
