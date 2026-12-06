@@ -426,3 +426,119 @@ def test_migration_0008_promotes_only_exact_owner_address():
     )
     roles = {r["id"]: r["role"] for r in conn.execute("SELECT id, role FROM users")}
     assert roles == {"owner": "superadmin", "lookalike": "admin"}
+
+
+def _raw_user(conn, user_id: str, email: str, created_at: str, role: str = "operator") -> None:
+    conn.execute(
+        "INSERT INTO users (id, email, name, password_hash, role, created_at, updated_at) "
+        "VALUES (?, ?, '', 'x:y', ?, ?, ?)",
+        (user_id, email, role, created_at, created_at),
+    )
+    conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_get_by_email_prefers_exact_normalized_match_over_older_lookalike():
+    env = FakeEnv()
+    conn = env.DB._conn
+    _raw_user(conn, "lookalike", "Dup@Example.com", "2026-01-01T00:00:00+00:00")
+    _raw_user(conn, "exact", "dup@example.com", "2026-06-01T00:00:00+00:00")
+    for query in ("dup@example.com", "DUP@EXAMPLE.COM", " Dup@example.com "):
+        row = await UsersRepo(D1(env.DB)).get_by_email(query)
+        assert row is not None and row["id"] == "exact"
+
+
+@pytest.mark.asyncio
+async def test_get_by_email_falls_back_to_oldest_lookalike():
+    env = FakeEnv()
+    conn = env.DB._conn
+    _raw_user(conn, "newer", "DUP@example.com", "2026-06-01T00:00:00+00:00")
+    _raw_user(conn, "older", "Dup@example.com", "2026-01-01T00:00:00+00:00")
+    row = await UsersRepo(D1(env.DB)).get_by_email("dup@example.com")
+    assert row is not None and row["id"] == "older"
+
+
+async def _session_count(env: FakeEnv, user_id: str) -> int:
+    row = await D1(env.DB).first(
+        "SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?", user_id
+    )
+    return int(row["n"])
+
+
+@pytest.mark.asyncio
+async def test_set_role_revokes_all_sessions_of_that_user_only():
+    env = FakeEnv()
+    await _seed_admin(env, user_id="admin1")
+    await SessionsRepo(D1(env.DB)).create(
+        user_id="admin1", token="second-device", expires_at=new_expiry()
+    )
+    await UsersRepo(D1(env.DB)).create(
+        id="other", email="other@example.com", password_hash="x:y"
+    )
+    await SessionsRepo(D1(env.DB)).create(
+        user_id="other", token="other-tok", expires_at=new_expiry()
+    )
+    assert await _session_count(env, "admin1") == 2
+
+    await UsersRepo(D1(env.DB)).set_role("admin1", "operator")
+
+    assert await _session_count(env, "admin1") == 0
+    assert await _session_count(env, "other") == 1
+    me = await handle(
+        FakeRequest(headers=_session_headers("sess-admin-token")),
+        env,
+        "/api/auth/me",
+        "GET",
+    )
+    assert me.status == 401
+
+
+@pytest.mark.asyncio
+async def test_set_password_hash_revokes_all_sessions():
+    env = FakeEnv()
+    await _seed_admin(env, user_id="admin1")
+    await UsersRepo(D1(env.DB)).set_password_hash("admin1", hash_password("new"))
+    assert await _session_count(env, "admin1") == 0
+
+
+def _migrated_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(_INIT_SQL)
+    return conn
+
+
+_MIGRATION_0009 = (
+    _ROOT / "infra" / "migrations" / "0009_users_email_lower_unique.sql"
+).read_text()
+
+
+def test_migration_0009_normalizes_emails_and_enforces_ci_uniqueness():
+    conn = _migrated_conn()
+    conn.executemany(
+        "INSERT INTO users (id, email, name, password_hash, role, created_at, updated_at) "
+        "VALUES (?, ?, '', 'x:y', 'operator', '', '')",
+        [("a", "  Alice@Example.COM "), ("b", "bob@example.com")],
+    )
+    conn.executescript(_MIGRATION_0009)
+    emails = {r["id"]: r["email"] for r in conn.execute("SELECT id, email FROM users")}
+    assert emails == {"a": "alice@example.com", "b": "bob@example.com"}
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO users (id, email, name, password_hash, role, created_at, updated_at) "
+            "VALUES ('c', 'BOB@example.com', '', 'x:y', 'operator', '', '')"
+        )
+
+
+def test_migration_0009_fails_loudly_on_duplicates_without_deleting():
+    conn = _migrated_conn()
+    conn.executemany(
+        "INSERT INTO users (id, email, name, password_hash, role, created_at, updated_at) "
+        "VALUES (?, ?, '', 'x:y', 'operator', '', '')",
+        [("a", "dup@example.com"), ("b", "DUP@example.com")],
+    )
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.executescript(_MIGRATION_0009)
+    conn.rollback()
+    assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 2

@@ -50,3 +50,7 @@ class SessionsRepo:
 
     async def delete_by_token(self, token: str) -> None:
         await self._db.run("DELETE FROM sessions WHERE token = ?", token)
+
+    async def delete_by_user_id(self, user_id: str) -> None:
+        """Revoke every session of a user (role/password change, etc.)."""
+        await self._db.run("DELETE FROM sessions WHERE user_id = ?", user_id)

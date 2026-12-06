@@ -238,3 +238,116 @@ async def test_seed_matches_existing_admin_case_insensitively():
     assert resp.status == 200
     assert json.loads(resp.body)["seeded"] is False
     assert await UsersRepo(D1(env.DB)).count() == 1
+
+
+def _insert_raw_user(env, user_id: str, email: str, role: str, password_hash: str) -> None:
+    env.DB._conn.execute(
+        "INSERT INTO users (id, email, name, password_hash, role, created_at, updated_at) "
+        "VALUES (?, ?, '', ?, ?, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+        (user_id, email, password_hash, role),
+    )
+    env.DB._conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_seed_refuses_to_promote_reserved_email_lookalike(capsys):
+    from neocortex.auth.password import hash_password
+    from neocortex.auth.roles import SUPERADMIN_EMAIL
+
+    env = FakeEnv()
+    env.SEED_ADMIN_EMAIL = SUPERADMIN_EMAIL
+    old_hash = hash_password("attacker-pass")
+    _insert_raw_user(env, "evil", SUPERADMIN_EMAIL.upper(), "admin", old_hash)
+
+    resp = await handle(
+        FakeRequest(headers={"authorization": f"Bearer {env.SEED_ADMIN_PASSWORD}"}),
+        env,
+        "/api/auth/seed",
+        "POST",
+    )
+    assert resp.status == 409
+    assert json.loads(resp.body)["ok"] is False
+    row = await UsersRepo(D1(env.DB)).get_by_id("evil")
+    assert row["role"] == "admin"
+    assert row["password_hash"] == old_hash
+    assert row["email"] == SUPERADMIN_EMAIL.upper()
+    assert await UsersRepo(D1(env.DB)).count() == 1
+    assert "auth_seed_reserved_email_conflict" in capsys.readouterr().out
+
+
+async def _sessions_for(env, user_id: str) -> int:
+    row = await D1(env.DB).first(
+        "SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?", user_id
+    )
+    return int(row["n"])
+
+
+@pytest.mark.asyncio
+async def test_seed_password_rotation_revokes_sessions():
+    from neocortex.auth.password import hash_password
+    from neocortex.auth.sessions import new_expiry
+    from neocortex.db.repos.sessions import SessionsRepo
+
+    env = FakeEnv()
+    env.SEED_ADMIN_EMAIL = "admin@neocortex.local"
+    _insert_raw_user(env, "adm", "admin@neocortex.local", "admin", hash_password("old"))
+    await SessionsRepo(D1(env.DB)).create(user_id="adm", token="t1", expires_at=new_expiry())
+
+    resp = await handle(
+        FakeRequest(headers={"authorization": f"Bearer {env.SEED_ADMIN_PASSWORD}"}),
+        env,
+        "/api/auth/seed",
+        "POST",
+    )
+    assert json.loads(resp.body)["password_synced"] is True
+    assert await _sessions_for(env, "adm") == 0
+
+
+@pytest.mark.asyncio
+async def test_seed_with_unchanged_password_keeps_sessions():
+    from neocortex.auth.password import hash_password
+    from neocortex.auth.sessions import new_expiry
+    from neocortex.db.repos.sessions import SessionsRepo
+
+    env = FakeEnv()
+    env.SEED_ADMIN_EMAIL = "admin@neocortex.local"
+    _insert_raw_user(
+        env, "adm", "admin@neocortex.local", "admin", hash_password(env.SEED_ADMIN_PASSWORD)
+    )
+    await SessionsRepo(D1(env.DB)).create(user_id="adm", token="t1", expires_at=new_expiry())
+
+    resp = await handle(
+        FakeRequest(headers={"authorization": f"Bearer {env.SEED_ADMIN_PASSWORD}"}),
+        env,
+        "/api/auth/seed",
+        "POST",
+    )
+    assert resp.status == 200
+    assert json.loads(resp.body) == {"ok": True, "seeded": False, "password_synced": False}
+    assert await _sessions_for(env, "adm") == 1
+
+
+@pytest.mark.asyncio
+async def test_seed_promotion_revokes_existing_sessions():
+    from neocortex.auth.password import hash_password
+    from neocortex.auth.roles import SUPERADMIN_EMAIL
+    from neocortex.auth.sessions import new_expiry
+    from neocortex.db.repos.sessions import SessionsRepo
+
+    env = FakeEnv()
+    env.SEED_ADMIN_EMAIL = SUPERADMIN_EMAIL
+    _insert_raw_user(
+        env, "own", SUPERADMIN_EMAIL, "admin", hash_password(env.SEED_ADMIN_PASSWORD)
+    )
+    await SessionsRepo(D1(env.DB)).create(user_id="own", token="t1", expires_at=new_expiry())
+
+    resp = await handle(
+        FakeRequest(headers={"authorization": f"Bearer {env.SEED_ADMIN_PASSWORD}"}),
+        env,
+        "/api/auth/seed",
+        "POST",
+    )
+    assert resp.status == 200
+    row = await UsersRepo(D1(env.DB)).get_by_id("own")
+    assert row["role"] == "superadmin"
+    assert await _sessions_for(env, "own") == 0

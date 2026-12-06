@@ -19,6 +19,7 @@ from typing import Any
 from workers import Response
 
 from neocortex.db.d1 import D1
+from neocortex.obs import log_event
 from neocortex.db.repos.sessions import SessionsRepo
 from neocortex.db.repos.users import UsersRepo, public_user
 
@@ -140,10 +141,27 @@ async def _handle_seed(request: Any, env: Any) -> Response:
         )
         return _json_response({"ok": True, "seeded": True})
 
+    if role == ROLE_SUPERADMIN and existing.get("email") != email:
+        # A case/whitespace look-alike of the reserved address (e.g. created
+        # before emails were normalized). Never promote or re-key it.
+        log_event(
+            "auth_seed_reserved_email_conflict",
+            user_id=existing.get("id"),
+            stored_role=existing.get("role"),
+        )
+        return _json_response(
+            {"ok": False, "error": "seed email conflicts with an existing look-alike account"},
+            status=409,
+        )
+
     if role == ROLE_SUPERADMIN and existing.get("role") != ROLE_SUPERADMIN:
         await users.set_role(existing["id"], ROLE_SUPERADMIN)
 
     # Keep smoke/login aligned when SEED_ADMIN_PASSWORD is rotated remotely.
+    # Only write (and thereby revoke sessions) when the password really changed,
+    # so routine smoke runs don't log the admin out.
+    if verify_password(password, existing.get("password_hash") or ""):
+        return _json_response({"ok": True, "seeded": False, "password_synced": False})
     await users.set_password_hash(existing["id"], pw_hash)
     return _json_response({"ok": True, "seeded": False, "password_synced": True})
 
