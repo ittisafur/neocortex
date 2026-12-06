@@ -12,7 +12,7 @@ from workers import fetch
 
 from neocortex.auth.roles import SUPERADMIN_EMAIL, is_superadmin
 
-_DEFAULT_FROM = "Neocortex Sales <sales-agent@ittisafur.com>"
+_DEFAULT_FROM = "Neocortex <sales-agent@ittisafur.com>"
 _RESEND_URL = "https://api.resend.com/emails"
 
 # Re-export for callers that imported from this module.

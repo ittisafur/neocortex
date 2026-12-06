@@ -1,6 +1,6 @@
 # Phase 5 cutover — scout / atlas / salesagent → neocortex
 
-Point the three legacy hostnames at Worker `neocortex` (same binding as `neocortex.ittisafur.com`).
+Point the legacy Scout / Atlas / Sales Agent hostnames at Worker `neocortex` (same binding as `neocortex.ittisafur.com`). Legacy hostnames are written as `<legacy-scout-host>` etc. below.
 
 ## Preferred path (used 2026-10-18)
 
@@ -11,9 +11,9 @@ Cloudflare allows **multiple `custom_domain` routes on one Worker**. Add them in
 ```jsonc
 "routes": [
   { "pattern": "neocortex.ittisafur.com", "custom_domain": true },
-  { "pattern": "neocortex.ittisafur.com", "custom_domain": true },
-  { "pattern": "neocortex.ittisafur.com", "custom_domain": true },
-  { "pattern": "neocortex.ittisafur.com", "custom_domain": true }
+  { "pattern": "<legacy-scout-host>", "custom_domain": true },
+  { "pattern": "<legacy-atlas-host>", "custom_domain": true },
+  { "pattern": "<legacy-salesagent-host>", "custom_domain": true }
 ]
 ```
 
@@ -28,18 +28,18 @@ Expected deploy output includes:
 
 ```
 neocortex.ittisafur.com (custom domain)
-neocortex.ittisafur.com (custom domain)
-neocortex.ittisafur.com (custom domain)
-neocortex.ittisafur.com (custom domain)
+<legacy-scout-host> (custom domain)
+<legacy-atlas-host> (custom domain)
+<legacy-salesagent-host> (custom domain)
 ```
 
 ### 3. Verify
 
 ```bash
 curl -sS https://neocortex.ittisafur.com/api/health
-curl -sS https://neocortex.ittisafur.com/api/health
-curl -sS https://neocortex.ittisafur.com/api/health
-curl -sS https://neocortex.ittisafur.com/api/health
+curl -sS https://<legacy-scout-host>/api/health
+curl -sS https://<legacy-atlas-host>/api/health
+curl -sS https://<legacy-salesagent-host>/api/health
 ```
 
 Each body must include `"service": "neocortex"`.
@@ -51,9 +51,9 @@ Wrangler 4.x no longer has `wrangler routes list` / `wrangler domains list`. Use
 ### Dashboard
 
 1. Cloudflare Dashboard → **Workers & Pages** → select the **old** Worker
-   (`scout-legacy`, atlas worker, salesagent / voice worker — names as deployed).
+   (legacy Scout/Atlas apps, salesagent / voice worker — names as deployed).
 2. **Settings** → **Domains & Routes** (or **Triggers**).
-3. Remove the custom domain (`neocortex.ittisafur.com`, etc.).
+3. Remove the custom domain (`<legacy-scout-host>`, etc.).
 4. Re-run `uv run pywrangler deploy` from neocortex.
 
 Do **not** delete the old Workers or their D1s in this step.
@@ -81,14 +81,14 @@ Exact DELETE path is under Workers Domains (`DELETE .../workers/domains/{domain_
 
 Only if custom domains cannot be moved:
 
-1. Attach a **Worker route** (not custom domain), e.g. `neocortex.ittisafur.com/*` → `neocortex`, zone `ittisafur.com`.
-2. Or add a **Redirect Rule** / Bulk Redirect: `neocortex.ittisafur.com` → `https://neocortex.ittisafur.com` (301/302).
+1. Attach a **Worker route** (not custom domain), e.g. `<legacy-scout-host>/*` → `neocortex`, on the legacy zone.
+2. Or add a **Redirect Rule** / Bulk Redirect: `<legacy-scout-host>` → `https://neocortex.ittisafur.com` (301/302).
 
 Custom domains were preferred and worked without this fallback.
 
 ## Rollback
 
-1. Remove the three patterns from `wrangler.jsonc` `routes` (keep cortex).
+1. Remove the three legacy patterns from `wrangler.jsonc` `routes` (keep `neocortex.ittisafur.com`).
 2. `uv run pywrangler deploy`.
 3. Re-attach custom domains on the old Workers via their wrangler configs / dashboard.
 
@@ -96,4 +96,4 @@ Custom domains were preferred and worked without this fallback.
 
 - Deleting old Workers
 - Deleting legacy D1 databases
-- Changing `neocortex.ittisafur.com` binding
+- Changing the `neocortex.ittisafur.com` binding

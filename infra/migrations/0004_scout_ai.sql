@@ -1,5 +1,5 @@
 -- Scout Phase 2b: analysis, enrichment, dossiers.
--- Ported from scout-legacy (apps/api/src/db/schema.ts) with the same
+-- Ported from the legacy Scout app (apps/api/src/db/schema.ts) with the same
 -- conventions as 0003_scout.sql: no workspace_id, never-NULL columns.
 -- outreach_handoffs is deferred to Phase 3 (voice handoff becomes a
 -- direct call_tasks insert, not an HTTP/webhook handoff table).

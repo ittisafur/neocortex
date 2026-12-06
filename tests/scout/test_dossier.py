@@ -48,7 +48,7 @@ async def test_dossier_uses_icp_fk_and_persists(monkeypatch):
     )
     db = D1(env.DB)
 
-    profile = await ProfilesRepo(db).create(name="Neocortex")
+    profile = await ProfilesRepo(db).create(name="Ittisafur Consulting")
     icp = await IcpsRepo(db).create(
         profile_id=profile["id"],
         title="ICP",

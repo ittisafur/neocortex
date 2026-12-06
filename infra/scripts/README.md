@@ -8,9 +8,9 @@ Migrate Scout, Atlas, and Sales-Agent voice data into neocortex `neocortex-db`.
 
 | App | `database_name` | Dump file | Notes |
 |---|---|---|---|
-| Scout | `scout-legacy-db` | `dumps/scout.sql` | Primary import (~2.5MB) |
-| Atlas | `atlas-legacy-db` | `dumps/atlas.sql` | profiles / docs / chunks / icps |
-| Sales Agent | `legacy-voice` | `dumps/voice.sql` | Voice tables only — **not** `legacy-voice-db` (CMS) |
+| Scout | legacy Scout app D1 (`$SCOUT_DB`) | `dumps/scout.sql` | Primary import (~2.5MB) |
+| Atlas | legacy Atlas app D1 (`$ATLAS_DB`) | `dumps/atlas.sql` | profiles / docs / chunks / icps |
+| Sales Agent | legacy voice app D1 (`$VOICE_DB`) | `dumps/voice.sql` | Voice tables only — **not** the legacy voice app's CMS DB |
 | Neocortex (target) | `neocortex-db` | `dumps/neocortex-before.sql` | Snapshot only — do not wipe yet |
 
 ## Prerequisites
@@ -22,15 +22,16 @@ Migrate Scout, Atlas, and Sales-Agent voice data into neocortex `neocortex-db`.
 ## Export
 
 ```bash
-bash infra/scripts/export_sources.sh
+SCOUT_DB=<legacy Scout D1> ATLAS_DB=<legacy Atlas D1> VOICE_DB=<legacy voice app D1> \
+  bash infra/scripts/export_sources.sh
 ```
 
 Equivalent manual commands:
 
 ```bash
-npx wrangler d1 export scout-legacy-db --remote --output=infra/scripts/dumps/scout.sql
-npx wrangler d1 export atlas-legacy-db --remote --output=infra/scripts/dumps/atlas.sql
-npx wrangler d1 export legacy-voice --remote --output=infra/scripts/dumps/voice.sql
+npx wrangler d1 export "$SCOUT_DB" --remote --output=infra/scripts/dumps/scout.sql
+npx wrangler d1 export "$ATLAS_DB" --remote --output=infra/scripts/dumps/atlas.sql
+npx wrangler d1 export "$VOICE_DB" --remote --output=infra/scripts/dumps/voice.sql
 npx wrangler d1 export neocortex-db --remote --output=infra/scripts/dumps/neocortex-before.sql
 ```
 
@@ -48,9 +49,9 @@ npx wrangler d1 execute <database_name> --remote --json --command="SELECT ..."
 {
   "generated_at": "ISO-8601",
   "sources": {
-    "scout-legacy-db": { "tables": { "campaigns": 0 } },
-    "atlas-legacy-db": { "tables": { "company_profiles": 0 } },
-    "legacy-voice": { "tables": { "call_tasks": 0 } },
+    "<legacy-scout-db>": { "tables": { "campaigns": 0 } },
+    "<legacy-atlas-db>": { "tables": { "company_profiles": 0 } },
+    "<legacy-voice-db>": { "tables": { "call_tasks": 0 } },
     "neocortex-db": { "tables": { "company_profiles": 0 } }
   },
   "notes": []
@@ -63,8 +64,8 @@ npx wrangler d1 execute <database_name> --remote --json --command="SELECT ..."
 2. **No `workspace_id` in neo Scout** — drop / ignore Scout source `workspace_id` columns when present.
 3. **Auth is separate** — do **not** migrate Better Auth `users` / `sessions` from sales-agent. Neo owns its own auth tables (`0001_init.sql`).
 4. **Atlas owns company knowledge** — if sales-agent `company_profiles` / `knowledge_*` row counts are `0`, skip them; Atlas is the source of truth.
-5. **Voice only from `legacy-voice`** — tables such as `call_tasks`, `call_logs`, `appointments`, `recordings`, `inbound_texts`, `latency_metrics`, `runtime_settings`, `prompt_templates`, `error_logs`.
-6. **Do not import `legacy-voice-db`** — CMS database, unrelated to neocortex.
+5. **Voice only from the legacy voice app DB** — tables such as `call_tasks`, `call_logs`, `appointments`, `recordings`, `inbound_texts`, `latency_metrics`, `runtime_settings`, `prompt_templates`, `error_logs`.
+6. **Do not import the legacy voice app's CMS DB** — unrelated to neocortex.
 
 ## What not to do yet
 
@@ -79,8 +80,8 @@ After `inventory.json` and dumps exist, the transform agent should generate impo
 1. Reads `infra/scripts/dumps/{scout,atlas,voice}.sql`
 2. Coerces NULLs → never-NULL defaults
 3. Strips Scout `workspace_id` / skips `workspaces`
-4. Skips Better Auth (`user`/`session`/`account`/`verification`) from Scout + legacy-voice — neo `users`/`sessions` stay as-is
-5. Skips legacy-voice `company_profiles` / `knowledge_*` when counts are 0 (Atlas owns those)
+4. Skips Better Auth (`user`/`session`/`account`/`verification`) from Scout + the legacy voice app — neo `users`/`sessions` stay as-is
+5. Skips legacy voice app `company_profiles` / `knowledge_*` when counts are 0 (Atlas owns those)
 6. Writes a **new** file under `infra/scripts/dumps/` (e.g. `import-ready.sql`) — still **not** applied to remote until Phase 5 import is approved
 
 **Exact next command** (transform agent entrypoint — read inventory + dumps, do not import):

@@ -90,7 +90,7 @@ async def _run_openrouter(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
         "HTTP-Referer": "https://neocortex.ittisafur.com",
-        "X-Title": "neocortex",
+        "X-Title": "Neocortex",
     }
     res = await fetch(
         _OPENROUTER_URL,

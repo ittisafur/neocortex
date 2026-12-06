@@ -1,6 +1,6 @@
 """Scout vertical: lead discovery, website research, and transparent scoring.
 
-Ported from `scout-legacy` (`apps/api/src/{lib,services,providers/discovery}`
+Ported from the legacy Scout app (`apps/api/src/{lib,services,providers/discovery}`
 in the TypeScript `lead-gen` monorepo) — logic only, not syntax, adapted to
 this repo's conventions. See each module's docstring for its specific TS
 source file and any deliberate deviations (this repo never stores `None` as

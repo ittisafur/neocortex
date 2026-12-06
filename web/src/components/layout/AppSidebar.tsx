@@ -28,7 +28,7 @@ export function AppSidebar({ user, onLogout, loggingOut }: AppSidebarProps) {
             Neocortex
           </p>
           <p className="truncate text-[0.65rem] uppercase tracking-[0.12em] text-ink/55">
-            Neocortex
+            GTM for freelancers
           </p>
         </div>
       </div>

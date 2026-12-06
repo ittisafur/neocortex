@@ -5,7 +5,7 @@ set -euo pipefail
 
 BASE_URL="${BASE_URL:-https://neocortex.ittisafur.com}"
 PROFILE_ID="${PROFILE_ID:-prof_13b7210a-abbe-4a4a-8661-d2ad1960d7bb}"
-QUESTION="${QUESTION:-What does Neocortex do?}"
+QUESTION="${QUESTION:-What services do you offer?}"
 COOKIE="${SEARCH_COOKIE:-${COOKIE:-}}"
 
 if [[ -z "$COOKIE" ]]; then

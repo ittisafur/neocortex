@@ -64,10 +64,10 @@ export function LoginPage() {
       <Card className="w-full max-w-md reveal">
         <CardHeader>
           <p className="text-[0.65rem] font-semibold uppercase tracking-[0.14em] text-accent">
-            Neocortex
+            GTM for freelancers
           </p>
           <CardTitle className="text-2xl">Neocortex</CardTitle>
-          <CardDescription>Sign in to the GTM cortex dashboard.</CardDescription>
+          <CardDescription>Sign in to your Neocortex dashboard.</CardDescription>
         </CardHeader>
         <CardContent>
           <form className="space-y-4" onSubmit={onSubmit}>

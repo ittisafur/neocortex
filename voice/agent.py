@@ -38,7 +38,7 @@ from tools import GOODBYE_WATCHDOG_SECONDS, LEAD_HANGUP_MARKERS, BookingAgent
 
 load_dotenv(".env")
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("legacy-voice-agent")
+logger = logging.getLogger("neocortex-agent")
 
 AGENT_NAME = os.getenv("AGENT_NAME", "outbound-caller")
 SOLO_SECONDS = 10
@@ -53,7 +53,7 @@ GOODBYE_MARKERS = (
 SESSION_START_TIMEOUT = 12
 OPENING_SAY_TIMEOUT = 15
 HELLO_TEST_LISTEN_SECONDS = 12
-GCP_JSON_PATH = "/tmp/legacy-voice-gcp.json"
+GCP_JSON_PATH = "/tmp/neocortex-gcp.json"
 
 
 def _metadata_operator_drop(raw: Any) -> bool:

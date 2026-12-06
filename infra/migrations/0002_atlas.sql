@@ -1,5 +1,5 @@
--- Neocortex Atlas vertical: company knowledge + versioned ICPs.
--- Ported from atlas-legacy/migrations/0001_init.sql (the pre-merge Atlas
+-- Atlas vertical: company knowledge + versioned ICPs.
+-- Ported from the legacy Atlas app migrations/0001_init.sql (the pre-merge Atlas
 -- Worker), with one deliberate change: every optional column that was
 -- nullable there is NOT NULL DEFAULT '' / DEFAULT 0 here. D1 bind() cannot
 -- accept Python None under the current workers-py + D1 FFI path (see the

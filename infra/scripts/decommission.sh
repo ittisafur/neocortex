@@ -6,8 +6,8 @@
 # 2. Redeploy each as bare noop WITHOUT queues (clears consumer bindings)
 # 3. Delete main queues, then DLQs
 # 4. Delete Workers
-# 5. Delete D1s (atlas-legacy-db, scout-legacy-db, legacy-voice, legacy-voice-db)
-# 6. Archive GitHub sales-agent + atlas-legacy; GitLab POST /projects/:id/archive
+# 5. Delete D1s (legacy Atlas DB, legacy Scout DB, legacy voice app DB + its CMS DB)
+# 6. Archive the legacy sales-agent + Atlas repos; GitLab POST /projects/:id/archive
 #
 # See .notes/knowledge-base/cutover.md for what was actually deleted.
 set -euo pipefail

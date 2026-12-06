@@ -1,5 +1,5 @@
--- Neocortex Scout vertical: campaign-driven lead discovery + website research.
--- Ported from scout-legacy (apps/api/src/db/schema.ts), with two
+-- Scout vertical: campaign-driven lead discovery + website research.
+-- Ported from the legacy Scout app (apps/api/src/db/schema.ts), with two
 -- deliberate changes vs. the original:
 --   1. No `workspace_id` anywhere. The original Scout was already
 --      single-tenant in practice (WORKSPACE_ID = "ws_default" was a

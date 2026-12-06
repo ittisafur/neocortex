@@ -1,7 +1,7 @@
 [project]
 name = "neocortex"
 version = "0.1.0"
-description = "Neocortex GTM cortex — knowledge, leads, and voice in one Cloudflare Worker"
+description = "Neocortex — a GTM for freelancers: knowledge, leads, and voice in one Cloudflare Worker"
 requires-python = ">=3.12"
 dependencies = []
 

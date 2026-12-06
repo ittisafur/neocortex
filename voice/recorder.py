@@ -10,7 +10,7 @@ from typing import Any, Optional
 
 from api_client import worker_configured, worker_request
 
-logger = logging.getLogger("legacy-voice-recorder")
+logger = logging.getLogger("neocortex-recorder")
 
 
 def _kind_for(identity: str) -> str:

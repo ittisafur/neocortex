@@ -13,7 +13,7 @@ from api_client import worker_configured, worker_request
 from knowledge import NO_COMPANY_INFO
 from prompts import opening_line
 
-logger = logging.getLogger("legacy-voice-tools")
+logger = logging.getLogger("neocortex-tools")
 
 HANGUP_LINE = "I'm hanging up now, thanks."
 BOOK_WATCHDOG_SECONDS = 8.0

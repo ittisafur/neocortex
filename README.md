@@ -1,8 +1,17 @@
-# Neocortex
+# Neocortex — A GTM for Freelancers
 
-Neocortex GTM cortex — company knowledge, lead pipeline, and voice desk in **one** Cloudflare Python Worker.
+Neocortex is a go-to-market workspace for **freelancers and independent consultants**. It puts what you sell, who you sell it to, and how you reach them into **one** Cloudflare Python Worker:
 
-Replaces Scout (`lead-gen`), Atlas (`atlas-legacy`), and the Sales Agent Worker (`sales-agent`). The LiveKit voice agent lives in [`voice/`](voice/) and talks to this Worker over `/internal/*`.
+- **Knowledge** — a company profile for your practice, uploaded documents (chunked, embedded, searchable), and versioned ICPs (Ideal Customer Profiles) generated from your own material.
+- **Leads** — campaign-driven discovery of local/B2B prospects, website research with transparent deterministic scores, AI analysis of pain points and opportunities, contact enrichment, and lead dossiers, plus an autopilot workflow that keeps the pipeline moving.
+- **Voice** — an outbound voice desk (LiveKit agent in [`voice/`](voice/)) that qualifies leads and books appointments using your profile's facts, in English or Bangla.
+- **Insights** — funnel, segment, and digest views across campaigns and calls.
+
+Built and maintained by [Ittisafur](https://ittisafur.com), independent contractor.
+
+**URL:** `https://neocortex.ittisafur.com` (fallback: `https://neocortex.ittiworker.workers.dev`).
+
+The seller identity used in prompts (business name, services, tone, facts) comes from the company profile you create in the Knowledge section, so the same deploy works for any freelancer's practice.
 
 ## Stack
 
@@ -11,15 +20,15 @@ Replaces Scout (`lead-gen`), Atlas (`atlas-legacy`), and the Sales Agent Worker 
 | API | Bare `workers.WorkerEntrypoint` + a custom dispatch convention (see below) — **not** ASGI/FastAPI |
 | Jobs | Cloudflare Workflows (Python) |
 | DB | Cloudflare D1 (`neocortex-db`) |
-| Cache | KV (`scout-legacy-cache`) |
-| Files | R2 (`neocortex-knowledge`) |
+| Cache | KV (`CACHE` binding) |
+| Files | R2 (`neocortex-knowledge`, `neocortex-recordings`) |
 | Vectors | Vectorize (`neocortex-index`, 1024-d cosine) |
 | AI | OpenRouter (chat) + Workers AI (embeddings / fallback) |
 | Observability | Workers Logs + Traces at 100% sample (`observability.traces.enabled`) |
-| SPA | React 19 + Vite + Tailwind (Phase 4 dashboard in `web/`) |
+| SPA | React 19 + Vite + Tailwind dashboard in `web/` |
 | Voice | LiveKit Cloud agent in `voice/` (`WORKER_URL` → this Worker) |
 
-Production: `https://neocortex.ittisafur.com` — also reachable at `https://neocortex.ittiworker.workers.dev` (same single Worker; CI/smoke always target the `workers.dev` URL, since the custom domain inherits the `ittisafur.com` zone's bot/WAF settings and managed-challenges datacenter IPs like GitHub Actions runners).
+Production: `https://neocortex.ittisafur.com` — also reachable at `https://neocortex.ittiworker.workers.dev` (same single Worker). CI/smoke always target the `workers.dev` URL, because the custom domain inherits its zone's bot/WAF settings, which can managed-challenge datacenter IPs such as GitHub Actions runners.
 
 ### Why not FastAPI/ASGI?
 
@@ -66,11 +75,13 @@ dependencies into `python_modules/`, and the Worker will fail to import.
 
 ```bash
 uv run pywrangler d1 migrations apply neocortex-db --remote
-uv run pywrangler deploy --env production
+uv run pywrangler deploy
 ```
 
+There is a single Worker (`neocortex`) and no wrangler environments, so do not pass `--env`.
+
 GitHub Actions on `main` runs the same path (`.github/workflows/deploy.yml`:
-verify → deploy → smoke). Repo secrets required: `CLOUDFLARE_API_TOKEN`,
+brand guard + verify → deploy → smoke). Repo secrets required: `CLOUDFLARE_API_TOKEN`,
 `CLOUDFLARE_ACCOUNT_ID`, `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD`.
 
 ## Phase status
@@ -94,6 +105,7 @@ verify → deploy → smoke). Repo secrets required: `CLOUDFLARE_API_TOKEN`,
 
 ```bash
 uv run pytest -v
+bash scripts/check_brand.sh   # fails if legacy brand names appear in tracked files
 ```
 
 End-to-end smoke test against a live deploy (requires `SEED_ADMIN_EMAIL`/

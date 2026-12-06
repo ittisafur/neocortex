@@ -14,7 +14,7 @@ export function HomePage() {
           Neocortex
         </h1>
         <p className="mt-2 max-w-xl text-sm text-ink/55">
-          Neocortex GTM cortex — knowledge, leads, voice, and insights in one place.
+          Neocortex — a GTM for freelancers: knowledge, leads, voice, and insights in one place.
         </p>
       </header>
 

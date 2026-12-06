@@ -1,4 +1,4 @@
--- Neocortex Voice vertical: Sales Agent control-plane tables for call
+-- Voice vertical: Sales Agent control-plane tables for call
 -- dispatch, bookings, recordings, and agent runtime config.
 -- Ported from sales-agent/src/db/schema.ts plus the lazily-created
 -- `call_tasks` DDL in sales-agent/src/call-tasks.ts, with two deliberate

@@ -1,4 +1,4 @@
--- Tiny synthetic sales-agent / legacy-voice dump for transform unit tests.
+-- Tiny synthetic sales-agent (legacy voice app) dump for transform unit tests.
 INSERT INTO runtime_settings (key, value) VALUES
   ('outbound_enabled', 'true');
 

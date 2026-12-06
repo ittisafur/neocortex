@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Brand guard (no legacy names in tracked files)
+        run: bash scripts/check_brand.sh
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
@@ -75,9 +77,9 @@ jobs:
       - name: Production smoke
         env:
           # Not https://neocortex.ittisafur.com: that custom domain inherits
-          # the ittisafur.com zone's security_level (medium), which
-          # managed-challenges GitHub Actions runner IPs (datacenter traffic)
-          # with a 403 "Just a moment..." page -- confirmed live. The
+          # the ittisafur.com zone's security_level / bot settings, which can
+          # managed-challenge GitHub Actions runner IPs (datacenter traffic)
+          # with a 403 "Just a moment..." page. The
           # workers.dev subdomain bypasses the zone's WAF/bot heuristics
           # entirely and is what CI should always test against. Browsers
           # hitting neocortex.ittisafur.com are unaffected.

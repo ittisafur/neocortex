@@ -46,7 +46,7 @@ class DocumentsRepo:
 
         Id is prefixed `doc_` (not specified in the phase-1 spec, which only
         pins down the `prof_`/`icp_` prefixes explicitly) to match this
-        table's id shape in the original `atlas-legacy` TypeScript Worker
+        table's id shape in the original Atlas TypeScript Worker (legacy Atlas app)
         (`newId("doc")` in `documents.ts`) and keep ids visually
         self-describing across the whole `company knowledge` vertical.
         """

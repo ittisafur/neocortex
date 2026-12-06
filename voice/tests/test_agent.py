@@ -36,12 +36,12 @@ class PromptTests(unittest.TestCase):
 
         text = build_prompt(
             lead_name="Samira",
-            business_name="Legacy Voice",
+            business_name="Acme Studio",
             service_type="tax review",
             phone_number="+15551234567",
         )
         self.assertIn("Samira", text)
-        self.assertIn("Legacy Voice", text)
+        self.assertIn("Acme Studio", text)
         self.assertIn("tax review", text)
         self.assertIn("Jake", text)
         self.assertNotIn("Priya", text)
@@ -81,7 +81,7 @@ class PromptTests(unittest.TestCase):
 
         text = build_prompt(
             lead_name="Rahim",
-            business_name="Legacy Voice",
+            business_name="Acme Studio",
             service_type="tax review",
             phone_number="+8801790919955",
             language="bn-IN",
@@ -97,9 +97,9 @@ class PromptTests(unittest.TestCase):
         self.assertNotIn("Eastern, Central, Pacific", text)
         self.assertNotIn("Silence ~5s", text)
         self.assertEqual(spoken_phone("+8801790919955"), "880 17 9091 9955")
-        bn = opening_line("Jake", "Legacy Voice", "demo consult", "bn-IN")
+        bn = opening_line("Jake", "Acme Studio", "demo consult", "bn-IN")
         self.assertIn("Assalamu alaikum", bn)
-        self.assertIn("Legacy Voice theke", bn)
+        self.assertIn("Acme Studio theke", bn)
         self.assertIn("Ek minit time ache?", bn)
         self.assertNotIn("Got a minute?", bn)
 
@@ -240,9 +240,9 @@ class BookingFallbackTests(unittest.IsolatedAsyncioTestCase):
             self.skipTest("livekit-agents is not installed")
         from tools import opening_line
 
-        text = opening_line("Jake", "Legacy Voice", "demo consult")
+        text = opening_line("Jake", "Acme Studio", "demo consult")
         self.assertIn("Jake", text)
-        self.assertIn("Legacy Voice", text)
+        self.assertIn("Acme Studio", text)
         self.assertIn("demo consult", text)
         self.assertIn("calling about", text)
         self.assertIn("Got a minute?", text)

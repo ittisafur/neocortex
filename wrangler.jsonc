@@ -12,25 +12,13 @@
     {
       "pattern": "neocortex.ittisafur.com",
       "custom_domain": true
-    },
-    {
-      "pattern": "neocortex.ittisafur.com",
-      "custom_domain": true
-    },
-    {
-      "pattern": "neocortex.ittisafur.com",
-      "custom_domain": true
-    },
-    {
-      "pattern": "neocortex.ittisafur.com",
-      "custom_domain": true
     }
   ],
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "neocortex-db",
-      "database_id": "75d86fa1-41eb-488e-866c-8c8938a24a94",
+      "database_id": "__NEOCORTEX_DB_ID__",
       "migrations_dir": "infra/migrations"
     }
   ],
@@ -64,7 +52,7 @@
     "VAD_SILENCE_MS": "400",
     "VAD_END_SENSITIVITY": "HIGH",
     "VAD_PREFIX_PADDING_MS": "200",
-    "RESEND_FROM": "Neocortex Sales <sales-agent@ittisafur.com>"
+    "RESEND_FROM": "Neocortex <sales-agent@ittisafur.com>"
   },
   "vectorize": [
     {

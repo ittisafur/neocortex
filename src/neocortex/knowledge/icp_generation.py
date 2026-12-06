@@ -20,8 +20,8 @@ from neocortex.db.repos.profiles import ProfilesRepo
 from neocortex.knowledge.search import NO_COMPANY_INFO, search_knowledge
 from neocortex.llm.complete import chat_complete
 
-# Verbatim port of `SYSTEM` in icp.ts.
-SYSTEM = """You are Neocortex Atlas, an ICP (Ideal Customer Profile) architect.
+# Port of `SYSTEM` in icp.ts (identity line rebranded).
+SYSTEM = """You are Neocortex's ICP architect: you design Ideal Customer Profiles (ICPs).
 Given a company knowledge base and a short operator prompt, produce a structured ICP JSON.
 Be specific and actionable for local/B2B outbound (discovery campaigns + voice/email outreach).
 Return ONLY valid JSON matching this shape:
