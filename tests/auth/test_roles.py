@@ -17,7 +17,9 @@ from neocortex.auth.roles import (
     is_adminish,
     is_demo,
     is_demo_expired,
+    is_reserved_superadmin_email,
     is_superadmin,
+    normalize_email,
 )
 
 
@@ -38,11 +40,22 @@ def test_is_demo_and_adminish():
     assert is_adminish(ROLE_DEMO) is False
 
 
-def test_is_superadmin_role_and_email():
-    assert is_superadmin(SUPERADMIN_EMAIL, ROLE_OPERATOR) is True
-    assert is_superadmin("other@x.com", ROLE_SUPERADMIN) is True
-    assert is_superadmin("other@x.com", ROLE_ADMIN) is False
-    assert is_superadmin("other@x.com", ROLE_OPERATOR) is False
+def test_is_superadmin_is_role_only():
+    assert is_superadmin(ROLE_SUPERADMIN) is True
+    assert is_superadmin(ROLE_ADMIN) is False
+    assert is_superadmin(ROLE_OPERATOR) is False
+    assert is_superadmin(None) is False
+
+
+def test_normalize_email():
+    assert normalize_email("  Foo@Example.COM ") == "foo@example.com"
+    assert normalize_email(None) == ""
+
+
+def test_reserved_superadmin_email_any_case():
+    assert is_reserved_superadmin_email(SUPERADMIN_EMAIL) is True
+    assert is_reserved_superadmin_email(f"  {SUPERADMIN_EMAIL.upper()} ") is True
+    assert is_reserved_superadmin_email("other@x.com") is False
 
 
 def test_demo_expires_at_iso_adds_90_days():

@@ -137,7 +137,7 @@ async def test_campaign_get_forbidden_for_other_user():
 async def test_superadmin_sees_all_campaigns():
     env = _FakeEnv()
     token = await _session_cookie(
-        env, user_id="sa1", email=SUPERADMIN_EMAIL, role="admin"
+        env, user_id="sa1", email="owner@example.com", role="superadmin"
     )
     camps = CampaignsRepo(FakeD1(env.DB._conn))
     await camps.create(
@@ -243,3 +243,45 @@ async def test_business_list_scoped_via_campaign_owner():
         "GET",
     )
     assert resp_b.status == 404
+
+
+@pytest.mark.asyncio
+async def test_reserved_email_without_superadmin_role_is_scoped():
+    """Regression: a look-alike of SUPERADMIN_EMAIL created before email
+    normalization (mixed case, stored verbatim) used to be unrestricted via the
+    email match. Authorization now reads the stored role only."""
+    env = _FakeEnv()
+    conn = env.DB._conn
+    conn.execute(
+        "INSERT INTO users (id, email, name, password_hash, role, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            "evil",
+            SUPERADMIN_EMAIL.upper(),
+            "Evil",
+            hash_password("x"),
+            "admin",
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:00+00:00",
+        ),
+    )
+    conn.commit()
+    await SessionsRepo(D1(env.DB)).create(
+        user_id="evil", token="sess-evil", expires_at=new_expiry()
+    )
+    camps = CampaignsRepo(FakeD1(conn))
+    await camps.create(
+        name="Someone else's",
+        industry="plumbing",
+        geography={"country": "US"},
+        filters={},
+        created_by_user_id="user_a",
+    )
+    resp = await handle(
+        _FakeRequest(headers={"cookie": "session=sess-evil"}),
+        env,
+        "/api/campaigns",
+        "GET",
+    )
+    assert resp.status == 200
+    assert json.loads(resp.body)["campaigns"] == []

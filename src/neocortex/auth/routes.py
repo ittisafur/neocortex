@@ -29,9 +29,12 @@ from .roles import (
     ALL_ROLES,
     ROLE_DEMO,
     ROLE_OPERATOR,
+    ROLE_ADMIN,
     ROLE_SUPERADMIN,
     demo_expires_at_iso,
     is_demo_expired,
+    is_reserved_superadmin_email,
+    normalize_email,
 )
 from .sessions import SESSION_MAX_AGE_SECONDS, generate_token, is_expired, new_expiry
 
@@ -119,8 +122,13 @@ async def _handle_seed(request: Any, env: Any) -> Response:
         return _json_response({"ok": False, "error": "unauthorized"}, status=401)
 
     users = UsersRepo(D1(env.DB))
-    email = getattr(env, "SEED_ADMIN_EMAIL", None) or _DEFAULT_SEED_EMAIL
+    email = normalize_email(getattr(env, "SEED_ADMIN_EMAIL", None) or _DEFAULT_SEED_EMAIL)
     pw_hash = hash_password(password)
+    # The one place the reserved address maps to a role: this endpoint is
+    # authenticated by the operator-held SEED_ADMIN_PASSWORD, so the
+    # configured SEED_ADMIN_EMAIL is trusted. Everywhere else authorization
+    # reads the stored role (see roles.is_superadmin).
+    role = ROLE_SUPERADMIN if is_reserved_superadmin_email(email) else ROLE_ADMIN
 
     existing = await users.get_by_email(email)
     if existing is None:
@@ -128,9 +136,12 @@ async def _handle_seed(request: Any, env: Any) -> Response:
             email=email,
             name="Admin",
             password_hash=pw_hash,
-            role="admin",
+            role=role,
         )
         return _json_response({"ok": True, "seeded": True})
+
+    if role == ROLE_SUPERADMIN and existing.get("role") != ROLE_SUPERADMIN:
+        await users.set_role(existing["id"], ROLE_SUPERADMIN)
 
     # Keep smoke/login aligned when SEED_ADMIN_PASSWORD is rotated remotely.
     await users.set_password_hash(existing["id"], pw_hash)
@@ -143,7 +154,8 @@ async def _handle_login(request: Any, env: Any) -> Response:
     except (ValueError, TypeError):
         return _json_response({"ok": False, "error": "invalid json body"}, status=400)
 
-    email = (body or {}).get("email")
+    raw_email = (body or {}).get("email")
+    email = normalize_email(raw_email) if isinstance(raw_email, str) else ""
     password = (body or {}).get("password")
     if not email or not password:
         return _json_response({"ok": False, "error": "email and password required"}, status=400)
@@ -237,12 +249,13 @@ async def _handle_create_user(
         return _json_response({"ok": False, "error": "invalid json body"}, status=400)
 
     body = body or {}
-    email = body.get("email")
+    raw_email = body.get("email")
+    email = normalize_email(raw_email) if isinstance(raw_email, str) else ""
     password = body.get("password")
     name = body.get("name") or ""
     role = force_role or body.get("role") or ROLE_OPERATOR
 
-    if not email or not isinstance(email, str):
+    if not email:
         return _json_response({"ok": False, "error": "email required"}, status=400)
     if not password or not isinstance(password, str):
         return _json_response({"ok": False, "error": "password required"}, status=400)
@@ -250,7 +263,12 @@ async def _handle_create_user(
         return _json_response({"ok": False, "error": "name must be a string"}, status=400)
     if role not in ALL_ROLES:
         return _json_response({"ok": False, "error": "invalid role"}, status=400)
-    if role == ROLE_SUPERADMIN and admin.get("role") != ROLE_SUPERADMIN:
+    caller_is_superadmin = admin.get("role") == ROLE_SUPERADMIN
+    # Only a superadmin may mint a superadmin, or claim the reserved owner
+    # address (in any letter case) — even with a lesser role.
+    if not caller_is_superadmin and (
+        role == ROLE_SUPERADMIN or is_reserved_superadmin_email(email)
+    ):
         return _json_response({"ok": False, "error": "forbidden"}, status=403)
 
     users = UsersRepo(D1(env.DB))

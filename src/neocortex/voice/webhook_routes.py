@@ -83,9 +83,7 @@ async def _handle_notify(request: Any, env: Any) -> Response:
     user = await _desk_user(request, env)
     if not user:
         return _fail("unauthorized", 401)
-    email = user.get("email") or ""
-    role = user.get("role") or ""
-    if not is_superadmin(email, role):
+    if not is_superadmin(user.get("role")):
         return _fail("forbidden", 403)
 
     body = await _read_json(request)

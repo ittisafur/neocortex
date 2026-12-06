@@ -57,10 +57,9 @@ class _Env:
 
 
 def test_is_superadmin():
-    assert is_superadmin(SUPERADMIN_EMAIL, "operator")
-    assert is_superadmin("other@x.com", "superadmin")
-    assert not is_superadmin("other@x.com", "admin")
-    assert not is_superadmin("other@x.com", "operator")
+    assert is_superadmin("superadmin")
+    assert not is_superadmin("admin")
+    assert not is_superadmin("operator")
 
 
 @pytest.mark.asyncio

@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from neocortex.auth.password import hash_password
+from neocortex.auth.roles import SUPERADMIN_EMAIL
 from neocortex.auth.routes import handle
 from neocortex.auth.sessions import new_expiry
 from neocortex.db.d1 import D1
@@ -277,3 +278,151 @@ async def test_demo_users_alias_creates_demo_role():
     body = json.loads(resp.body)
     assert body["user"]["role"] == "demo"
     assert body["user"]["expires_at"] != ""
+
+
+async def _create_user_as(
+    env: FakeEnv, token: str, body: dict[str, Any], path: str = "/api/auth/users"
+):
+    return await handle(
+        FakeRequest(headers=_session_headers(token), body=body),
+        env,
+        path,
+        "POST",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "email",
+    [
+        SUPERADMIN_EMAIL,
+        SUPERADMIN_EMAIL.upper(),
+        SUPERADMIN_EMAIL.capitalize(),
+        f"  {SUPERADMIN_EMAIL.title()}  ",
+    ],
+)
+@pytest.mark.parametrize("role", ["operator", "admin", "demo"])
+async def test_admin_cannot_claim_reserved_superadmin_email(email, role):
+    """Regression: an admin could create `ME@...` (any case) and the email
+    match in is_superadmin would make that account a superadmin."""
+    env = FakeEnv()
+    token = await _seed_admin(env, role="admin")
+    resp = await _create_user_as(
+        env, token, {"email": email, "name": "x", "password": "pw", "role": role}
+    )
+    assert resp.status == 403
+    assert await UsersRepo(D1(env.DB)).get_by_email(SUPERADMIN_EMAIL) is None
+    assert await UsersRepo(D1(env.DB)).count() == 1
+
+
+@pytest.mark.asyncio
+async def test_admin_cannot_claim_reserved_email_via_demo_alias():
+    env = FakeEnv()
+    token = await _seed_admin(env, role="admin")
+    resp = await _create_user_as(
+        env,
+        token,
+        {"email": SUPERADMIN_EMAIL.upper(), "name": "x", "password": "pw"},
+        path="/api/auth/demo-users",
+    )
+    assert resp.status == 403
+
+
+@pytest.mark.asyncio
+async def test_superadmin_can_create_reserved_email_and_superadmins():
+    env = FakeEnv()
+    token = await _seed_admin(env, role="superadmin")
+    resp = await _create_user_as(
+        env,
+        token,
+        {"email": SUPERADMIN_EMAIL.upper(), "password": "pw", "role": "superadmin"},
+    )
+    assert resp.status == 201
+    user = json.loads(resp.body)["user"]
+    assert user["email"] == SUPERADMIN_EMAIL
+    assert user["role"] == "superadmin"
+
+
+@pytest.mark.asyncio
+async def test_create_user_normalizes_email_and_rejects_case_duplicates():
+    env = FakeEnv()
+    token = await _seed_admin(env)
+    resp = await _create_user_as(
+        env, token, {"email": "  New.User@Example.COM ", "password": "pw"}
+    )
+    assert resp.status == 201
+    assert json.loads(resp.body)["user"]["email"] == "new.user@example.com"
+
+    dup = await _create_user_as(
+        env, token, {"email": "NEW.USER@example.com", "password": "pw"}
+    )
+    assert dup.status == 409
+
+    # Seeded admin is admin@example.com; a case variant is the same account.
+    dup_admin = await _create_user_as(
+        env, token, {"email": "Admin@Example.com", "password": "pw"}
+    )
+    assert dup_admin.status == 409
+
+
+@pytest.mark.asyncio
+async def test_create_user_rejects_blank_email():
+    env = FakeEnv()
+    token = await _seed_admin(env)
+    resp = await _create_user_as(env, token, {"email": "   ", "password": "pw"})
+    assert resp.status == 400
+
+
+@pytest.mark.asyncio
+async def test_login_is_case_insensitive_on_email():
+    env = FakeEnv()
+    await _seed_admin(env, email="admin@example.com", password="admin-pass")
+    resp = await handle(
+        FakeRequest(body={"email": "  ADMIN@Example.com ", "password": "admin-pass"}),
+        env,
+        "/api/auth/login",
+        "POST",
+    )
+    assert resp.status == 200
+    assert json.loads(resp.body)["user"]["email"] == "admin@example.com"
+
+
+@pytest.mark.asyncio
+async def test_get_by_email_matches_legacy_mixed_case_rows():
+    env = FakeEnv()
+    conn = env.DB._conn
+    conn.execute(
+        "INSERT INTO users (id, email, name, password_hash, role, created_at, updated_at) "
+        "VALUES ('legacy', 'Legacy@Example.com', '', 'x:y', 'operator', '', '')"
+    )
+    conn.commit()
+    row = await UsersRepo(D1(env.DB)).get_by_email("legacy@example.COM")
+    assert row is not None and row["id"] == "legacy"
+
+
+@pytest.mark.asyncio
+async def test_reserved_email_admin_cannot_mint_superadmin():
+    """An admin-role account holding the reserved address gets no superadmin
+    powers: create-user authorization reads the stored role, not the email."""
+    env = FakeEnv()
+    token = await _seed_admin(env, email=SUPERADMIN_EMAIL, role="admin")
+    resp = await _create_user_as(
+        env, token, {"email": "x@example.com", "password": "pw", "role": "superadmin"}
+    )
+    assert resp.status == 403
+
+
+def test_migration_0008_promotes_only_exact_owner_address():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(_INIT_SQL)
+    conn.executemany(
+        "INSERT INTO users (id, email, name, password_hash, role, created_at, updated_at) "
+        "VALUES (?, ?, '', 'x:y', 'admin', '', '')",
+        [("owner", SUPERADMIN_EMAIL), ("lookalike", SUPERADMIN_EMAIL.upper())],
+    )
+    conn.executescript(
+        (_ROOT / "infra" / "migrations" / "0008_superadmin_role.sql").read_text()
+    )
+    roles = {r["id"]: r["role"] for r in conn.execute("SELECT id, role FROM users")}
+    assert roles == {"owner": "superadmin", "lookalike": "admin"}

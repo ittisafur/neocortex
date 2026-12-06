@@ -29,4 +29,4 @@ async def viewer_scope(request: Any, env: Any) -> tuple[str | None, bool]:
         return None, False
 
     user_id = str(user.get("id") or "") or None
-    return user_id, is_superadmin(user.get("email"), user.get("role"))
+    return user_id, is_superadmin(user.get("role"))

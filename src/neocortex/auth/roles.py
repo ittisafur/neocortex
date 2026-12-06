@@ -15,8 +15,26 @@ ALL_ROLES = frozenset({ROLE_OPERATOR, ROLE_ADMIN, ROLE_SUPERADMIN, ROLE_DEMO})
 DEMO_CAMPAIGN_DAILY_LIMIT = 5
 DEMO_TTL_DAYS = 90
 
-# Hardcoded inbox / ACL bypass (same email as voice desk notify fallback).
+# Owner inbox (voice desk notify fallback) and the one address reserved for
+# the superadmin account. It is NOT an authorization grant on its own: see
+# `is_superadmin` / `is_reserved_superadmin_email`.
 SUPERADMIN_EMAIL = "me@ittisafur.com"
+
+
+def normalize_email(email: str | None) -> str:
+    """Canonical form for storing and looking up user emails (trim + lowercase)."""
+    return str(email or "").strip().lower()
+
+
+def is_reserved_superadmin_email(email: str | None) -> bool:
+    """True when `email` is SUPERADMIN_EMAIL in any case / surrounding whitespace.
+
+    Only used where an email has to be classified *before* a stored role
+    exists or can be trusted: seeding (operator-authenticated via
+    SEED_ADMIN_PASSWORD) and refusing to let non-superadmins create an account
+    with the reserved address. Never use it to authorize a request.
+    """
+    return normalize_email(email) == SUPERADMIN_EMAIL
 
 
 def is_demo(role: str | None) -> bool:
@@ -27,12 +45,17 @@ def is_adminish(role: str | None) -> bool:
     return role in (ROLE_ADMIN, ROLE_SUPERADMIN)
 
 
-def is_superadmin(email: str | None = None, role: str | None = None) -> bool:
-    """True when role is superadmin or email matches SUPERADMIN_EMAIL."""
-    return (
-        role == ROLE_SUPERADMIN
-        or str(email or "").strip().lower() == SUPERADMIN_EMAIL
-    )
+def is_superadmin(role: str | None) -> bool:
+    """Authorization check: True only when the *stored* role is superadmin.
+
+    This used to also return True for any user whose email matched
+    SUPERADMIN_EMAIL case-insensitively. Because emails were not normalized on
+    create, an admin could create `ME@...` (a distinct row) and get superadmin
+    rights through the email match. Authorization now relies on the role
+    column alone; the reserved address is mapped to the role at seed time and
+    by migration 0008.
+    """
+    return role == ROLE_SUPERADMIN
 
 
 def _parse_utc(iso: str) -> datetime | None:

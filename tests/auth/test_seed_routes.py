@@ -181,3 +181,60 @@ async def test_seed_syncs_password_when_admin_exists():
     user = await UsersRepo(D1(env.DB)).get_by_email("admin@neocortex.local")
     assert user is not None
     assert verify_password(env.SEED_ADMIN_PASSWORD, user["password_hash"])
+
+
+@pytest.mark.asyncio
+async def test_seed_normalizes_email_and_maps_reserved_address_to_superadmin():
+    from neocortex.auth.roles import SUPERADMIN_EMAIL
+
+    env = FakeEnv()
+    env.SEED_ADMIN_EMAIL = f"  {SUPERADMIN_EMAIL.upper()} "
+    resp = await handle(
+        FakeRequest(headers={"authorization": f"Bearer {env.SEED_ADMIN_PASSWORD}"}),
+        env,
+        "/api/auth/seed",
+        "POST",
+    )
+    assert resp.status == 200
+    user = await UsersRepo(D1(env.DB)).get_by_email(SUPERADMIN_EMAIL)
+    assert user is not None
+    assert user["email"] == SUPERADMIN_EMAIL
+    assert user["role"] == "superadmin"
+
+
+@pytest.mark.asyncio
+async def test_seed_promotes_existing_reserved_admin_to_superadmin():
+    from neocortex.auth.roles import SUPERADMIN_EMAIL
+
+    env = FakeEnv()
+    env.SEED_ADMIN_EMAIL = SUPERADMIN_EMAIL
+    await UsersRepo(D1(env.DB)).create(
+        email=SUPERADMIN_EMAIL, name="Owner", password_hash="x:y", role="admin"
+    )
+    resp = await handle(
+        FakeRequest(headers={"authorization": f"Bearer {env.SEED_ADMIN_PASSWORD}"}),
+        env,
+        "/api/auth/seed",
+        "POST",
+    )
+    assert resp.status == 200
+    user = await UsersRepo(D1(env.DB)).get_by_email(SUPERADMIN_EMAIL)
+    assert user is not None and user["role"] == "superadmin"
+
+
+@pytest.mark.asyncio
+async def test_seed_matches_existing_admin_case_insensitively():
+    env = FakeEnv()
+    env.SEED_ADMIN_EMAIL = "Admin@Neocortex.Local"
+    await UsersRepo(D1(env.DB)).create(
+        email="admin@neocortex.local", name="Admin", password_hash="x:y", role="admin"
+    )
+    resp = await handle(
+        FakeRequest(headers={"authorization": f"Bearer {env.SEED_ADMIN_PASSWORD}"}),
+        env,
+        "/api/auth/seed",
+        "POST",
+    )
+    assert resp.status == 200
+    assert json.loads(resp.body)["seeded"] is False
+    assert await UsersRepo(D1(env.DB)).count() == 1
