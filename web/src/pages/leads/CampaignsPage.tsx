@@ -17,14 +17,22 @@ import {
 import { api } from "@/lib/api";
 import type { Campaign, Job } from "@/lib/types";
 import { PageHeader } from "@/features/leads/PageHeader";
+import {
+  CityMultiSelect,
+  CountrySelect,
+  StateMultiSelect,
+} from "@/features/location/LocationSelects";
+import { intlCountryName, pruneCities, type CityPick } from "@/features/location/geo";
 
 type CreateForm = {
   name: string;
   description: string;
   industry: string;
+  /** ISO-2 code. */
   country: string;
-  states: string;
-  cities: string;
+  /** GeoNames admin1 names, e.g. "Texas", "Dhaka Division". */
+  states: string[];
+  cities: CityPick[];
   max_results: number;
 };
 
@@ -33,16 +41,16 @@ const emptyForm: CreateForm = {
   description: "",
   industry: "",
   country: "US",
-  states: "",
-  cities: "",
+  states: [],
+  cities: [],
   max_results: 20,
 };
 
-function splitList(raw: string): string[] {
-  return raw
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+function geographyPayload(form: CreateForm) {
+  const cities = [...new Set(form.cities.map((c) => c.name))];
+  const city_states: Record<string, string> = {};
+  for (const c of form.cities) if (c.state) city_states[c.name] = c.state;
+  return { country: form.country, states: form.states, cities, city_states };
 }
 
 function errText(err: unknown, fallback: string): string {
@@ -67,11 +75,7 @@ export function CampaignsPage() {
         name: form.name,
         description: form.description,
         industry: form.industry,
-        geography: {
-          country: form.country,
-          states: splitList(form.states),
-          cities: splitList(form.cities),
-        },
+        geography: geographyPayload(form),
         filters: {
           max_results: form.max_results,
           target_decision_makers: [],
@@ -139,11 +143,16 @@ export function CampaignsPage() {
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="campaign-country">Country</Label>
-          <Input
+          <CountrySelect
             id="campaign-country"
             value={form.country}
-            onChange={(e) => setForm({ ...form, country: e.target.value })}
-            required
+            onChange={(country) =>
+              setForm({
+                ...form,
+                country,
+                ...(country !== form.country ? { states: [], cities: [] } : {}),
+              })
+            }
           />
         </div>
         <div className="space-y-1.5">
@@ -160,21 +169,24 @@ export function CampaignsPage() {
           />
         </div>
         <div className="space-y-1.5">
-          <Label htmlFor="campaign-states">States (comma-separated)</Label>
-          <Input
+          <Label htmlFor="campaign-states">States / regions</Label>
+          <StateMultiSelect
             id="campaign-states"
-            value={form.states}
-            onChange={(e) => setForm({ ...form, states: e.target.value })}
-            placeholder="TX, OK"
+            country={form.country}
+            values={form.states}
+            onChange={(states) =>
+              setForm({ ...form, states, cities: pruneCities(form.cities, states) })
+            }
           />
         </div>
         <div className="space-y-1.5">
-          <Label htmlFor="campaign-cities">Cities (comma-separated)</Label>
-          <Input
+          <Label htmlFor="campaign-cities">Cities</Label>
+          <CityMultiSelect
             id="campaign-cities"
-            value={form.cities}
-            onChange={(e) => setForm({ ...form, cities: e.target.value })}
-            placeholder="Austin, Dallas"
+            country={form.country}
+            states={form.states}
+            values={form.cities}
+            onChange={(cities) => setForm({ ...form, cities })}
           />
         </div>
         <div className="space-y-1.5 md:col-span-2">
@@ -236,7 +248,10 @@ export function CampaignsPage() {
                       </TableCell>
                       <TableCell>{campaign.industry}</TableCell>
                       <TableCell className="text-ink/70">
-                        {cities.join(", ") || states.join(", ") || "—"} · {geo.country || "—"}
+                        {cities.join(", ") || states.join(", ") || "—"} ·{" "}
+                        <span title={geo.country ? intlCountryName(geo.country) : undefined}>
+                          {geo.country || "—"}
+                        </span>
                       </TableCell>
                       <TableCell>
                         <Badge variant="outline">{campaign.status}</Badge>

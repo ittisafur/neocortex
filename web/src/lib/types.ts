@@ -15,6 +15,8 @@ export type CampaignGeography = {
   country?: string;
   states?: string[];
   cities?: string[];
+  /** City name -> state name, when known. */
+  city_states?: Record<string, string>;
 };
 
 export type CampaignFilters = {
