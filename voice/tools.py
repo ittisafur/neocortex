@@ -10,7 +10,7 @@ from typing import Any, Optional
 from livekit import agents
 from livekit.agents import Agent, function_tool
 
-from db import check_slot, get_next_available, insert_appointment, log_call
+from db import check_slot, get_next_available, insert_appointment, log_call, log_error
 from api_client import worker_configured, worker_request
 from knowledge import NO_COMPANY_INFO
 from prompts import opening_line
@@ -27,6 +27,81 @@ LEAD_HANGUP_MARKERS = (
     "you can cut",
     "cut off",
 )
+
+
+FINAL_LOG_TIMEOUT_SECONDS = 15.0
+RECORDING_UPLOAD_TIMEOUT_SECONDS = 20.0
+
+
+async def _warn(msg: str) -> None:
+    logger.warning(msg)
+    try:
+        await log_error("agent", msg, "", "warning")
+    except Exception:
+        pass
+
+
+async def _shielded(coro: Any, timeout: float) -> Any:
+    """Await `coro` so that cancelling the caller does not cancel it.
+
+    The work runs in its own task bounded by `timeout`; if the entrypoint is
+    cancelled mid-await, the task still finishes (or times out) on its own.
+    """
+    task = asyncio.ensure_future(asyncio.wait_for(coro, timeout))
+    return await asyncio.shield(task)
+
+
+async def persist_call_result(
+    agent: Any,
+    *,
+    phone_number: Optional[str],
+    lead_name: Optional[str],
+    outcome: str,
+    reason: str,
+    room: str,
+    call_task_id: str = "",
+    flush: Any = None,
+) -> bool:
+    """Write the final call_logs row, then upload recordings.
+
+    The log goes first: the recording upload can take a minute, and an
+    entrypoint cancellation during it used to leave call_logs stuck on
+    reason=dialing. Both steps are shielded from cancellation and bounded by a
+    timeout. `_logged` is set as soon as the log lands, before the upload.
+    Returns True when this call wrote the log.
+    """
+    wrote = False
+    if agent is not None and not getattr(agent, "_logged", False):
+        duration = int(_time.time() - agent._call_start_time)
+
+        async def _write() -> None:
+            await log_call(
+                phone_number or "unknown",
+                lead_name,
+                outcome,
+                reason,
+                duration,
+                agent.logged_transcript(),
+                room=room,
+                call_task_id=call_task_id,
+            )
+            agent._logged = True
+
+        try:
+            await _shielded(_write(), FINAL_LOG_TIMEOUT_SECONDS)
+            wrote = True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await _warn(f"final call log failed ({outcome}): {exc}")
+    if flush is not None:
+        try:
+            await _shielded(flush(), RECORDING_UPLOAD_TIMEOUT_SECONDS + 5)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await _warn(f"recording flush failed: {exc}")
+    return wrote
 
 
 class BookingAgent(Agent):
@@ -186,6 +261,15 @@ class BookingAgent(Agent):
         except Exception:
             pass
 
+    async def _flush_recorder(self) -> None:
+        try:
+            uploaded = await asyncio.wait_for(
+                self.recorder.flush_and_upload(), timeout=RECORDING_UPLOAD_TIMEOUT_SECONDS
+            )
+            logger.info("uploaded %s recording files", uploaded)
+        except Exception as exc:
+            logger.warning("recorder upload failed: %s", exc)
+
     async def finish_call(self, outcome: str, reason: str = "") -> str:
         """Speak the hangup line once, log the transcript, then leave the room."""
         if self._ending or self._logged:
@@ -195,12 +279,18 @@ class BookingAgent(Agent):
             outcome = "booked"
         await self._speak_goodbye()
         self.append_turn("Jake", HANGUP_LINE)
-        if self.recorder is not None:
-            try:
-                uploaded = await self.recorder.flush_and_upload()
-                logger.info("uploaded %s recording files", uploaded)
-            except Exception as exc:
-                logger.warning("recorder upload failed: %s", exc)
+        # Log first (shielded, time-limited), then upload recordings: the
+        # upload can take a minute and a cancelled job used to lose the log.
+        await persist_call_result(
+            self,
+            phone_number=self.phone_number,
+            lead_name=self.lead_name,
+            outcome=outcome,
+            reason=reason,
+            room=self.room_name,
+            call_task_id=getattr(self, "call_task_id", "") or "",
+            flush=self._flush_recorder if self.recorder is not None else None,
+        )
         if (
             outcome == "booked"
             and self.recorder is not None
@@ -216,21 +306,6 @@ class BookingAgent(Agent):
                     )
             except Exception as exc:
                 logger.warning("en_booking gate failed: %s", exc)
-        duration = int(_time.time() - self._call_start_time)
-        try:
-            await log_call(
-                phone_number=self.phone_number or "unknown",
-                lead_name=self.lead_name,
-                outcome=outcome,
-                reason=reason,
-                duration_seconds=duration,
-                transcript=self.logged_transcript(),
-                room=self.room_name,
-                call_task_id=getattr(self, "call_task_id", "") or "",
-            )
-            self._logged = True
-        except Exception as exc:
-            logger.error("Failed to log call: %s", exc)
         await self._disconnect()
         return "Call ended."
 

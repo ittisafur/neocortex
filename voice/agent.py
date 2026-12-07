@@ -34,7 +34,13 @@ from phone import try_e164
 from prompts import MISSING_PROFILE_FACTS, build_prompt, format_company_facts, opening_line
 from settings import fetch_profile, fetch_prompt_template, fetch_settings
 from recorder import CallRecorder
-from tools import GOODBYE_WATCHDOG_SECONDS, LEAD_HANGUP_MARKERS, BookingAgent
+from tools import (
+    GOODBYE_WATCHDOG_SECONDS,
+    LEAD_HANGUP_MARKERS,
+    RECORDING_UPLOAD_TIMEOUT_SECONDS,
+    BookingAgent,
+    persist_call_result,
+)
 
 load_dotenv(".env")
 logging.basicConfig(level=logging.INFO)
@@ -53,8 +59,6 @@ GOODBYE_MARKERS = (
 SESSION_START_TIMEOUT = 12
 OPENING_SAY_TIMEOUT = 15
 HELLO_TEST_LISTEN_SECONDS = 12
-FINAL_LOG_TIMEOUT_SECONDS = 15.0
-RECORDING_UPLOAD_TIMEOUT_SECONDS = 20.0
 GCP_JSON_PATH = "/tmp/neocortex-gcp.json"
 
 
@@ -115,69 +119,6 @@ async def _log(level: str, msg: str, detail: str = "") -> None:
         await log_error("agent", msg, detail, level)
     except Exception:
         pass
-
-
-async def _shielded(coro: Any, timeout: float) -> Any:
-    """Await `coro` so that cancelling the caller does not cancel it.
-
-    The work runs in its own task bounded by `timeout`; if the entrypoint is
-    cancelled mid-await, the task still finishes (or times out) on its own.
-    """
-    task = asyncio.ensure_future(asyncio.wait_for(coro, timeout))
-    return await asyncio.shield(task)
-
-
-async def persist_call_result(
-    agent: Any,
-    *,
-    phone_number: Optional[str],
-    lead_name: Optional[str],
-    outcome: str,
-    reason: str,
-    room: str,
-    call_task_id: str = "",
-    flush: Any = None,
-) -> bool:
-    """Write the final call_logs row, then upload recordings.
-
-    The log goes first: the recording upload can take a minute, and an
-    entrypoint cancellation during it used to leave call_logs stuck on
-    reason=dialing. Both steps are shielded from cancellation and bounded by a
-    timeout. `_logged` is set as soon as the log lands, before the upload.
-    Returns True when this call wrote the log.
-    """
-    wrote = False
-    if agent is not None and not getattr(agent, "_logged", False):
-        duration = int(time.time() - agent._call_start_time)
-
-        async def _write() -> None:
-            await log_call(
-                phone_number or "unknown",
-                lead_name,
-                outcome,
-                reason,
-                duration,
-                agent.logged_transcript(),
-                room=room,
-                call_task_id=call_task_id,
-            )
-            agent._logged = True
-
-        try:
-            await _shielded(_write(), FINAL_LOG_TIMEOUT_SECONDS)
-            wrote = True
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            await _log("warning", f"final call log failed ({outcome}): {exc}")
-    if flush is not None:
-        try:
-            await _shielded(flush(), RECORDING_UPLOAD_TIMEOUT_SECONDS + 5)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            await _log("warning", f"recording flush failed: {exc}")
-    return wrote
 
 
 def _filter_kwargs(fn, kwargs: dict) -> dict:

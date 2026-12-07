@@ -359,13 +359,13 @@ class PersistCallResultTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         try:
-            import agent as agent_mod
+            import tools as tools_mod
         except ImportError:
             if os.getenv("REQUIRE_LIVEKIT"):
                 raise
             cls.mod = None
         else:
-            cls.mod = agent_mod
+            cls.mod = tools_mod
 
     def setUp(self):
         if not self.mod:
@@ -461,7 +461,7 @@ class PersistCallResultTests(unittest.IsolatedAsyncioTestCase):
         fake = self._fake_agent()
         flush = AsyncMock()
         with patch.object(self.mod, "log_call", new=AsyncMock(side_effect=RuntimeError("worker down"))), patch.object(
-            self.mod, "_log", new=AsyncMock()
+            self.mod, "_warn", new=AsyncMock()
         ):
             wrote = await self.mod.persist_call_result(
                 fake, phone_number="+1", lead_name="", outcome="x", reason="", room="r", flush=flush
@@ -480,7 +480,7 @@ class PersistCallResultTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(self.mod, "log_call", new=hang), patch.object(
             self.mod, "FINAL_LOG_TIMEOUT_SECONDS", 0.05
-        ), patch.object(self.mod, "_log", new=AsyncMock()):
+        ), patch.object(self.mod, "_warn", new=AsyncMock()):
             wrote = await asyncio.wait_for(
                 self.mod.persist_call_result(
                     fake, phone_number="+1", lead_name="", outcome="x", reason="", room="r"
@@ -489,6 +489,58 @@ class PersistCallResultTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertFalse(wrote)
         self.assertFalse(fake._logged)
+
+    async def test_end_call_logs_before_upload(self):
+        # end_call path (finish_call): the log must land before the recording
+        # upload, and a hung upload must not hang the call forever.
+        import asyncio
+
+        BookingAgent = self.mod.BookingAgent
+        events: list[str] = []
+        bot = BookingAgent.__new__(BookingAgent)
+        bot._turns = []
+        bot._logged = False
+        bot._ending = False
+        bot._booked_at = None
+        bot._call_start_time = 0.0
+        bot.phone_number = "+15551234567"
+        bot.lead_name = "Sam"
+        bot.room_name = "call-1"
+        bot.call_task_id = "task-7"
+        bot.language = "en-US"
+
+        class Rec:
+            def merged_transcript(self, live=""):
+                return live
+
+            def jake_voiced(self):
+                return False
+
+            async def flush_and_upload(self):
+                events.append(f"upload logged={bot._logged}")
+                await asyncio.sleep(10)
+                return 0
+
+        bot.recorder = Rec()
+
+        async def fake_log(*args, **kwargs):
+            events.append(f"log task={kwargs.get('call_task_id')} outcome={args[2]}")
+
+        async def fake_disconnect():
+            events.append("disconnect")
+
+        bot._speak_goodbye = AsyncMock()
+        bot._disconnect = fake_disconnect
+        with patch.object(self.mod, "log_call", new=fake_log), patch.object(
+            self.mod, "RECORDING_UPLOAD_TIMEOUT_SECONDS", 0.05
+        ):
+            result = await asyncio.wait_for(BookingAgent.finish_call(bot, "not_interested", "no"), timeout=3)
+        self.assertEqual(result, "Call ended.")
+        self.assertEqual(
+            events,
+            ["log task=task-7 outcome=not_interested", "upload logged=True", "disconnect"],
+        )
+        self.assertTrue(bot._logged)
 
     def test_redial_carries_full_metadata(self):
         source = (ROOT / "agent.py").read_text(encoding="utf-8")
@@ -630,7 +682,8 @@ class AgentSourceTests(unittest.TestCase):
         self.assertIn("from livekit.plugins import google, silero", source)
         self.assertNotIn("from livekit.plugins import silero", source)
         self.assertIn("session build failed", source)
-        self.assertIn("logged_transcript", source)
+        # logged_transcript() is read inside tools.persist_call_result.
+        self.assertIn("persist_call_result", source)
         self.assertIn('speaker == "Lead"', source)
         self.assertIn("end_name = str(settings.get(\"vad_end_sensitivity\") or \"HIGH\")", source)
 
