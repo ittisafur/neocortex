@@ -27,6 +27,7 @@ from urllib.parse import quote
 
 from workers import fetch
 
+from neocortex.scout.geo import country_name
 from neocortex.scout.normalize import normalize_domain
 
 TEXT_SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
@@ -113,16 +114,43 @@ def map_place(place: dict, industry_fallback: str) -> dict:
     }
 
 
-def _build_text_query(industry: str, geography: dict) -> str:
-    cities = geography.get("cities") or []
-    states = geography.get("states") or []
-    country = geography.get("country") or ""
-    parts = [industry]
-    if cities:
-        parts.append(" ".join(cities))
-    if states:
-        parts.append(" ".join(states))
-    parts.append(country)
+def _city_pairs(geography: dict) -> list[tuple[str, str]]:
+    """`(city, state)` pairs for a campaign geography.
+
+    Accepts both shapes: `cities` as plain names with an optional
+    `city_states` mapping, or `cities` as `{city, state}` objects. A city
+    with no known state falls back to the campaign's state only when exactly
+    one state is selected; otherwise it is searched without a state rather
+    than glued to every selected state."""
+    states = [s for s in (geography.get("states") or []) if isinstance(s, str) and s]
+    mapping = geography.get("city_states")
+    if not isinstance(mapping, dict):
+        mapping = {}
+    fallback = states[0] if len(states) == 1 else ""
+    pairs: list[tuple[str, str]] = []
+    for item in geography.get("cities") or []:
+        if isinstance(item, dict):
+            city = str(item.get("city") or "").strip()
+            state = str(item.get("state") or "").strip()
+        else:
+            city, state = str(item or "").strip(), ""
+        if not city:
+            continue
+        state = state or str(mapping.get(city) or "").strip() or fallback
+        pairs.append((city, state))
+    return pairs
+
+
+def _build_text_query(industry: str, geography: dict, city: str = "", state: str = "") -> str:
+    """Places `textQuery`: industry + city + that city's own state + the
+    country NAME ("BD" -> "Bangladesh"). Without a city, every selected
+    state is included."""
+    country = country_name(geography.get("country") or "")
+    if city:
+        parts = [industry, city, state, country]
+    else:
+        states = [s for s in (geography.get("states") or []) if isinstance(s, str)]
+        parts = [industry, " ".join(states), country]
     return " ".join(p for p in parts if p)
 
 
@@ -148,14 +176,11 @@ class GooglePlacesProvider:
             raise RuntimeError("GOOGLE_MAPS_API_KEY is not configured")
 
         results: list[dict] = []
-        cities = geography.get("cities") or [""]
+        pairs = _city_pairs(geography) or [("", "")]
 
-        for city in cities:
+        for city, state in pairs:
             if len(results) >= max_results:
                 break
-
-            city_geography = dict(geography)
-            city_geography["cities"] = [city] if city else (geography.get("cities") or [])
 
             if on_progress:
                 detail = (
@@ -171,7 +196,7 @@ class GooglePlacesProvider:
 
             page_size = min(20, max_results - len(results))
             body: dict[str, Any] = {
-                "textQuery": _build_text_query(industry, city_geography),
+                "textQuery": _build_text_query(industry, geography, city, state),
                 "pageSize": page_size,
                 "languageCode": "en",
             }

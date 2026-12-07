@@ -104,6 +104,39 @@ class BusinessesRepo:
         )
         return {"items": rows, "total": total}
 
+    async def facets(self, *, owner_user_id: str | None = None) -> dict[str, Any]:
+        """Distinct stored `country` values and, per country, distinct
+        `state` values, each with a row count (most common first). Values
+        are returned exactly as stored so they work with `list()`'s
+        exact-match filters. Empty countries/states are skipped."""
+        where_sql = "country != ''"
+        params: list[Any] = []
+        if owner_user_id:
+            where_sql += f" AND {_OWNER_EXISTS}"
+            params.append(owner_user_id)
+        rows = await self._db.all(
+            "SELECT country, state, COUNT(*) AS c FROM businesses "
+            f"WHERE {where_sql} GROUP BY country, state",
+            *params,
+        )
+        country_counts: dict[str, int] = {}
+        states: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            country = str(row.get("country") or "")
+            state = str(row.get("state") or "")
+            count = int(row.get("c") or 0)
+            country_counts[country] = country_counts.get(country, 0) + count
+            bucket = states.setdefault(country, [])
+            if state:
+                bucket.append({"state": state, "count": count})
+        for bucket in states.values():
+            bucket.sort(key=lambda s: (-s["count"], s["state"]))
+        countries = [
+            {"country": c, "count": n}
+            for c, n in sorted(country_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+        return {"countries": countries, "states": states}
+
     async def get(self, business_id: str) -> dict[str, Any] | None:
         return await self._db.first("SELECT * FROM businesses WHERE id = ?", business_id)
 

@@ -142,3 +142,10 @@ Details: [`voice/README.md`](voice/README.md).
   for value 'undefined'`, even though D1 documents `null` as supported.
   `neocortex.db.d1.D1` raises a clear `D1Error` if you try — pass a concrete
   default (`""`, `0`) instead. See the comment above `D1Error` for details.
+
+## Data attribution
+
+Country, state and city lists (`web/public/geo/`,
+`src/neocortex/scout/geo_countries.py`) are built by `scripts/build_geo.py`
+from [GeoNames](https://www.geonames.org) data, licensed under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

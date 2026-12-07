@@ -16,6 +16,7 @@ from typing import Any
 from neocortex.db.d1 import D1
 from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.db.repos.icps import IcpsRepo
+from neocortex.scout.geo import to_iso2
 
 _DEFAULT_INDUSTRY = "Local Services"
 _DEFAULT_MAX_RESULTS = 40
@@ -30,7 +31,9 @@ def _geography_from_icp(icp_body: dict[str, Any]) -> dict[str, Any]:
     country = "US"
     for g in geos:
         if isinstance(g, dict) and g.get("country"):
-            country = str(g["country"])
+            raw = str(g["country"])
+            # ICPs carry names like "Bangladesh"; campaigns store ISO-2.
+            country = to_iso2(raw) or raw
             break
     states = list(
         dict.fromkeys(
@@ -46,7 +49,15 @@ def _geography_from_icp(icp_body: dict[str, Any]) -> dict[str, Any]:
             if isinstance(g, dict) and g.get("city")
         )
     )
-    return {"country": country, "states": states, "cities": cities}
+    geography: dict[str, Any] = {"country": country, "states": states, "cities": cities}
+    city_states = {
+        str(g["city"]): str(g["state"])
+        for g in geos
+        if isinstance(g, dict) and g.get("city") and g.get("state")
+    }
+    if city_states:
+        geography["city_states"] = city_states
+    return geography
 
 
 def _industries_from_icp(icp_row: dict[str, Any]) -> list[str]:

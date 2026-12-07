@@ -48,6 +48,8 @@ from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
 from neocortex.db.repos.lead_scores import LeadScoresRepo
 from neocortex.db.repos.opportunities import OpportunitiesRepo
 from neocortex.db.repos.pain_points import PainPointsRepo
+from neocortex.scout.geo import MAX_CAMPAIGN_CITIES
+from neocortex.scout.geo_countries import COUNTRIES
 from neocortex.scout.handoff import handoff_to_voice
 from neocortex.scout.research import run_campaign_research
 
@@ -108,7 +110,7 @@ def _owns(path: str, method: str) -> bool:
             return True
         return False
 
-    if path == "/api/businesses" and method == "GET":
+    if path in ("/api/businesses", "/api/businesses/facets") and method == "GET":
         return True
 
     if path.startswith("/api/businesses/"):
@@ -180,6 +182,9 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
 
     if path == "/api/businesses" and method == "GET":
         return await _handle_list_businesses(request, env)
+
+    if path == "/api/businesses/facets" and method == "GET":
+        return await _handle_business_facets(request, env)
 
     if path.startswith("/api/businesses/"):
         rest = path.removeprefix("/api/businesses/")
@@ -259,11 +264,50 @@ def _validate_geography(raw: Any) -> tuple[dict[str, Any] | None, str]:
     country = raw.get("country")
     if not country or not isinstance(country, str):
         return None, "geography.country required"
+    code = country.strip().upper()
+    if code not in COUNTRIES:
+        return None, "geography.country must be an ISO 3166-1 alpha-2 code"
     states = raw.get("states") if raw.get("states") is not None else []
-    cities = raw.get("cities") if raw.get("cities") is not None else []
-    if not isinstance(states, list) or not isinstance(cities, list):
+    cities_raw = raw.get("cities") if raw.get("cities") is not None else []
+    if not isinstance(states, list) or not isinstance(cities_raw, list):
         return None, "geography.states/cities must be lists"
-    return {"country": country, "states": states, "cities": cities}, ""
+    if not all(isinstance(s, str) for s in states):
+        return None, "geography.states must be strings"
+    states = list(dict.fromkeys(s.strip() for s in states if s.strip()))
+
+    city_states_raw = raw.get("city_states")
+    if city_states_raw is None:
+        city_states_raw = {}
+    if not isinstance(city_states_raw, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in city_states_raw.items()
+    ):
+        return None, "geography.city_states must map city -> state"
+
+    # Cities may be plain names or `{city, state}` pairs.
+    cities: list[str] = []
+    city_states: dict[str, str] = {}
+    for item in cities_raw:
+        if isinstance(item, str):
+            city, state = item.strip(), ""
+        elif isinstance(item, dict) and isinstance(item.get("city"), str):
+            city = item["city"].strip()
+            state = item.get("state") if isinstance(item.get("state"), str) else ""
+        else:
+            return None, "geography.cities must be names or {city, state} objects"
+        if not city:
+            continue
+        if city not in cities:
+            cities.append(city)
+        state = (state or city_states_raw.get(city) or "").strip()
+        if state:
+            city_states[city] = state
+    if len(cities) > MAX_CAMPAIGN_CITIES:
+        return None, f"geography.cities is limited to {MAX_CAMPAIGN_CITIES}"
+
+    geography: dict[str, Any] = {"country": code, "states": states, "cities": cities}
+    if city_states:
+        geography["city_states"] = city_states
+    return geography, ""
 
 
 def _validate_filters(raw: Any) -> tuple[dict[str, Any] | None, str]:
@@ -511,6 +555,18 @@ async def _handle_list_businesses(request: Any, env: Any) -> Response:
         offset=offset,
     )
     return _json_response({"ok": True, **result})
+
+
+async def _handle_business_facets(request: Any, env: Any) -> Response:
+    """`GET /api/businesses/facets` — distinct stored countries and states
+    (per country) with counts, scoped like the list route."""
+    user_id, unrestricted = await viewer_scope(request, env)
+    if not unrestricted and not user_id:
+        return _json_response({"ok": True, "countries": [], "states": {}})
+    facets = await BusinessesRepo(D1(env.DB)).facets(
+        owner_user_id=None if unrestricted else user_id
+    )
+    return _json_response({"ok": True, **facets})
 
 
 async def _handle_get_business(
