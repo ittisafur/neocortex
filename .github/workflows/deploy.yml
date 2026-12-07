@@ -24,8 +24,37 @@ jobs:
       - run: uv sync --group dev
       - run: uv run pytest -v
 
+  # The root suite above skips the LiveKit agent tests (livekit-agents is not
+  # a root dependency). This job installs the agent's own deps so every
+  # voice/tests case actually runs; REQUIRE_LIVEKIT turns a broken install
+  # into a failure instead of a silent skip.
+  voice-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: voice
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: voice/requirements.txt
+      - name: Install voice agent deps
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python -r requirements.txt pytest
+      - name: Voice agent tests (no skips allowed)
+        env:
+          REQUIRE_LIVEKIT: "1"
+        run: |
+          .venv/bin/python -m pytest -v -rs tests | tee pytest.out
+          if grep -qiE "[0-9]+ skipped" pytest.out; then
+            echo "::error::voice tests skipped cases; livekit deps must be installed" >&2
+            exit 1
+          fi
+
   deploy:
-    needs: verify
+    needs: [verify, voice-tests]
     runs-on: ubuntu-latest
     environment: production
     steps:
