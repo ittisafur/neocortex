@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { PageHeader } from "@/features/voice/PageHeader";
 import { errMessage } from "@/features/voice/err";
 import { Badge } from "@/components/ui/badge";
@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Combobox, type ComboOption } from "@/components/ui/combobox";
 import { PanelSkeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 
@@ -35,13 +36,30 @@ type SettingsPayload = {
 const selectClass =
   "flex h-10 w-full border border-line bg-panel px-3 py-2 text-sm text-ink outline-none transition focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20";
 
-const TIMEZONES = [
-  { id: "America/New_York", label: "Eastern (America/New_York)" },
-  { id: "America/Chicago", label: "Central (America/Chicago)" },
-  { id: "America/Denver", label: "Mountain (America/Denver)" },
-  { id: "America/Los_Angeles", label: "Pacific (America/Los_Angeles)" },
-  { id: "Asia/Dhaka", label: "Bangladesh (Asia/Dhaka)" },
-];
+/** Every IANA zone the browser knows, labelled "Region/City" + UTC offset. */
+function timezoneOptions(): ComboOption[] {
+  let ids: string[] = [];
+  try {
+    ids = Intl.supportedValuesOf("timeZone");
+  } catch {
+    ids = [];
+  }
+  const now = new Date();
+  return ids.map((id) => {
+    let offset = "";
+    try {
+      offset =
+        new Intl.DateTimeFormat("en-US", { timeZone: id, timeZoneName: "shortOffset" })
+          .formatToParts(now)
+          .find((p) => p.type === "timeZoneName")?.value ?? "";
+    } catch {
+      offset = "";
+    }
+    return { value: id, label: id.replace(/_/g, " "), hint: offset };
+  });
+}
+
+const DEFAULT_TIMEZONE = "America/Chicago";
 
 export function SettingsPage() {
   const qc = useQueryClient();
@@ -71,10 +89,16 @@ export function SettingsPage() {
   const voices = settings.data?.voices || [];
   const unlocked = Boolean(settings.data?.gates?.bangla_unlocked);
   const [market, setMarket] = useState("us");
+  const [timezone, setTimezone] = useState(DEFAULT_TIMEZONE);
+  const allZones = useMemo(timezoneOptions, []);
 
   useEffect(() => {
     if (current?.market) setMarket(current.market);
   }, [current?.market]);
+
+  useEffect(() => {
+    if (current?.timezone) setTimezone(current.timezone);
+  }, [current?.timezone]);
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -91,7 +115,7 @@ export function SettingsPage() {
       voice: String(form.get("voice") || ""),
       language: String(form.get("language") || "").trim(),
       market: String(form.get("market") || ""),
-      timezone: String(form.get("timezone") || "").trim(),
+      timezone: timezone.trim(),
       time_format: String(form.get("time_format") || ""),
       vad_silence_ms: Number(form.get("vad_silence_ms")),
       vad_end_sensitivity: String(form.get("vad_end_sensitivity") || "").toUpperCase(),
@@ -100,11 +124,11 @@ export function SettingsPage() {
     });
   }
 
-  const zones = TIMEZONES.some((z) => z.id === current?.timezone)
-    ? TIMEZONES
-    : current?.timezone
-      ? [{ id: current.timezone, label: current.timezone }, ...TIMEZONES]
-      : TIMEZONES;
+  // Keep a stored zone selectable even if this browser doesn't list it.
+  const zones =
+    !timezone || allZones.some((z) => z.value === timezone)
+      ? allZones
+      : [{ value: timezone, label: timezone }, ...allZones];
 
   return (
     <div className="space-y-6">
@@ -168,11 +192,7 @@ export function SettingsPage() {
                       defaultValue={unlocked ? current.market : "us"}
                       onChange={(e) => {
                         setMarket(e.target.value);
-                        const zone = document.getElementById("timezone") as HTMLSelectElement | null;
-                        if (zone) {
-                          zone.value =
-                            e.target.value === "bd" ? "Asia/Dhaka" : "America/Chicago";
-                        }
+                        setTimezone(e.target.value === "bd" ? "Asia/Dhaka" : DEFAULT_TIMEZONE);
                       }}
                     >
                       <option value="us">United States</option>
@@ -199,18 +219,13 @@ export function SettingsPage() {
                 <div className="grid gap-4 sm:grid-cols-2">
                   <div className="space-y-1.5">
                     <Label htmlFor="timezone">Timezone</Label>
-                    <select
+                    <Combobox
                       id="timezone"
-                      name="timezone"
-                      className={selectClass}
-                      defaultValue={current.timezone}
-                    >
-                      {zones.map((z) => (
-                        <option key={z.id} value={z.id}>
-                          {z.label}
-                        </option>
-                      ))}
-                    </select>
+                      value={timezone}
+                      onChange={(v) => v && setTimezone(v)}
+                      options={zones}
+                      searchPlaceholder="Search time zones…"
+                    />
                   </div>
                   <div className="space-y-1.5">
                     <Label htmlFor="time_format">Clock</Label>
