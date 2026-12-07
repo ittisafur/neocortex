@@ -53,6 +53,8 @@ GOODBYE_MARKERS = (
 SESSION_START_TIMEOUT = 12
 OPENING_SAY_TIMEOUT = 15
 HELLO_TEST_LISTEN_SECONDS = 12
+FINAL_LOG_TIMEOUT_SECONDS = 15.0
+RECORDING_UPLOAD_TIMEOUT_SECONDS = 20.0
 GCP_JSON_PATH = "/tmp/neocortex-gcp.json"
 
 
@@ -113,6 +115,69 @@ async def _log(level: str, msg: str, detail: str = "") -> None:
         await log_error("agent", msg, detail, level)
     except Exception:
         pass
+
+
+async def _shielded(coro: Any, timeout: float) -> Any:
+    """Await `coro` so that cancelling the caller does not cancel it.
+
+    The work runs in its own task bounded by `timeout`; if the entrypoint is
+    cancelled mid-await, the task still finishes (or times out) on its own.
+    """
+    task = asyncio.ensure_future(asyncio.wait_for(coro, timeout))
+    return await asyncio.shield(task)
+
+
+async def persist_call_result(
+    agent: Any,
+    *,
+    phone_number: Optional[str],
+    lead_name: Optional[str],
+    outcome: str,
+    reason: str,
+    room: str,
+    call_task_id: str = "",
+    flush: Any = None,
+) -> bool:
+    """Write the final call_logs row, then upload recordings.
+
+    The log goes first: the recording upload can take a minute, and an
+    entrypoint cancellation during it used to leave call_logs stuck on
+    reason=dialing. Both steps are shielded from cancellation and bounded by a
+    timeout. `_logged` is set as soon as the log lands, before the upload.
+    Returns True when this call wrote the log.
+    """
+    wrote = False
+    if agent is not None and not getattr(agent, "_logged", False):
+        duration = int(time.time() - agent._call_start_time)
+
+        async def _write() -> None:
+            await log_call(
+                phone_number or "unknown",
+                lead_name,
+                outcome,
+                reason,
+                duration,
+                agent.logged_transcript(),
+                room=room,
+                call_task_id=call_task_id,
+            )
+            agent._logged = True
+
+        try:
+            await _shielded(_write(), FINAL_LOG_TIMEOUT_SECONDS)
+            wrote = True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await _log("warning", f"final call log failed ({outcome}): {exc}")
+    if flush is not None:
+        try:
+            await _shielded(flush(), RECORDING_UPLOAD_TIMEOUT_SECONDS + 5)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await _log("warning", f"recording flush failed: {exc}")
+    return wrote
 
 
 def _filter_kwargs(fn, kwargs: dict) -> dict:
@@ -316,6 +381,8 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     pain_points: list[str] = []
     qualification_questions: list[str] = []
     lead_company_name = ""
+    call_task_id = ""
+    scout_handoff_id = ""
 
     if ctx.job.metadata:
         try:
@@ -332,6 +399,8 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             call_opener = str(data.get("call_opener") or "").strip()
             messaging_angle = str(data.get("messaging_angle") or "").strip()
             lead_company_name = str(data.get("company_name") or "").strip()
+            call_task_id = str(data.get("call_task_id") or "").strip()
+            scout_handoff_id = str(data.get("scout_handoff_id") or "").strip()
             raw_pains = data.get("pain_points") or []
             pain_points = [str(p).strip() for p in raw_pains if str(p).strip()] if isinstance(raw_pains, list) else []
             raw_qs = data.get("qualification_questions") or []
@@ -369,6 +438,13 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                     "attempt": attempt + 1,
                     "language": meta_language,
                     "market": meta_market,
+                    "call_opener": call_opener,
+                    "messaging_angle": messaging_angle,
+                    "pain_points": pain_points,
+                    "qualification_questions": qualification_questions,
+                    "company_name": lead_company_name,
+                    "scout_handoff_id": scout_handoff_id,
+                    "call_task_id": call_task_id,
                 },
             )
             await _log("info", f"Redial queued attempt {attempt + 1} for {phone_number}")
@@ -392,7 +468,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         if rec is None:
             return
         try:
-            uploaded = await asyncio.wait_for(rec.flush_and_upload(), timeout=20)
+            uploaded = await asyncio.wait_for(rec.flush_and_upload(), timeout=RECORDING_UPLOAD_TIMEOUT_SECONDS)
             await _log("info", f"uploaded {uploaded} recording files")
         except Exception as exc:
             await _log("warning", f"recorder upload failed: {exc}")
@@ -445,22 +521,17 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             solo_killed = True
             outcome = "abandoned" if had_remote else "no_answer"
             await _log("warning", f"Solo room timeout — {outcome}")
-            await _flush_recordings()
-            if agent and not getattr(agent, "_logged", False):
-                try:
-                    duration = int(time.time() - agent._call_start_time)
-                    await log_call(
-                        phone_number or "unknown",
-                        lead_name,
-                        outcome,
-                        _end_reason("solo room after 10s"),
-                        duration,
-                        agent.logged_transcript(),
-                        room=ctx.room.name,
-                    )
-                    agent._logged = True
-                except Exception as exc:
-                    await _log("warning", f"solo log failed: {exc}")
+            # Log before the (slow) recording upload, like the disconnect path.
+            await persist_call_result(
+                agent,
+                phone_number=phone_number,
+                lead_name=lead_name,
+                outcome=outcome,
+                reason=_end_reason("solo room after 10s"),
+                room=ctx.room.name,
+                call_task_id=call_task_id,
+                flush=_flush_recordings,
+            )
             try:
                 await ctx.room.disconnect()
             except Exception:
@@ -544,6 +615,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             market=str(settings.get("market") or "us"),
             language=str(settings.get("language") or "en-US"),
             profile_id=company_profile_id,
+            call_task_id=call_task_id,
         )
         agent.sip_identity = f"sip_{phone_number}" if phone_number else None
         agent.room_name = ctx.room.name
@@ -760,7 +832,16 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                         for token in ("408", "480", "486", "503", "resource_exhausted", "timed out", "timeout")
                     ) or "480" in reason
                     outcome = "no_answer" if retryable else "failed"
-                    await log_call(phone_number, lead_name, outcome, reason[:500], 0, "", room=ctx.room.name)
+                    await log_call(
+                        phone_number,
+                        lead_name,
+                        outcome,
+                        reason[:500],
+                        0,
+                        "",
+                        room=ctx.room.name,
+                        call_task_id=call_task_id,
+                    )
                     if agent:
                         agent._logged = True
                 except Exception:
@@ -859,22 +940,16 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         if hello_test:
             await _log("info", f"Hello test — listening {HELLO_TEST_LISTEN_SECONDS}s then hangup")
             await asyncio.sleep(HELLO_TEST_LISTEN_SECONDS)
-            await _flush_recordings()
-            if not getattr(agent, "_logged", False):
-                try:
-                    duration = int(time.time() - agent._call_start_time)
-                    await log_call(
-                        phone_number or "unknown",
-                        lead_name,
-                        "disconnected",
-                        "hello test",
-                        duration,
-                        agent.logged_transcript(),
-                        room=ctx.room.name,
-                    )
-                    agent._logged = True
-                except Exception as exc:
-                    await _log("warning", f"hello test log failed: {exc}")
+            await persist_call_result(
+                agent,
+                phone_number=phone_number,
+                lead_name=lead_name,
+                outcome="disconnected",
+                reason="hello test",
+                room=ctx.room.name,
+                call_task_id=call_task_id,
+                flush=_flush_recordings,
+            )
             try:
                 await ctx.room.disconnect()
             except Exception:
@@ -928,24 +1003,16 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         await _log("info", "Session ending")
         # Persist transcript before slow R2 upload / aclose — entrypoint cancel
         # was leaving call_logs stuck on reason=dialing with empty transcript.
-        if not getattr(agent, "_logged", False):
-            try:
-                duration = int(time.time() - agent._call_start_time)
-                outcome = "operator_dropped" if dropped else "disconnected"
-                reason = "operator dropped the room" if dropped else _end_reason("remote hangup or session end")
-                await log_call(
-                    phone_number or "unknown",
-                    lead_name,
-                    outcome,
-                    reason,
-                    duration,
-                    agent.logged_transcript(),
-                    room=ctx.room.name,
-                )
-                agent._logged = True
-            except Exception as exc:
-                await _log("warning", f"hangup log failed: {exc}")
-        await _flush_recordings()
+        await persist_call_result(
+            agent,
+            phone_number=phone_number,
+            lead_name=lead_name,
+            outcome="operator_dropped" if dropped else "disconnected",
+            reason="operator dropped the room" if dropped else _end_reason("remote hangup or session end"),
+            room=ctx.room.name,
+            call_task_id=call_task_id,
+            flush=_flush_recordings,
+        )
         heard = bool(agent.recorder and agent.recorder.jake_voiced())
         if heard and getattr(agent, "_booked_at", None) and not _is_bangla(settings):
             await _report_gate("en_booking", True)

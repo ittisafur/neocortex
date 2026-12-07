@@ -404,7 +404,13 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
         )
         if outcome in FINAL_OUTCOMES:
             tasks = CallTasksRepo(db)
-            task = await tasks.find_by_phone(phone_number)
+            # Prefer the exact task the agent was dispatched for; phone match
+            # is the legacy fallback (it picks the newest open task for that
+            # number, which is wrong when one number has several tasks).
+            call_task_id = str(body.get("call_task_id") or "").strip()
+            task = await tasks.get(call_task_id) if call_task_id else None
+            if task is None:
+                task = await tasks.find_by_phone(phone_number)
             if task:
                 await tasks.update(
                     task["id"],

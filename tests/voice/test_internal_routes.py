@@ -277,6 +277,59 @@ async def test_calls_updates_task_on_final_outcome():
 
 
 @pytest.mark.asyncio
+async def test_calls_matches_task_by_call_task_id():
+    env = FakeEnv()
+    repo = CallTasksRepo(D1(env.DB))
+    target = await repo.create(phone="+15551234567", company_profile_id="prof_1")
+    newer = await repo.create(phone="+15551234567", company_profile_id="prof_1")
+
+    resp = await handle(
+        FakeRequest(
+            body={
+                "phone_number": "+15551234567",
+                "outcome": "no_answer",
+                "room": "call-15551234567-1002",
+                "call_task_id": target["id"],
+            }
+        ),
+        env,
+        "/internal/calls",
+        "POST",
+    )
+    assert resp.status == 200
+
+    refreshed = await repo.get(target["id"])
+    assert refreshed["status"] == "done"
+    assert refreshed["outcome"] == "no_answer"
+    untouched = await repo.get(newer["id"])
+    assert untouched["status"] == "queued"
+
+
+@pytest.mark.asyncio
+async def test_calls_unknown_call_task_id_falls_back_to_phone():
+    env = FakeEnv()
+    repo = CallTasksRepo(D1(env.DB))
+    task = await repo.create(phone="+15551234567", company_profile_id="prof_1")
+
+    resp = await handle(
+        FakeRequest(
+            body={
+                "phone_number": "+15551234567",
+                "outcome": "booked",
+                "room": "call-15551234567-1003",
+                "call_task_id": "missing-task",
+            }
+        ),
+        env,
+        "/internal/calls",
+        "POST",
+    )
+    assert resp.status == 200
+    refreshed = await repo.get(task["id"])
+    assert refreshed["status"] == "done"
+
+
+@pytest.mark.asyncio
 async def test_errors_happy_path():
     env = FakeEnv()
     resp = await handle(

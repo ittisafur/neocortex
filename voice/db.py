@@ -136,6 +136,7 @@ async def log_call(
     duration_seconds: int,
     transcript: str = "",
     room: str = "",
+    call_task_id: str = "",
 ) -> None:
     payload = {
         "phone_number": phone_number,
@@ -145,6 +146,7 @@ async def log_call(
         "duration_seconds": duration_seconds,
         "transcript": transcript or "",
         "room": room or "",
+        "call_task_id": call_task_id or "",
     }
     if not worker_configured():
         _MEM["call_logs"].insert(0, {"id": str(uuid.uuid4()), **payload, "timestamp": datetime.now().isoformat()})

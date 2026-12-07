@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
+# Aliased: book_appointment/check_availability take an LLM-facing `time`
+# argument, which would shadow a bare `time` module inside those methods.
+import time as _time
 from typing import Any, Optional
 
 from livekit import agents
@@ -28,7 +30,7 @@ LEAD_HANGUP_MARKERS = (
 
 
 class BookingAgent(Agent):
-    """Gemini Live agent with the three booking tools attached as methods."""
+    """Voice agent with the booking, knowledge and end-call tools attached as methods."""
 
     def __init__(
         self,
@@ -39,6 +41,7 @@ class BookingAgent(Agent):
         market: str = "us",
         language: str = "en-US",
         profile_id: str = "",
+        call_task_id: str = "",
     ) -> None:
         super().__init__(instructions=instructions)
         self.job_ctx = ctx
@@ -47,8 +50,9 @@ class BookingAgent(Agent):
         self.market = market or "us"
         self.language = language or "en-US"
         self.profile_id = profile_id or ""
+        self.call_task_id = call_task_id or ""
         self.voice_session: Any = None
-        self._call_start_time = time.time()
+        self._call_start_time = _time.time()
         self._logged = False
         self._ending = False
         self._booked_at: float | None = None
@@ -73,8 +77,14 @@ class BookingAgent(Agent):
         if not cleaned:
             return
         line = f"{speaker}: {cleaned}"
-        if speaker != "Lead" and self._turns and self._turns[-1] == line:
-            return
+        if speaker != "Lead":
+            # Echo artifacts: the same Jake line can be reported again after an
+            # interleaved Lead turn, so compare against the last line from
+            # this speaker, not just the previous line.
+            prefix = f"{speaker}: "
+            last_same = next((t for t in reversed(self._turns) if t.startswith(prefix)), None)
+            if last_same == line:
+                return
         self._turns.append(line)
 
     def transcript_text(self) -> str:
@@ -116,7 +126,7 @@ class BookingAgent(Agent):
         if session is None or not spoken:
             return False
         self.audio_started.clear()
-        t0 = time.time()
+        t0 = _time.time()
         handle = None
         try:
             handle = session.say(spoken, allow_interruptions=allow_interruptions)
@@ -126,7 +136,7 @@ class BookingAgent(Agent):
         except Exception as exc:
             logger.warning("session.say failed: %s", exc)
             return False
-        elapsed = time.time() - t0
+        elapsed = _time.time() - t0
         err = _speech_error(handle)
         if err is not None:
             logger.warning("session.say error after %.2fs: %s", elapsed, err)
@@ -206,7 +216,7 @@ class BookingAgent(Agent):
                     )
             except Exception as exc:
                 logger.warning("en_booking gate failed: %s", exc)
-        duration = int(time.time() - self._call_start_time)
+        duration = int(_time.time() - self._call_start_time)
         try:
             await log_call(
                 phone_number=self.phone_number or "unknown",
@@ -216,6 +226,7 @@ class BookingAgent(Agent):
                 duration_seconds=duration,
                 transcript=self.logged_transcript(),
                 room=self.room_name,
+                call_task_id=getattr(self, "call_task_id", "") or "",
             )
             self._logged = True
         except Exception as exc:
@@ -256,7 +267,7 @@ class BookingAgent(Agent):
             return "Need a phone number — confirm the dialled number or ask once for a callback number."
         try:
             booking_id = await insert_appointment(name, resolved, date, time, service, timezone)
-            self._booked_at = time.time()
+            self._booked_at = _time.time()
             self.arm_hangup_watchdog(BOOK_WATCHDOG_SECONDS, "booked", "booked watchdog", replace=True)
             zone = f" {timezone}" if timezone else ""
             return f"Confirmed. Booking ID {booking_id}. {date} at {time}{zone} for {service}."

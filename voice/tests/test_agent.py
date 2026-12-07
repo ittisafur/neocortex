@@ -194,6 +194,10 @@ class BookingFallbackTests(unittest.IsolatedAsyncioTestCase):
         try:
             from tools import BookingAgent
         except ImportError:
+            # CI sets REQUIRE_LIVEKIT=1 so a broken install fails loudly
+            # instead of silently skipping every agent test.
+            if os.getenv("REQUIRE_LIVEKIT"):
+                raise
             cls.BookingAgent = None
         else:
             cls.BookingAgent = BookingAgent
@@ -293,6 +297,229 @@ class BookingFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(HANGUP_LINE, text)
 
 
+    async def test_book_confirms_and_arms_watchdog(self):
+        # Regression: the LLM-facing `time` argument shadowed the time module,
+        # so `time.time()` raised after the insert and the lead heard
+        # "Technical issue" even though the booking was saved.
+        if not self.BookingAgent:
+            self.skipTest("livekit-agents is not installed")
+        BookingAgent = self.BookingAgent
+        agent = BookingAgent.__new__(BookingAgent)
+        agent.phone_number = "+15551234567"
+        agent._logged = False
+        agent._ending = False
+        agent._hangup_task = None
+        agent._booked_at = None
+        with patch("tools.insert_appointment", new=AsyncMock(return_value="BK123456")), patch.object(
+            BookingAgent, "arm_hangup_watchdog"
+        ) as arm:
+            result = await BookingAgent.book_appointment(
+                agent, name="Sam", date="2026-08-16", time="10:00", service="consult", timezone="America/Chicago"
+            )
+        self.assertTrue(result.startswith("Confirmed."), result)
+        self.assertNotIn("Technical issue", result)
+        self.assertIn("10:00 America/Chicago", result)
+        self.assertIsInstance(agent._booked_at, float)
+        arm.assert_called_once()
+
+    def test_book_tool_keeps_time_argument_name(self):
+        if not self.BookingAgent:
+            self.skipTest("livekit-agents is not installed")
+        import inspect
+
+        params = inspect.signature(self.BookingAgent.book_appointment).parameters
+        self.assertIn("time", params)
+        params = inspect.signature(self.BookingAgent.check_availability).parameters
+        self.assertIn("time", params)
+
+    def test_transcript_drops_jake_repeat_across_lead_turn(self):
+        if not self.BookingAgent:
+            self.skipTest("livekit-agents is not installed")
+        agent = self.BookingAgent.__new__(self.BookingAgent)
+        agent._turns = []
+        agent.append_turn("Jake", "What day works best?")
+        agent.append_turn("Lead", "Tuesday")
+        agent.append_turn("Jake", "What day works best?")
+        agent.append_turn("Jake", "Morning or afternoon?")
+        agent.append_turn("Lead", "Tuesday")
+        agent.append_turn("Jake", "What day works best?")
+        self.assertEqual(
+            agent._turns,
+            [
+                "Jake: What day works best?",
+                "Lead: Tuesday",
+                "Jake: Morning or afternoon?",
+                "Lead: Tuesday",
+                "Jake: What day works best?",
+            ],
+        )
+
+
+class PersistCallResultTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import agent as agent_mod
+        except ImportError:
+            if os.getenv("REQUIRE_LIVEKIT"):
+                raise
+            cls.mod = None
+        else:
+            cls.mod = agent_mod
+
+    def setUp(self):
+        if not self.mod:
+            self.skipTest("livekit-agents is not installed")
+
+    def _fake_agent(self):
+        import time as _t
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            _logged=False,
+            _call_start_time=_t.time() - 5,
+            logged_transcript=lambda: "Jake: hi",
+        )
+
+    async def test_logs_before_flush_and_marks_logged(self):
+        events: list[str] = []
+        fake = self._fake_agent()
+
+        async def fake_log(*args, **kwargs):
+            events.append("log")
+
+        async def fake_flush():
+            events.append(f"flush logged={fake._logged}")
+
+        with patch.object(self.mod, "log_call", new=fake_log):
+            wrote = await self.mod.persist_call_result(
+                fake,
+                phone_number="+15551234567",
+                lead_name="Sam",
+                outcome="no_answer",
+                reason="solo room after 10s",
+                room="call-1",
+                call_task_id="task-1",
+                flush=fake_flush,
+            )
+        self.assertTrue(wrote)
+        self.assertEqual(events, ["log", "flush logged=True"])
+
+    async def test_passes_call_task_id(self):
+        fake = self._fake_agent()
+        mock = AsyncMock()
+        with patch.object(self.mod, "log_call", new=mock):
+            await self.mod.persist_call_result(
+                fake, phone_number=None, lead_name="Sam", outcome="abandoned", reason="r", room="call-1", call_task_id="task-9"
+            )
+        args, kwargs = mock.call_args
+        self.assertEqual(args[0], "unknown")
+        self.assertEqual(args[2], "abandoned")
+        self.assertEqual(kwargs["room"], "call-1")
+        self.assertEqual(kwargs["call_task_id"], "task-9")
+
+    async def test_skips_log_when_already_logged_but_still_flushes(self):
+        fake = self._fake_agent()
+        fake._logged = True
+        mock = AsyncMock()
+        flush = AsyncMock()
+        with patch.object(self.mod, "log_call", new=mock):
+            wrote = await self.mod.persist_call_result(
+                fake, phone_number="+1", lead_name="", outcome="x", reason="", room="r", flush=flush
+            )
+        self.assertFalse(wrote)
+        mock.assert_not_awaited()
+        flush.assert_awaited_once()
+
+    async def test_log_survives_caller_cancellation(self):
+        import asyncio
+
+        fake = self._fake_agent()
+        started = asyncio.Event()
+        finished = asyncio.Event()
+
+        async def slow_log(*args, **kwargs):
+            started.set()
+            await asyncio.sleep(0.05)
+            finished.set()
+
+        with patch.object(self.mod, "log_call", new=slow_log):
+            task = asyncio.create_task(
+                self.mod.persist_call_result(
+                    fake, phone_number="+1", lead_name="", outcome="no_answer", reason="", room="r"
+                )
+            )
+            await started.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            await asyncio.wait_for(finished.wait(), timeout=1)
+            await asyncio.sleep(0)
+        self.assertTrue(fake._logged)
+
+    async def test_log_failure_still_flushes(self):
+        fake = self._fake_agent()
+        flush = AsyncMock()
+        with patch.object(self.mod, "log_call", new=AsyncMock(side_effect=RuntimeError("worker down"))), patch.object(
+            self.mod, "_log", new=AsyncMock()
+        ):
+            wrote = await self.mod.persist_call_result(
+                fake, phone_number="+1", lead_name="", outcome="x", reason="", room="r", flush=flush
+            )
+        self.assertFalse(wrote)
+        self.assertFalse(fake._logged)
+        flush.assert_awaited_once()
+
+    async def test_log_is_bounded_by_timeout(self):
+        import asyncio
+
+        fake = self._fake_agent()
+
+        async def hang(*args, **kwargs):
+            await asyncio.sleep(10)
+
+        with patch.object(self.mod, "log_call", new=hang), patch.object(
+            self.mod, "FINAL_LOG_TIMEOUT_SECONDS", 0.05
+        ), patch.object(self.mod, "_log", new=AsyncMock()):
+            wrote = await asyncio.wait_for(
+                self.mod.persist_call_result(
+                    fake, phone_number="+1", lead_name="", outcome="x", reason="", room="r"
+                ),
+                timeout=2,
+            )
+        self.assertFalse(wrote)
+        self.assertFalse(fake._logged)
+
+    def test_redial_carries_full_metadata(self):
+        source = (ROOT / "agent.py").read_text(encoding="utf-8")
+        block = source[source.index("async def _request_redial") : source.index("def _end_reason")]
+        for key in (
+            '"call_opener": call_opener',
+            '"messaging_angle": messaging_angle',
+            '"pain_points": pain_points',
+            '"qualification_questions": qualification_questions',
+            '"company_name": lead_company_name',
+            '"scout_handoff_id": scout_handoff_id',
+            '"call_task_id": call_task_id',
+        ):
+            self.assertIn(key, block)
+        self.assertIn('call_task_id = str(data.get("call_task_id") or "").strip()', source)
+
+
+class LogCallPayloadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_log_call_sends_call_task_id(self):
+        import db
+
+        with patch("db.worker_configured", return_value=True), patch(
+            "db.worker_request", new=AsyncMock()
+        ) as req:
+            await db.log_call("+15551234567", "Sam", "booked", "demo", 12, "Jake: hi", room="call-1", call_task_id="task-1")
+        method, path, payload = req.call_args.args
+        self.assertEqual((method, path), ("POST", "/internal/calls"))
+        self.assertEqual(payload["call_task_id"], "task-1")
+        self.assertEqual(payload["room"], "call-1")
+
+
 class AgentSourceTests(unittest.TestCase):
     def test_dial_first_and_state_events(self):
         source = (ROOT / "agent.py").read_text(encoding="utf-8")
@@ -343,8 +570,13 @@ class AgentSourceTests(unittest.TestCase):
         self.assertIn("operator dropped the room", source)
         drop_block = source[source.index("Operator dropped — saving tape") :]
         # Transcript must hit D1 before R2 flush — entrypoint cancel left dialing stubs.
-        self.assertLess(drop_block.index("await log_call("), drop_block.index("await _flush_recordings()"))
-        self.assertIn('outcome = "operator_dropped" if dropped else "disconnected"', source)
+        # persist_call_result logs first, then flushes (behaviour covered by PersistCallResultTests).
+        self.assertIn("await persist_call_result(", drop_block)
+        self.assertNotIn("await _flush_recordings()", drop_block[: drop_block.index("await persist_call_result(")])
+        solo_block = source[source.index("Solo room timeout") :]
+        self.assertLess(solo_block.index("await persist_call_result("), solo_block.index("ctx.room.disconnect()"))
+        self.assertNotIn("await _flush_recordings()", solo_block[: solo_block.index("await persist_call_result(")])
+        self.assertIn('outcome="operator_dropped" if dropped else "disconnected"', source)
         self.assertIn("try_e164", source)
         self.assertNotIn("Native-audio model — skipping generate_reply", source)
         self.assertNotIn("status_file", source)
@@ -479,112 +711,6 @@ class PhoneNormalizeTests(unittest.TestCase):
             to_e164("+123")
         with self.assertRaises(ValueError):
             to_e164("+1234567890123456")
-
-
-class WorkerSourceTests(unittest.TestCase):
-    def test_empty_timeout_and_redial(self):
-        # sales-agent layout: TypeScript Worker at repo-root src/index.ts.
-        # neocortex uses a Python Worker under src/neocortex/ — Worker contract
-        # coverage lives in repo tests/voice/; skip this source-sniff here.
-        worker_ts = ROOT.parent / "src" / "index.ts"
-        if not worker_ts.is_file():
-            self.skipTest("TypeScript Worker src/index.ts not present (neocortex Python Worker)")
-        source = worker_ts.read_text(encoding="utf-8")
-        self.assertIn("emptyTimeout: 45", source)
-        self.assertIn('from "./phone"', source)
-        self.assertIn("toE164", source)
-        phone_ts = (ROOT.parent / "src" / "phone.ts").read_text(encoding="utf-8")
-        self.assertIn("export function toE164", phone_ts)
-        self.assertIn("tel:", phone_ts)
-        self.assertIn("country code", phone_ts)
-        self.assertIn("/internal/redial", source)
-        self.assertIn("company_profile_id", source)
-        self.assertIn("/api/profiles", source)
-        self.assertIn("/internal/profile", source)
-        self.assertIn("/internal/knowledge/search", source)
-        self.assertIn("KNOWLEDGE_INDEX", source)
-        self.assertIn("processKnowledgeIndex", source)
-        self.assertIn("/api/call-status", source)
-        self.assertIn("/api/call-progress", source)
-        self.assertIn("/api/recordings", source)
-        self.assertIn("/internal/recordings", source)
-        self.assertIn("countActiveRooms", source)
-        drop_fn = source[source.index("function isLineIdentity") : source.index("async function roomsForPhone")]
-        self.assertIn("updateRoomMetadata", drop_fn)
-        self.assertIn("removeParticipant", drop_fn)
-        self.assertIn("operator_drop", drop_fn)
-        self.assertIn("isLineIdentity", drop_fn)
-        self.assertIn("writeCallRow", drop_fn)
-        self.assertLess(drop_fn.index("updateRoomMetadata"), drop_fn.index("deleteRoom"))
-        self.assertIn("sip_", drop_fn)
-        self.assertIn("browser-", drop_fn)
-        self.assertIn("Saving tape", source)
-        self.assertIn("roomEgressConfig", source)
-        self.assertIn("agentRecordingKey", source)
-        self.assertNotIn('kind: "mix", r2_key: mixKey(roomName)', source)
-        rec = (ROOT.parent / "src" / "recordings.ts").read_text(encoding="utf-8")
-        self.assertIn("classifyRecordingKey", rec)
-        self.assertIn("forcePathStyle: true", rec)
-        self.assertIn("agentRecordingKey", rec)
-        self.assertIn("pickTapesForCall", rec)
-        self.assertIn("dedupeRecordingKinds", rec)
-        self.assertIn('name.startsWith("lead.")', rec)
-        self.assertIn('ext === "ogg"', rec)
-        self.assertIn("roomPhase", source)
-        desk = (ROOT.parent / "web" / "src" / "pages" / "DialPage.tsx").read_text(encoding="utf-8")
-        query = (ROOT.parent / "web" / "src" / "lib" / "query.ts").read_text(encoding="utf-8")
-        bookings = (ROOT.parent / "web" / "src" / "pages" / "BookingsPage.tsx").read_text(encoding="utf-8")
-        explain = (ROOT.parent / "web" / "src" / "lib" / "explain.ts").read_text(encoding="utf-8")
-        phone_web = (ROOT.parent / "web" / "src" / "lib" / "phone.ts").read_text(encoding="utf-8")
-        transcript = (ROOT.parent / "web" / "src" / "components" / "TranscriptModal.tsx").read_text(encoding="utf-8")
-        db = (ROOT.parent / "src" / "db" / "index.ts").read_text(encoding="utf-8")
-        self.assertIn("/api/call-progress", query)
-        self.assertIn("useCallProgress", desk)
-        self.assertIn("company_profile_id", desk)
-        self.assertNotIn('name="business_name"', desk)
-        self.assertNotIn('defaultValue="our service"', desk)
-        self.assertIn("toE164", phone_web)
-        self.assertIn("Jake is alone", desk)
-        self.assertIn("Saving tape", desk)
-        self.assertIn("Hangs up the phone", desk)
-        worker_explain = (ROOT.parent / "src" / "call-explain.ts").read_text(encoding="utf-8")
-        self.assertIn("Jake is alone", worker_explain)
-        self.assertIn("explainOutcome", explain)
-        self.assertIn("/api/recordings", query)
-        self.assertIn("No tape yet", transcript)
-        self.assertIn("Saving tape", transcript)
-        self.assertIn("ensureCallLogsRoomColumn", db)
-        self.assertIn("collectRecordings", source)
-        self.assertIn("Saved slots only", bookings)
-        self.assertIn("outcome} = 'booked'", db)
-        self.assertIn("Both sides", transcript)
-        self.assertNotIn("emptyTimeout: 300", source)
-        self.assertNotIn("emptyTimeout: 180", source)
-        self.assertIn("formatIsoLocal", explain)
-        self.assertIn("zoneParts", db)
-        self.assertIn("time_format", db)
-        self.assertNotIn("toISOString().slice(11, 16)", db)
-        gates = (ROOT.parent / "src" / "gates.ts").read_text(encoding="utf-8")
-        self.assertIn("/api/gates", source)
-        self.assertIn("/internal/gates", source)
-        self.assertIn("banglaBlocked", source)
-        self.assertIn("coerceUnlockedSettings", source)
-        self.assertIn("hello_test", source)
-        self.assertIn("BANGLA_VOICES", db)
-        self.assertIn("gate_en_hello_room", gates)
-        self.assertIn("wantsBangla", gates)
-        self.assertIn("jakeVoiced", gates)
-        self.assertIn("jake_voiced", source)
-        self.assertIn("bangla_unlocked", gates)
-        self.assertIn("GateStrip", desk)
-        self.assertIn("hello_test", desk)
-        sandbox = (ROOT.parent / "web" / "src" / "pages" / "SandboxPage.tsx").read_text(encoding="utf-8")
-        agent_page = (ROOT.parent / "web" / "src" / "pages" / "AgentPage.tsx").read_text(encoding="utf-8")
-        self.assertIn("English hello test", sandbox)
-        self.assertIn("Bangla hello", sandbox)
-        self.assertIn("GateStrip", sandbox)
-        self.assertIn("Bangla — locked", agent_page)
-        self.assertIn("GateStrip", agent_page)
 
 
 class RecorderTests(unittest.TestCase):
