@@ -137,7 +137,7 @@ def _int_query(request: Any, name: str, default: int) -> int:
 
 
 def _default_timezone(market: str) -> str:
-    return "Asia/Dhaka" if market == "bd" else "America/New_York"
+    return "Asia/Dhaka" if market == "bd" else "America/Chicago"
 
 
 def _normalize_time_format(value: str | None) -> str:

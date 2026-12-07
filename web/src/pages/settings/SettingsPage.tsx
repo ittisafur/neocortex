@@ -171,7 +171,7 @@ export function SettingsPage() {
                         const zone = document.getElementById("timezone") as HTMLSelectElement | null;
                         if (zone) {
                           zone.value =
-                            e.target.value === "bd" ? "Asia/Dhaka" : "America/New_York";
+                            e.target.value === "bd" ? "Asia/Dhaka" : "America/Chicago";
                         }
                       }}
                     >

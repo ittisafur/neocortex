@@ -1,7 +1,7 @@
 [project]
 name = "neocortex-voice"
 version = "0.1.0"
-description = "LiveKit Cloud Python voice agent for Neocortex (outbound dial + Gemini Live)"
+description = "LiveKit Cloud Python voice agent for Neocortex (outbound dial; Deepgram STT, Gemini LLM, Cartesia TTS)"
 requires-python = ">=3.12"
 dependencies = [
     "livekit-agents[google]==1.6.10",

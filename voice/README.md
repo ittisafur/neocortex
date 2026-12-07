@@ -1,6 +1,11 @@
 # Neocortex voice agent
 
-LiveKit Cloud–hosted Python agent (Gemini Live + SIP outbound). Talks to the Neocortex Worker over `WORKER_URL` for settings, prompts, bookings, and knowledge.
+LiveKit Cloud–hosted Python agent (SIP outbound). Talks to the Neocortex Worker over `WORKER_URL` for settings, prompts, bookings, and knowledge.
+
+Voice pipeline (cascaded, not a realtime model):
+
+- **English:** Deepgram `nova-3` STT → Gemini text LLM (`GEMINI_LLM_MODEL`, default `gemini-3.5-flash-lite`) → Cartesia `sonic-3` TTS (via LiveKit Inference).
+- **Bangla:** Google Cloud Speech `chirp_3` STT → Gemini text LLM → Google Cloud TTS (`bn-IN` voices). Needs `GOOGLE_CREDENTIALS` / `GCP_SERVICE_ACCOUNT_JSON`.
 
 Agent id (existing LiveKit Cloud agent): `CA_kPqLBeRcq556`  
 Project subdomain: `fns-poc-1-yxda85dr`  
@@ -25,7 +30,8 @@ Imports stay flat (`from prompts import …`) so the Docker `CMD` works unchange
    `https://neocortex.ittiworker.workers.dev`
 
 3. LiveKit injects `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` on Cloud — do not put those in `.env.secrets`.
-4. `.env.secrets` is gitignored; never commit it.
+4. `.env.secrets` (and `.env.secrets.*`, e.g. a production copy) is gitignored; never commit it.
+5. Default timezone is `America/Chicago` (`AGENT_TIMEZONE`); Bangladesh market uses `Asia/Dhaka`.
 
 ## Run locally
 
