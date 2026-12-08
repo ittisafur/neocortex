@@ -56,3 +56,22 @@ def test_voice_templates_defer_to_seller_line_and_are_accepted():
 def test_stale_stored_template_without_seller_line_is_refreshed():
     stale = DEFAULT_SYSTEM_PROMPT.replace("Follow the Seller line in company facts", "")
     assert not routes_mod._template_body_ok(stale)
+
+
+def test_english_template_has_speech_guidance_and_still_passes_self_heal():
+    assert "HOW YOU SOUND" in DEFAULT_SYSTEM_PROMPT
+    assert "Before any tool call, say a short lead-in" in DEFAULT_SYSTEM_PROMPT
+    assert "Do not restart your sentence" in DEFAULT_SYSTEM_PROMPT
+    assert routes_mod._template_body_ok(DEFAULT_SYSTEM_PROMPT)
+
+
+def test_voice_agent_copy_matches_worker_templates():
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[2] / "voice" / "prompts.py"
+    spec = importlib.util.spec_from_file_location("voice_prompts", path)
+    assert spec and spec.loader
+    voice = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(voice)
+    assert voice.DEFAULT_SYSTEM_PROMPT == DEFAULT_SYSTEM_PROMPT
+    assert voice.BANGLA_SYSTEM_PROMPT == BANGLA_SYSTEM_PROMPT
