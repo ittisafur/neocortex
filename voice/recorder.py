@@ -12,6 +12,10 @@ from api_client import worker_configured, worker_request
 
 logger = logging.getLogger("neocortex-recorder")
 
+# Per-file POST budget. Uploads run concurrently, so the whole flush is about
+# one upload long; tools.RECORDING_UPLOAD_TIMEOUT_SECONDS bounds the total.
+UPLOAD_REQUEST_TIMEOUT_SECONDS = 25.0
+
 
 def _kind_for(identity: str) -> str:
     low = (identity or "").lower()
@@ -149,6 +153,8 @@ class CallRecorder:
         self._rio_path: Optional[Path] = None
         self._t0 = time.monotonic()
         self._segments: list[tuple[str, str]] = []
+        self._flush_task: Optional[asyncio.Future] = None
+        self.upload_errors: list[str] = []
 
     def attach(self, room: Any) -> None:
         try:
@@ -404,23 +410,25 @@ class CallRecorder:
             logger.warning("ogg downmix skipped: %s", exc)
         return None
 
-    async def flush_and_upload(self) -> int:
-        if self._uploaded:
-            return 0
-        self._stopped = True
-        if self._rio is not None:
-            try:
-                await self._rio.aclose()
-            except Exception as exc:
-                logger.warning("RecorderIO close failed: %s", exc)
-        for task in self._tasks:
-            task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
-        await self._transcribe_captured()
-        if not worker_configured():
-            return 0
-        uploaded = 0
+    async def flush_and_upload(self, *, transcribe: bool = False) -> int:
+        """Stop capture and upload jake/lead/mix WAVs once.
+
+        Single-flight: the hang-up path and the job shutdown callback may both
+        call this; later callers join the in-flight upload instead of racing it.
+        The returned count excludes failures; their reasons (repr, HTTP status,
+        body snippet) are in `upload_errors`.
+
+        Offline STT (`transcribe=True`) is off by default: the call log is now
+        written before the flush, so its transcript can no longer use the
+        result, and it used to eat the whole upload budget (the 2026-12-07
+        test call timed out after 20 s; the lead WAV landed 35 s in).
+        """
+        if self._flush_task is None:
+            self._flush_task = asyncio.ensure_future(self._flush_and_upload(transcribe))
+        return await asyncio.shield(self._flush_task)
+
+    def _build_payloads(self) -> list[tuple[str, bytes, str]]:
+        """CPU/subprocess work (WAV encode, ffmpeg downmix, mix); run off the event loop."""
         by_kind: dict[str, tuple[bytes, int]] = {}
         for identity, pcm in self._pcm.items():
             if not pcm:
@@ -435,26 +443,59 @@ class CallRecorder:
         mix = self._rio_mono_wav() or self._mix()
         if mix:
             payloads.append(("mix", mix, "audio/wav"))
-        for kind, blob, content_type in payloads:
-            try:
-                import base64
+        return payloads
 
-                await worker_request(
-                    "POST",
-                    "/internal/recordings",
-                    {
-                        "room": self.room_name,
-                        "phone": self.phone,
-                        "kind": kind,
-                        "filename": f"{kind}.ogg" if content_type == "audio/ogg" else f"{kind}.wav",
-                        "content_type": content_type,
-                        "data_base64": base64.b64encode(blob).decode("ascii"),
-                    },
-                    timeout=60.0,
-                )
-                uploaded += 1
+    async def _upload_one(self, kind: str, blob: bytes, content_type: str) -> None:
+        import base64
+
+        await worker_request(
+            "POST",
+            "/internal/recordings",
+            {
+                "room": self.room_name,
+                "phone": self.phone,
+                "kind": kind,
+                "filename": f"{kind}.ogg" if content_type == "audio/ogg" else f"{kind}.wav",
+                "content_type": content_type,
+                "data_base64": base64.b64encode(blob).decode("ascii"),
+            },
+            timeout=UPLOAD_REQUEST_TIMEOUT_SECONDS,
+        )
+
+    async def _flush_and_upload(self, transcribe: bool) -> int:
+        if self._uploaded:
+            return 0
+        self._stopped = True
+        self.upload_errors = []
+        if self._rio is not None:
+            try:
+                await self._rio.aclose()
             except Exception as exc:
-                logger.warning("upload %s failed: %s", kind, exc)
+                logger.warning("RecorderIO close failed: %r", exc)
+        for task in self._tasks:
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        if transcribe:
+            await self._transcribe_captured()
+        if not worker_configured():
+            return 0
+        payloads = await asyncio.to_thread(self._build_payloads)
+        if not payloads:
+            logger.info("no call audio captured — nothing to upload")
+            return 0
+        results = await asyncio.gather(
+            *(self._upload_one(kind, blob, ctype) for kind, blob, ctype in payloads),
+            return_exceptions=True,
+        )
+        uploaded = 0
+        for (kind, blob, _ctype), result in zip(payloads, results):
+            if isinstance(result, BaseException):
+                msg = f"{kind} ({len(blob)} B): {result!r}"
+                self.upload_errors.append(msg)
+                logger.warning("upload %s", msg)
+            else:
+                uploaded += 1
         if uploaded:
             self._uploaded = True
         return uploaded

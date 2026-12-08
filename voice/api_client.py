@@ -29,10 +29,31 @@ def _headers() -> dict[str, str]:
     }
 
 
+ERROR_BODY_SNIPPET_CHARS = 300
+
+
+class WorkerRequestError(httpx.HTTPStatusError):
+    """Non-2xx Worker reply; str() carries the status and a body snippet."""
+
+    def __init__(self, method: str, path: str, response: httpx.Response) -> None:
+        self.status_code = response.status_code
+        try:
+            body = response.text
+        except Exception:
+            body = ""
+        self.body_snippet = " ".join((body or "").split())[:ERROR_BODY_SNIPPET_CHARS]
+        super().__init__(
+            f"{method} {path} -> HTTP {self.status_code}: {self.body_snippet or '<empty body>'}",
+            request=response.request,
+            response=response,
+        )
+
+
 def _sync_request(method: str, path: str, payload: Optional[dict[str, Any]], timeout: float) -> Any:
     with httpx.Client(timeout=timeout) as client:
         res = client.request(method, f"{_base()}{path}", headers=_headers(), json=payload)
-        res.raise_for_status()
+        if res.status_code >= 400:
+            raise WorkerRequestError(method, path, res)
         return res.json()
 
 

@@ -60,6 +60,19 @@ SESSION_START_TIMEOUT = 12
 OPENING_SAY_TIMEOUT = 15
 HELLO_TEST_LISTEN_SECONDS = 12
 GCP_JSON_PATH = "/tmp/neocortex-gcp.json"
+# livekit-agents 1.6.10's default streaming TurnDetector rejects a VAD whose
+# min_silence_duration is below (MIN_SILENCE_DURATION_MS + 50) / 1000 = 0.25s
+# (voice/audio_recognition.py::_check_vad_silence_requirement). Keep a margin.
+MIN_VAD_SILENCE_S = 0.3
+# Jake must be audibly speaking within this long of the answer, else retry once.
+OPENER_DEADLINE_SECONDS = 8.0
+# After the opener, this long with no speech from either side means a dead line.
+DEAD_AIR_SECONDS = 30.0
+SOLO_POLL_SECONDS = 0.5
+HANGUP_API_TIMEOUT_SECONDS = 3.0
+LOG_DRAIN_SECONDS = 3.0
+SIP_CALL_STATUS_ATTR = "sip.callStatus"
+SIP_ENDED_STATUSES = frozenset({"hangup", "disconnected"})
 
 
 def _metadata_operator_drop(raw: Any) -> bool:
@@ -108,7 +121,23 @@ def _looks_like_lead_done(text: str) -> bool:
     )
 
 
+_PENDING_LOGS: set[asyncio.Task] = set()
+
+
+async def _ship_log(level: str, msg: str, detail: str) -> None:
+    try:
+        await asyncio.wait_for(log_error("agent", msg, detail, level), timeout=10)
+    except Exception:
+        pass
+
+
 async def _log(level: str, msg: str, detail: str = "") -> None:
+    """Log locally now; ship to the Worker in the background.
+
+    Each Worker round trip takes 1-5 s. Awaiting it inline delayed the
+    opener after answer and every hang-up path (the solo watcher waited
+    on one before it even started persisting the call).
+    """
     if level == "info":
         logger.info(msg)
     elif level == "warning":
@@ -116,9 +145,102 @@ async def _log(level: str, msg: str, detail: str = "") -> None:
     else:
         logger.error(msg)
     try:
-        await log_error("agent", msg, detail, level)
-    except Exception:
-        pass
+        task = asyncio.get_running_loop().create_task(_ship_log(level, msg, detail))
+    except RuntimeError:
+        return
+    _PENDING_LOGS.add(task)
+    task.add_done_callback(_PENDING_LOGS.discard)
+
+
+async def _drain_logs(timeout: float = LOG_DRAIN_SECONDS) -> None:
+    pending = [t for t in _PENDING_LOGS if not t.done()]
+    if pending:
+        await asyncio.wait(pending, timeout=timeout)
+
+
+def _vad_min_silence(settings: dict[str, Any]) -> float:
+    """VAD min_silence_duration in seconds, never below MIN_VAD_SILENCE_S."""
+    silence_ms = int(settings.get("vad_silence_ms") or 400)
+    end_name = str(settings.get("vad_end_sensitivity") or "HIGH").upper()
+    min_silence = silence_ms / 1000.0
+    if end_name != "LOW":
+        min_silence *= 0.5
+    return max(MIN_VAD_SILENCE_S, min_silence)
+
+
+def _sip_call_ended(attributes: Any) -> bool:
+    """True when a SIP participant's attributes say the phone leg is over."""
+    try:
+        status = str((attributes or {}).get(SIP_CALL_STATUS_ATTR) or "").strip().lower()
+    except AttributeError:
+        return False
+    return status in SIP_ENDED_STATUSES
+
+
+def _is_lead_participant(participant: Any, sip_identity: Optional[str]) -> bool:
+    """The lead is the dialled SIP leg (or, in the sandbox, any SIP/browser caller)."""
+    identity = str(getattr(participant, "identity", "") or "")
+    if sip_identity:
+        return identity == sip_identity
+    low = identity.lower()
+    return low.startswith("sip_") or low.startswith("browser-")
+
+
+def _dead_air_outcome(lead_spoke: bool) -> str:
+    return "abandoned" if lead_spoke else "no_answer"
+
+
+async def _release_session(sess: Any, agent: Any) -> None:
+    """Tear down a session, including one whose start() failed part-way.
+
+    In livekit-agents 1.6.10 AgentActivity.start() sets agent._activity before
+    _start_session() runs, so a start that raises (e.g. the TurnDetector VAD
+    check) leaves agent._activity set while AgentSession._started stays False.
+    AgentSession.aclose() returns early for a session that never started, so
+    the stale activity survives and the next start() with the same agent
+    raises "cannot start agent: an activity is already running".
+    """
+    if sess is None:
+        return
+    if getattr(sess, "_started", False):
+        try:
+            await sess.aclose()
+        except Exception as exc:
+            logger.warning("session aclose failed: %s", exc)
+    else:
+        activity = getattr(sess, "_activity", None)
+        if activity is not None:
+            try:
+                await activity.aclose()
+            except Exception as exc:
+                logger.warning("half-started activity close failed: %s", exc)
+            try:
+                sess._activity = None
+            except Exception:
+                pass
+        room_io = getattr(sess, "_room_io", None)
+        if room_io is not None:
+            try:
+                await room_io.aclose()
+            except Exception as exc:
+                logger.warning("half-started room io close failed: %s", exc)
+            try:
+                sess._room_io = None
+            except Exception:
+                pass
+        try:
+            from livekit.agents import get_job_context
+
+            job_ctx = get_job_context(required=False)
+        except Exception:
+            job_ctx = None
+        # Let the replacement session become primary (recording, session host).
+        if job_ctx is not None and getattr(job_ctx, "_primary_agent_session", None) is sess:
+            job_ctx._primary_agent_session = None
+    # Fallback when the activity's own aclose() raised before clearing it.
+    stale = getattr(agent, "_activity", None) if agent is not None else None
+    if stale is not None and getattr(stale, "_session", None) is sess:
+        agent._activity = None
 
 
 def _filter_kwargs(fn, kwargs: dict) -> dict:
@@ -241,14 +363,9 @@ def _make_session(_system_prompt: str, settings: dict[str, Any]) -> AgentSession
 
 
 def _build_vad(settings: dict[str, Any]):
-    silence_ms = int(settings.get("vad_silence_ms") or 400)
     prefix_ms = int(settings.get("vad_prefix_padding_ms") or 200)
-    end_name = str(settings.get("vad_end_sensitivity") or "HIGH").upper()
-    min_silence = max(0.2, silence_ms / 1000.0)
-    if end_name != "LOW":
-        min_silence = max(0.2, min_silence * 0.5)
     kwargs = {
-        "min_silence_duration": min_silence,
+        "min_silence_duration": _vad_min_silence(settings),
         "prefix_padding_duration": max(0.1, prefix_ms / 1000.0),
     }
     return silero.VAD.load(**_filter_kwargs(silero.VAD.load, kwargs))
@@ -358,6 +475,15 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     operator_dropped = False
     operator_drop_event = asyncio.Event()
     solo_task: Optional[asyncio.Task] = None
+    dead_air_task: Optional[asyncio.Task] = None
+    # Set once the phone leg is answered (or the sandbox browser joined).
+    answered = False
+    # One teardown per call: the first of lead drop / SIP hangup status / dead
+    # air / solo room / "Jake could not speak" wins; the main path joins it.
+    end_task: Optional[asyncio.Task] = None
+    call_over = asyncio.Event()
+    lead_identity: Optional[str] = f"sip_{phone_number}" if phone_number else None
+    speech: dict[str, Any] = {"last": time.monotonic(), "user": "listening", "agent": "initializing", "lead_spoke": False}
 
     async def _request_redial() -> None:
         if hello_test or not phone_number or attempt >= MAX_ATTEMPTS:
@@ -411,8 +537,14 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         try:
             uploaded = await asyncio.wait_for(rec.flush_and_upload(), timeout=RECORDING_UPLOAD_TIMEOUT_SECONDS)
             await _log("info", f"uploaded {uploaded} recording files")
+            errors = list(getattr(rec, "upload_errors", None) or [])
+            if errors:
+                await _log("warning", f"recorder upload failed: {'; '.join(errors)}"[:500])
+        except asyncio.TimeoutError:
+            # str(TimeoutError()) is empty: that is the blank 2026-12-07 log line.
+            await _log("warning", f"recorder upload failed: timed out after {RECORDING_UPLOAD_TIMEOUT_SECONDS:.0f}s")
         except Exception as exc:
-            await _log("warning", f"recorder upload failed: {exc}")
+            await _log("warning", f"recorder upload failed: {exc!r}"[:500])
 
     def _mark_operator_drop() -> None:
         nonlocal operator_dropped
@@ -436,11 +568,143 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             except Exception:
                 continue
 
+    async def _hang_up(reason: str) -> None:
+        """Drop the phone leg and the room now (both API calls time-bounded)."""
+        try:
+            # JobContext.delete_room: server-side delete disconnects everyone,
+            # including the SIP participant (the carrier gets a BYE).
+            await asyncio.wait_for(asyncio.shield(ctx.delete_room()), timeout=HANGUP_API_TIMEOUT_SECONDS)
+        except Exception as exc:
+            logger.warning("delete_room failed: %r", exc)
+        if agent is not None:
+            try:
+                # Existing hang-up helper: removes the SIP participant (if the
+                # delete above failed), leaves the room, shuts the session/job.
+                await asyncio.wait_for(agent._disconnect(reason), timeout=HANGUP_API_TIMEOUT_SECONDS + 2)
+            except Exception as exc:
+                logger.warning("agent disconnect failed: %r", exc)
+            return
+        try:
+            await ctx.room.disconnect()
+        except Exception:
+            pass
+        try:
+            ctx.shutdown(reason)
+        except Exception:
+            pass
+
+    async def _end_call_now(outcome: str, reason: str) -> None:
+        """Log the outcome and tear the call down together, then upload."""
+        try:
+            await _log("warning", f"Ending call — {outcome}: {reason}")
+            if agent is not None:
+                agent._ending = True
+            log_first = persist_call_result(
+                agent,
+                phone_number=phone_number,
+                lead_name=lead_name,
+                outcome=outcome,
+                reason=reason,
+                room=ctx.room.name,
+                call_task_id=call_task_id,
+            )
+            await asyncio.gather(log_first, _hang_up(outcome), return_exceptions=True)
+        finally:
+            call_over.set()
+        # Upload after: the log is already written (persist skips it), so this
+        # only flushes. Also joined by the shutdown callback if we get cancelled.
+        await persist_call_result(
+            agent,
+            phone_number=phone_number,
+            lead_name=lead_name,
+            outcome=outcome,
+            reason=reason,
+            room=ctx.room.name,
+            call_task_id=call_task_id,
+            flush=_flush_recordings,
+        )
+
+    def _request_end(outcome: str, reason: str) -> Optional[asyncio.Task]:
+        nonlocal end_task
+        if end_task is not None:
+            return end_task
+        if operator_dropped:
+            return None
+        if agent is not None and (getattr(agent, "_logged", False) or getattr(agent, "_ending", False)):
+            # end_call / booking watchdog already owns the hang-up.
+            return None
+        end_task = asyncio.create_task(_end_call_now(outcome, reason))
+        return end_task
+
+    def _lead_left_outcome() -> str:
+        if agent is not None and getattr(agent, "_booked_at", None):
+            return "booked"
+        turns = list(getattr(agent, "_turns", None) or [])
+        if any(line.startswith("Jake:") for line in turns):
+            return "disconnected"
+        return "abandoned"
+
+    def _lead_gone(why: str) -> None:
+        nonlocal had_remote
+        if not answered or call_over.is_set() or end_task is not None:
+            return
+        had_remote = True
+        logger.info("Lead left — %s", why)
+        _request_end(_lead_left_outcome(), _end_reason(why))
+
+    def _on_participant_disconnected(participant: Any, *_args: Any) -> None:
+        try:
+            if _is_lead_participant(participant, lead_identity):
+                _lead_gone("lead hung up")
+        except Exception as exc:
+            logger.warning("participant_disconnected: %s", exc)
+
+    def _on_participant_attributes(changed: Any, participant: Any = None, *_args: Any) -> None:
+        try:
+            if participant is not None and _is_lead_participant(participant, lead_identity) and _sip_call_ended(changed):
+                status = str((changed or {}).get(SIP_CALL_STATUS_ATTR) or "")
+                _lead_gone(f"sip.callStatus={status}")
+        except Exception as exc:
+            logger.warning("participant_attributes_changed: %s", exc)
+
+    def _mark_speech(old: Any, new: Any, who: str) -> None:
+        speech[who] = str(new or "")
+        active = ("speaking", "thinking")
+        if str(new or "") in active or str(old or "") in active:
+            speech["last"] = time.monotonic()
+        if who == "user" and new == "speaking":
+            speech["lead_spoke"] = True
+
+    async def _dead_air_watch() -> None:
+        """After the opener: no speech either way for DEAD_AIR_SECONDS = dead line."""
+        speech["last"] = time.monotonic()
+        while not call_over.is_set():
+            await asyncio.sleep(1)
+            now = time.monotonic()
+            if speech["user"] == "speaking" or speech["agent"] in ("speaking", "thinking"):
+                speech["last"] = now
+                continue
+            if now - speech["last"] < DEAD_AIR_SECONDS:
+                continue
+            await _log("warning", f"Dead line — no speech for {DEAD_AIR_SECONDS:.0f}s after the opener")
+            _request_end(
+                _dead_air_outcome(bool(speech["lead_spoke"])),
+                f"dead line — no speech for {DEAD_AIR_SECONDS:.0f}s after the opener",
+            )
+            return
+
     async def _solo_watch() -> None:
+        """Backstop for a missed participant_disconnected event.
+
+        It used to take SOLO_SECONDS plus a full poll tick to arm, then await
+        a 1-5 s Worker log round trip before it even started persisting.
+        """
         nonlocal had_remote, solo_killed
         solo_since: float | None = None
         while True:
-            await asyncio.sleep(1)
+            await asyncio.sleep(SOLO_POLL_SECONDS)
+            if call_over.is_set() or end_task is not None:
+                return
             if operator_dropped or _room_operator_drop(ctx.room):
                 _mark_operator_drop()
                 return
@@ -452,41 +716,26 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 had_remote = True
                 solo_since = None
                 continue
+            now = time.monotonic()
             if solo_since is None:
-                solo_since = time.time()
+                solo_since = now
+            if now - solo_since < SOLO_SECONDS:
                 continue
-            if time.time() - solo_since < SOLO_SECONDS:
-                continue
-            if agent and getattr(agent, "_logged", False):
+            if agent and (getattr(agent, "_logged", False) or getattr(agent, "_ending", False)):
                 return
             solo_killed = True
             outcome = "abandoned" if had_remote else "no_answer"
             await _log("warning", f"Solo room timeout — {outcome}")
-            # Log before the (slow) recording upload, like the disconnect path.
-            await persist_call_result(
-                agent,
-                phone_number=phone_number,
-                lead_name=lead_name,
-                outcome=outcome,
-                reason=_end_reason("solo room after 10s"),
-                room=ctx.room.name,
-                call_task_id=call_task_id,
-                flush=_flush_recordings,
-            )
-            try:
-                await ctx.room.disconnect()
-            except Exception:
-                pass
-            try:
-                ctx.shutdown("solo room")
-            except Exception:
-                pass
+            # _end_call_now logs before the (slow) recording upload.
+            _request_end(outcome, _end_reason("solo room after 10s"))
             return
 
     try:
         await ctx.connect()
         await _log("info", f"Connected to LiveKit room: {ctx.room.name}")
         solo_task = asyncio.create_task(_solo_watch())
+        ctx.room.on("participant_disconnected", _on_participant_disconnected)
+        ctx.room.on("participant_attributes_changed", _on_participant_attributes)
         await _log("info", "Fetching settings")
         settings = await fetch_settings()
         if meta_language:
@@ -566,6 +815,14 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             language=str(settings.get("language") or "en-US"),
         )
         agent.recorder.attach(ctx.room)
+
+        async def _flush_on_shutdown() -> None:
+            await _flush_recordings()
+
+        try:
+            ctx.add_shutdown_callback(_flush_on_shutdown)
+        except Exception as exc:
+            logger.warning("shutdown flush hook skipped: %s", exc)
         await _log("info", "Agent constructed")
 
         try:
@@ -586,6 +843,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
 
         def _on_user_state(ev) -> None:
             try:
+                _mark_speech(getattr(ev, "old_state", None), getattr(ev, "new_state", None), "user")
                 if getattr(ev, "new_state", None) == "speaking":
                     asyncio.create_task(_log("info", "Lead speaking"))
                 if getattr(ev, "old_state", None) == "speaking" and getattr(ev, "new_state", None) == "listening":
@@ -595,6 +853,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
 
         def _on_agent_state(ev) -> None:
             try:
+                _mark_speech(getattr(ev, "old_state", None), getattr(ev, "new_state", None), "agent")
                 if getattr(ev, "new_state", None) == "speaking":
                     asyncio.create_task(_log("info", "Jake speaking"))
                 agent.notify_agent_state(str(getattr(ev, "new_state", "") or ""))
@@ -646,6 +905,8 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 text = getattr(ev, "transcript", "") or ""
                 if text.strip():
                     logger.info("Lead heard: %s", text[:80])
+                    speech["last"] = time.monotonic()
+                    speech["lead_spoke"] = True
                 agent.append_turn("Lead", text)
                 if _looks_like_lead_hangup(text) or (
                     getattr(agent, "_booked_at", None) and _looks_like_lead_done(text)
@@ -664,21 +925,6 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 sess.on("user_input_transcribed", _on_user_transcript)
             except Exception as exc:
                 logger.warning("metrics listener skipped: %s", exc)
-
-        async def _close_session(sess: Optional[AgentSession]) -> None:
-            if sess is None:
-                return
-            for name in ("aclose", "shutdown"):
-                closer = getattr(sess, name, None)
-                if closer is None:
-                    continue
-                try:
-                    result = closer() if name == "aclose" else closer()
-                    if asyncio.iscoroutine(result):
-                        await result
-                    return
-                except Exception:
-                    continue
 
         async def _start_session(sess: AgentSession) -> None:
             agent.voice_session = sess
@@ -719,9 +965,13 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             await _log("warning", f"Restarting Gemini session — {reason}")
             old = session
             try:
-                await asyncio.wait_for(_close_session(old), timeout=5)
+                # A failed start() leaves agent._activity set and aclose() is a
+                # no-op for a never-started session; release both explicitly.
+                await asyncio.wait_for(_release_session(old, agent), timeout=5)
             except Exception as exc:
-                await _log("warning", f"old session close: {exc}")
+                await _log("warning", f"old session close: {exc!r}")
+            if getattr(agent, "_activity", None) is not None:
+                agent._activity = None
             try:
                 session = _make_session(system_prompt, settings)
             except Exception as exc:
@@ -731,7 +981,6 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             await _attach_recorder(session)
             return session
 
-        _bind_session(session)
         agent.voice_session = session
         await _log(
             "info",
@@ -794,6 +1043,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 return
             finally:
                 sip_in_progress = False
+            answered = True
             await _log("info", f"Call ANSWERED — {phone_number}")
             try:
                 await ctx.wait_for_participant(identity=sip_identity)
@@ -805,27 +1055,9 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 await ctx.wait_for_participant()
             except Exception as exc:
                 await _log("warning", f"wait_for_participant: {exc}")
+            answered = True
 
         setup_in_progress = False
-
-        try:
-            await _start_session(session)
-        except Exception as exc:
-            await _log("warning", f"Gemini start failed: {exc}")
-            try:
-                await _fresh_session("start failed")
-            except Exception as exc2:
-                await _log("error", f"Gemini restart failed: {exc2}")
-        await _log(
-            "info",
-            "Agent session started",
-            (
-                f"voice={settings.get('voice')} vad={settings.get('vad_silence_ms')}ms "
-                f"end={settings.get('vad_end_sensitivity')} {_pipeline_label(settings)} "
-                f"llm={os.getenv('GEMINI_LLM_MODEL') or 'gemini-3.5-flash-lite'} "
-                f"think={os.getenv('GEMINI_THINKING_LEVEL') or 'n/a'}"
-            ),
-        )
 
         opening = opening_line(
             settings.get("persona_name") or "Jake",
@@ -854,7 +1086,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             await asyncio.sleep(0.4)
             return bool(rec.jake_voiced())
 
-        async def _speak_opening() -> None:
+        async def _speak_opening() -> bool:
             spoken = False
             started = time.time()
             try:
@@ -872,11 +1104,95 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                     agent.append_turn("Jake", opening)
                 await _log("info", f"Opening spoken ({time.time() - started:.1f}s)")
                 await _report_gate("bn_hello" if _is_bangla(settings) else "en_hello", True)
-            else:
-                await _log("warning", "Opening say failed — Jake may be silent")
+                return True
+            # speak_text() can also return True after 0.8 s with no "speaking"
+            # state at all; only count it when the agent really played audio.
+            if spoken and agent.audio_started.is_set():
+                # Audio went out (agent state hit "speaking"); only the tap missed it.
+                if not any(line.startswith("Jake:") for line in agent._turns):
+                    agent.append_turn("Jake", opening)
+                await _log("warning", "Opening played but the recorder caught no Jake audio")
+                return True
+            await _log("warning", "Opening say failed — Jake may be silent")
+            return False
 
-        await _attach_recorder(session)
-        await _speak_opening()
+        async def _bring_up(fresh: bool, reason: str) -> bool:
+            """Start (or restart) the session and play the opener.
+
+            True once Jake has played audio. False if he is not audible within
+            OPENER_DEADLINE_SECONDS, the start failed, or the call ended meanwhile.
+            """
+            agent.audio_started.clear()
+
+            async def _run() -> bool:
+                if fresh:
+                    await _fresh_session(reason)
+                else:
+                    try:
+                        await _start_session(session)
+                    except Exception as exc:
+                        await _log("warning", f"Gemini start failed: {exc}")
+                        raise
+                await _log(
+                    "info",
+                    "Agent session started",
+                    (
+                        f"voice={settings.get('voice')} vad={settings.get('vad_silence_ms')}ms "
+                        f"end={settings.get('vad_end_sensitivity')} min_silence={_vad_min_silence(settings):.2f}s "
+                        f"{_pipeline_label(settings)} "
+                        f"llm={os.getenv('GEMINI_LLM_MODEL') or 'gemini-3.5-flash-lite'} "
+                        f"think={os.getenv('GEMINI_THINKING_LEVEL') or 'n/a'}"
+                    ),
+                )
+                await _attach_recorder(session)
+                return await _speak_opening()
+
+            run = asyncio.create_task(_run())
+            voiced = asyncio.create_task(agent.audio_started.wait())
+            over = asyncio.create_task(call_over.wait())
+            try:
+                await asyncio.wait({run, voiced, over}, timeout=OPENER_DEADLINE_SECONDS, return_when=asyncio.FIRST_COMPLETED)
+                if not run.done() and agent.audio_started.is_set() and not call_over.is_set():
+                    # Jake is audible: let the opener finish (bounded by OPENING_SAY_TIMEOUT).
+                    await asyncio.wait({run, over}, return_when=asyncio.FIRST_COMPLETED)
+                if call_over.is_set():
+                    return False
+                if run.done():
+                    try:
+                        return bool(run.result())
+                    except Exception as exc:
+                        if fresh:
+                            await _log("error", f"Gemini restart failed: {exc!r}")
+                        return False
+                await _log("warning", f"Jake not audible {OPENER_DEADLINE_SECONDS:.0f}s after start")
+                return False
+            finally:
+                for t in (voiced, over):
+                    t.cancel()
+                if not run.done():
+                    run.cancel()
+                    try:
+                        await run
+                    except (asyncio.CancelledError, Exception):
+                        pass
+
+        jake_spoke = await _bring_up(False, "")
+        if not jake_spoke and end_task is None and not call_over.is_set():
+            await _log("warning", "Jake silent after answer — retrying once with a fresh session")
+            jake_spoke = await _bring_up(True, "opener did not play")
+        if not jake_spoke:
+            if end_task is None and not call_over.is_set():
+                await _log("error", "Jake could not speak after one retry — hanging up")
+                _request_end("failed", "agent could not speak")
+            if end_task is not None:
+                try:
+                    await asyncio.shield(end_task)
+                except Exception:
+                    pass
+            return
+
+        if not hello_test:
+            dead_air_task = asyncio.create_task(_dead_air_watch())
 
         if hello_test:
             await _log("info", f"Hello test — listening {HELLO_TEST_LISTEN_SECONDS}s then hangup")
@@ -924,36 +1240,45 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         disc_task = asyncio.create_task(disconnect_event.wait())
         drop_task = asyncio.create_task(operator_drop_event.wait())
         poll_task = asyncio.create_task(_poll_operator_drop())
+        over_task = asyncio.create_task(call_over.wait())
         try:
             done, pending = await asyncio.wait(
-                {disc_task, drop_task, poll_task},
+                {disc_task, drop_task, poll_task, over_task},
                 timeout=3600,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if not done:
                 await _log("warning", "Call reached 1-hour safety timeout")
         finally:
-            for task in (disc_task, drop_task, poll_task):
+            for task in (disc_task, drop_task, poll_task, over_task):
                 if not task.done():
                     task.cancel()
-        dropped = operator_dropped or _room_operator_drop(ctx.room)
-        if dropped:
-            await _log("info", "Operator dropped — saving tape")
-            await _interrupt_speech()
-            await asyncio.sleep(OPERATOR_DROP_DRAIN_SECONDS)
-        await _log("info", "Session ending")
-        # Persist transcript before slow R2 upload / aclose — entrypoint cancel
-        # was leaving call_logs stuck on reason=dialing with empty transcript.
-        await persist_call_result(
-            agent,
-            phone_number=phone_number,
-            lead_name=lead_name,
-            outcome="operator_dropped" if dropped else "disconnected",
-            reason="operator dropped the room" if dropped else _end_reason("remote hangup or session end"),
-            room=ctx.room.name,
-            call_task_id=call_task_id,
-            flush=_flush_recordings,
-        )
+        dropped = (operator_dropped or _room_operator_drop(ctx.room)) and end_task is None
+        if end_task is not None:
+            # Lead drop / SIP hangup / dead air / solo room already logged and
+            # tore down the call; wait for its upload.
+            try:
+                await asyncio.shield(end_task)
+            except Exception:
+                pass
+        else:
+            if dropped:
+                await _log("info", "Operator dropped — saving tape")
+                await _interrupt_speech()
+                await asyncio.sleep(OPERATOR_DROP_DRAIN_SECONDS)
+            await _log("info", "Session ending")
+            # Persist transcript before slow R2 upload / aclose — entrypoint cancel
+            # was leaving call_logs stuck on reason=dialing with empty transcript.
+            await persist_call_result(
+                agent,
+                phone_number=phone_number,
+                lead_name=lead_name,
+                outcome="operator_dropped" if dropped else "disconnected",
+                reason="operator dropped the room" if dropped else _end_reason("remote hangup or session end"),
+                room=ctx.room.name,
+                call_task_id=call_task_id,
+                flush=_flush_recordings,
+            )
         heard = bool(agent.recorder and agent.recorder.jake_voiced())
         if heard and getattr(agent, "_booked_at", None) and not _is_bangla(settings):
             await _report_gate("en_booking", True)
@@ -976,12 +1301,15 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             except Exception:
                 pass
     finally:
-        if solo_task is not None:
-            solo_task.cancel()
+        for watcher in (solo_task, dead_air_task):
+            if watcher is None:
+                continue
+            watcher.cancel()
             try:
-                await solo_task
+                await watcher
             except (asyncio.CancelledError, Exception):
                 pass
+        await _drain_logs()
 
 
 def _worker_options() -> agents.WorkerOptions:

@@ -30,7 +30,8 @@ LEAD_HANGUP_MARKERS = (
 
 
 FINAL_LOG_TIMEOUT_SECONDS = 15.0
-RECORDING_UPLOAD_TIMEOUT_SECONDS = 20.0
+# Uploads run concurrently (recorder.UPLOAD_REQUEST_TIMEOUT_SECONDS each).
+RECORDING_UPLOAD_TIMEOUT_SECONDS = 30.0
 
 
 async def _warn(msg: str) -> None:
@@ -231,7 +232,7 @@ class BookingAgent(Agent):
     async def _speak_goodbye(self) -> None:
         await self.speak_text(HANGUP_LINE, allow_interruptions=False)
 
-    async def _disconnect(self) -> None:
+    async def _disconnect(self, reason: str = "end_call") -> None:
         room = getattr(self.job_ctx, "room", None)
         identity = self.sip_identity
         if room is not None and identity:
@@ -257,7 +258,7 @@ class BookingAgent(Agent):
                 except Exception:
                     pass
         try:
-            self.job_ctx.shutdown("end_call")
+            self.job_ctx.shutdown(reason)
         except Exception:
             pass
 
@@ -267,8 +268,13 @@ class BookingAgent(Agent):
                 self.recorder.flush_and_upload(), timeout=RECORDING_UPLOAD_TIMEOUT_SECONDS
             )
             logger.info("uploaded %s recording files", uploaded)
+            errors = list(getattr(self.recorder, "upload_errors", None) or [])
+            if errors:
+                await _warn(f"recorder upload failed: {'; '.join(errors)}"[:500])
+        except asyncio.TimeoutError:
+            await _warn(f"recorder upload failed: timed out after {RECORDING_UPLOAD_TIMEOUT_SECONDS:.0f}s")
         except Exception as exc:
-            logger.warning("recorder upload failed: %s", exc)
+            await _warn(f"recorder upload failed: {exc!r}"[:500])
 
     async def finish_call(self, outcome: str, reason: str = "") -> str:
         """Speak the hangup line once, log the transcript, then leave the room."""

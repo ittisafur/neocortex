@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import unittest
@@ -625,9 +626,27 @@ class AgentSourceTests(unittest.TestCase):
         # persist_call_result logs first, then flushes (behaviour covered by PersistCallResultTests).
         self.assertIn("await persist_call_result(", drop_block)
         self.assertNotIn("await _flush_recordings()", drop_block[: drop_block.index("await persist_call_result(")])
-        solo_block = source[source.index("Solo room timeout") :]
-        self.assertLess(solo_block.index("await persist_call_result("), solo_block.index("ctx.room.disconnect()"))
-        self.assertNotIn("await _flush_recordings()", solo_block[: solo_block.index("await persist_call_result(")])
+        # Solo room, lead drop, SIP hangup status, dead air and "Jake could not
+        # speak" all end through _end_call_now: the log and the hang-up run
+        # together, the recording upload only after both.
+        solo_block = source[source.index("Solo room timeout") : source.index("    try:\n        await ctx.connect()")]
+        self.assertIn("_request_end(outcome", solo_block)
+        end_block = source[source.index("async def _end_call_now") : source.index("def _request_end")]
+        log_at = end_block.index("persist_call_result(")
+        hang_at = end_block.index("_hang_up(outcome)")
+        flush_at = end_block.index("flush=_flush_recordings")
+        self.assertLess(log_at, hang_at)
+        self.assertLess(hang_at, flush_at)
+        self.assertNotIn("flush=", end_block[log_at:hang_at])
+        self.assertIn("ctx.delete_room()", source)
+        self.assertIn('ctx.room.on("participant_disconnected", _on_participant_disconnected)', source)
+        self.assertIn('ctx.room.on("participant_attributes_changed", _on_participant_attributes)', source)
+        self.assertIn('_request_end("failed", "agent could not speak")', source)
+        self.assertIn("_dead_air_watch", source)
+        self.assertIn("ctx.add_shutdown_callback(_flush_on_shutdown)", source)
+        # Handlers are bound once, in _start_session (double-binding duplicated Lead lines).
+        self.assertEqual(source.count("_bind_session(sess)"), 1)
+        self.assertNotIn("_bind_session(session)", source)
         self.assertIn('outcome="operator_dropped" if dropped else "disconnected"', source)
         self.assertIn("try_e164", source)
         self.assertNotIn("Native-audio model — skipping generate_reply", source)
@@ -691,7 +710,8 @@ class AgentSourceTests(unittest.TestCase):
         tools = (ROOT / "tools.py").read_text(encoding="utf-8")
         self.assertIn("HANGUP_LINE", tools)
         self.assertIn("speak_text(HANGUP_LINE, allow_interruptions=False)", tools)
-        self.assertIn('shutdown("end_call")', tools)
+        self.assertIn('async def _disconnect(self, reason: str = "end_call")', tools)
+        self.assertIn("self.job_ctx.shutdown(reason)", tools)
         self.assertIn("_booked_at", tools)
         self.assertIn("arm_hangup_watchdog", tools)
         self.assertIn("finish_call", tools)
@@ -807,6 +827,458 @@ class RecorderTests(unittest.TestCase):
         self.assertIn("chirp_3", src)
         self.assertIn("languages", src)
         self.assertNotIn('payloads.append(("mix", rio_bytes, "audio/ogg"))', src)
+
+
+def _import_agent_module():
+    """Import voice/agent.py without reading any local .env into the test env."""
+    try:
+        with patch("dotenv.load_dotenv"):
+            import agent as agent_mod
+    except ImportError:
+        if os.getenv("REQUIRE_LIVEKIT"):
+            raise
+        return None
+    return agent_mod
+
+
+class VadFloorTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = _import_agent_module()
+        if not self.mod:
+            self.skipTest("livekit-agents is not installed")
+
+    def _required(self) -> float:
+        # Same formula as livekit-agents 1.6.10 AudioRecognition._check_vad_silence_requirement.
+        from livekit.agents.inference.eot.base import MIN_SILENCE_DURATION_MS
+
+        return (MIN_SILENCE_DURATION_MS + 50) / 1000
+
+    def test_high_sensitivity_400ms_clears_turn_detector_floor(self):
+        # The 2026-12-07 call: vad_silence_ms=400, end=HIGH -> 0.2s -> start() raised.
+        got = self.mod._vad_min_silence({"vad_silence_ms": 400, "vad_end_sensitivity": "HIGH"})
+        self.assertGreaterEqual(got, 0.25)
+        self.assertGreaterEqual(got, self._required())
+        self.assertEqual(got, self.mod.MIN_VAD_SILENCE_S)
+
+    def test_floor_holds_for_any_setting(self):
+        self.assertGreaterEqual(self.mod.MIN_VAD_SILENCE_S, self._required())
+        for ms in (0, 50, 100, 200, 400, 499):
+            for end in ("HIGH", "MEDIUM", "LOW", "", None):
+                got = self.mod._vad_min_silence({"vad_silence_ms": ms, "vad_end_sensitivity": end})
+                self.assertGreaterEqual(got, self._required(), (ms, end))
+
+    def test_larger_windows_pass_through(self):
+        self.assertAlmostEqual(self.mod._vad_min_silence({"vad_silence_ms": 400, "vad_end_sensitivity": "LOW"}), 0.4)
+        self.assertAlmostEqual(self.mod._vad_min_silence({"vad_silence_ms": 1000, "vad_end_sensitivity": "HIGH"}), 0.5)
+
+    def test_built_vad_carries_the_floor(self):
+        vad = self.mod._build_vad({"vad_silence_ms": 400, "vad_end_sensitivity": "HIGH"})
+        self.assertGreaterEqual(vad.min_silence_duration, self._required())
+
+
+class SessionRestartTests(unittest.IsolatedAsyncioTestCase):
+    """Reproduces "cannot start agent: an activity is already running" on 1.6.10."""
+
+    def setUp(self):
+        self.mod = _import_agent_module()
+        if not self.mod:
+            self.skipTest("livekit-agents is not installed")
+
+    async def _failed_start(self):
+        from livekit.agents import Agent, AgentSession
+        from livekit.plugins import silero
+
+        agent = Agent(instructions="test")
+        bad = AgentSession(vad=silero.VAD.load(min_silence_duration=0.2))
+        with self.assertRaisesRegex(ValueError, "too low for the TurnDetector"):
+            await bad.start(agent=agent)
+        # The bug: start() failed after AgentActivity.start set agent._activity.
+        self.assertFalse(bad._started)
+        self.assertIsNotNone(agent._activity)
+        return agent, bad
+
+    async def test_plain_aclose_leaves_stale_activity(self):
+        from livekit.agents import AgentSession
+        from livekit.plugins import silero
+
+        agent, bad = await self._failed_start()
+        await bad.aclose()  # no-op: the session never reached _started
+        self.assertIsNotNone(agent._activity)
+        good = AgentSession(vad=silero.VAD.load(min_silence_duration=self.mod.MIN_VAD_SILENCE_S))
+        with self.assertRaisesRegex(RuntimeError, "an activity is already running"):
+            await good.start(agent=agent)
+
+    async def test_release_session_allows_restart_with_same_agent(self):
+        from livekit.agents import AgentSession
+        from livekit.plugins import silero
+
+        agent, bad = await self._failed_start()
+        await self.mod._release_session(bad, agent)
+        self.assertIsNone(agent._activity)
+        self.assertIsNone(bad._activity)
+        good = AgentSession(vad=silero.VAD.load(min_silence_duration=self.mod.MIN_VAD_SILENCE_S))
+        try:
+            await asyncio.wait_for(good.start(agent=agent), timeout=20)
+            self.assertTrue(good._started)
+            self.assertIs(agent._activity, good._activity)
+        finally:
+            await self.mod._release_session(good, agent)
+        self.assertFalse(good._started)
+        self.assertIsNone(agent._activity)
+
+    async def test_release_session_tolerates_none(self):
+        await self.mod._release_session(None, None)
+
+
+class CallControlHelperTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = _import_agent_module()
+        if not self.mod:
+            self.skipTest("livekit-agents is not installed")
+
+    def test_sip_call_status_hangup(self):
+        ended = self.mod._sip_call_ended
+        self.assertTrue(ended({"sip.callStatus": "hangup"}))
+        self.assertTrue(ended({"sip.callStatus": "Disconnected"}))
+        self.assertFalse(ended({"sip.callStatus": "active"}))
+        self.assertFalse(ended({"sip.callStatus": "ringing"}))
+        self.assertFalse(ended({"other": "hangup"}))
+        self.assertFalse(ended(None))
+        self.assertFalse(ended("hangup"))
+
+    def test_lead_participant_identity(self):
+        from types import SimpleNamespace as P
+
+        is_lead = self.mod._is_lead_participant
+        self.assertTrue(is_lead(P(identity="sip_+15550001111"), "sip_+15550001111"))
+        self.assertFalse(is_lead(P(identity="sip_+15550002222"), "sip_+15550001111"))
+        self.assertFalse(is_lead(P(identity="agent-AJ_x"), "sip_+15550001111"))
+        # Sandbox: no dialled identity, any SIP/browser caller is the lead.
+        self.assertTrue(is_lead(P(identity="browser-12"), None))
+        self.assertFalse(is_lead(P(identity="agent-AJ_x"), None))
+
+    def test_dead_air_outcome(self):
+        self.assertEqual(self.mod._dead_air_outcome(False), "no_answer")
+        self.assertEqual(self.mod._dead_air_outcome(True), "abandoned")
+
+    def test_timing_budgets(self):
+        self.assertLessEqual(self.mod.OPENER_DEADLINE_SECONDS, 8.0)
+        self.assertEqual(self.mod.DEAD_AIR_SECONDS, 30.0)
+        self.assertLessEqual(self.mod.SOLO_POLL_SECONDS, 0.5)
+        self.assertLessEqual(self.mod.HANGUP_API_TIMEOUT_SECONDS, 3.0)
+
+
+class LogShippingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_log_does_not_wait_for_worker(self):
+        mod = _import_agent_module()
+        if not mod:
+            self.skipTest("livekit-agents is not installed")
+        gate = asyncio.Event()
+        shipped: list[str] = []
+
+        async def slow_log_error(source, msg, detail="", level="error"):
+            await gate.wait()
+            shipped.append(msg)
+
+        with patch.object(mod, "log_error", new=slow_log_error):
+            await asyncio.wait_for(mod._log("warning", "Solo room timeout — abandoned"), timeout=0.5)
+            self.assertEqual(shipped, [])
+            gate.set()
+            await mod._drain_logs(timeout=1)
+        self.assertEqual(shipped, ["Solo room timeout — abandoned"])
+
+
+class WorkerErrorTests(unittest.TestCase):
+    def test_error_carries_status_and_body(self):
+        import httpx
+
+        from api_client import WorkerRequestError
+
+        req = httpx.Request("POST", "https://worker.invalid/internal/recordings")
+        res = httpx.Response(413, text='{"error": "payload too large"}', request=req)
+        err = WorkerRequestError("POST", "/internal/recordings", res)
+        self.assertIsInstance(err, httpx.HTTPStatusError)
+        self.assertEqual(err.status_code, 413)
+        self.assertIn("HTTP 413", str(err))
+        self.assertIn("payload too large", repr(err))
+        empty = WorkerRequestError("POST", "/x", httpx.Response(502, text="", request=req))
+        self.assertIn("<empty body>", str(empty))
+
+
+class RecorderFlushTests(unittest.IsolatedAsyncioTestCase):
+    def _recorder(self):
+        import struct
+
+        from recorder import CallRecorder
+
+        rec = CallRecorder("call-test-1", "")
+        pcm = bytearray()
+        for i in range(1600):
+            pcm.extend(struct.pack("<h", 3000 if i % 2 else -3000))
+        rec._pcm["sip_lead"] = bytearray(pcm)
+        rec._rate["sip_lead"] = 16000
+        rec._pcm["agent-1"] = bytearray(pcm)
+        rec._rate["agent-1"] = 16000
+        return rec
+
+    async def test_single_flight_concurrent_uploads_and_error_detail(self):
+        import httpx
+
+        import recorder as recorder_mod
+        from api_client import WorkerRequestError
+
+        rec = self._recorder()
+        calls: list[str] = []
+        inflight = {"now": 0, "max": 0}
+
+        async def fake_request(method, path, payload=None, timeout=8.0):
+            calls.append(payload["kind"])
+            inflight["now"] += 1
+            inflight["max"] = max(inflight["max"], inflight["now"])
+            await asyncio.sleep(0.05)
+            inflight["now"] -= 1
+            if payload["kind"] == "mix":
+                req = httpx.Request("POST", "https://worker.invalid/internal/recordings")
+                raise WorkerRequestError(path=path, method=method, response=httpx.Response(503, text="R2 recordings bucket is not bound", request=req))
+            return {"ok": True}
+
+        with patch.object(recorder_mod, "worker_configured", return_value=True), patch.object(
+            recorder_mod, "worker_request", new=fake_request
+        ), patch.object(recorder_mod.CallRecorder, "_rio_mono_wav", return_value=None):
+            first, second = await asyncio.gather(rec.flush_and_upload(), rec.flush_and_upload())
+        self.assertEqual((first, second), (2, 2))
+        self.assertEqual(sorted(calls), ["jake", "lead", "mix"])  # once, not twice
+        self.assertEqual(inflight["max"], 3)  # concurrent, not serial
+        self.assertEqual(len(rec.upload_errors), 1)
+        self.assertIn("mix", rec.upload_errors[0])
+        self.assertIn("HTTP 503", rec.upload_errors[0])
+        self.assertIn("R2 recordings bucket is not bound", rec.upload_errors[0])
+
+    async def test_flush_skips_offline_stt_by_default(self):
+        import recorder as recorder_mod
+
+        rec = self._recorder()
+        stt = AsyncMock()
+        with patch.object(recorder_mod.CallRecorder, "_transcribe_captured", new=stt), patch.object(
+            recorder_mod, "worker_configured", return_value=False
+        ):
+            await rec.flush_and_upload()
+        stt.assert_not_called()
+
+
+class _FakeEmitter:
+    def __init__(self):
+        self.handlers: dict[str, list] = {}
+
+    def on(self, event, cb=None):
+        self.handlers.setdefault(event, []).append(cb)
+        return cb
+
+    def off(self, event, cb=None):
+        pass
+
+    def fire(self, event, *args):
+        for cb in list(self.handlers.get(event, [])):
+            cb(*args)
+
+
+class _FakeSession(_FakeEmitter):
+    """Just enough AgentSession for entrypoint(): start/say/state events."""
+
+    def __init__(self, *, start_error=None, speaks=True):
+        super().__init__()
+        from types import SimpleNamespace
+
+        self.start_error = start_error
+        self.speaks = speaks
+        self._started = False
+        self._activity = None
+        self.input = SimpleNamespace(audio=None)
+        self.output = SimpleNamespace(audio=None)
+        self.closed = False
+
+    async def start(self, **_kw):
+        if self.start_error is not None:
+            raise self.start_error
+        self._started = True
+
+    def say(self, text, allow_interruptions=True):
+        from types import SimpleNamespace
+
+        sess = self
+
+        async def _play():
+            if sess.speaks:
+                sess.fire("agent_state_changed", SimpleNamespace(old_state="listening", new_state="speaking", created_at=None))
+                await asyncio.sleep(0.05)
+                sess.fire("agent_state_changed", SimpleNamespace(old_state="speaking", new_state="listening", created_at=None))
+
+        task = asyncio.ensure_future(_play())
+
+        async def wait_for_playout():  # coroutine, like SpeechHandle.wait_for_playout
+            await task
+
+        return SimpleNamespace(wait_for_playout=wait_for_playout, exception=lambda: None)
+
+    async def aclose(self):
+        self.closed = True
+        self._started = False
+
+    def shutdown(self, drain=True):
+        self.closed = True
+
+
+class EntrypointFlowTests(unittest.IsolatedAsyncioTestCase):
+    """Drive the real entrypoint() against a fake JobContext/session."""
+
+    LEAD = "sip_+15550100000"
+
+    def setUp(self):
+        self.mod = _import_agent_module()
+        if not self.mod:
+            self.skipTest("livekit-agents is not installed")
+
+    def _ctx(self):
+        import json
+        from types import SimpleNamespace
+
+        room = _FakeEmitter()
+        room.name = "call-test-flow"
+        room.metadata = ""
+        room.local_participant = None
+        room.remote_participants = {}
+        room.disconnect = AsyncMock()
+        lead = SimpleNamespace(identity=self.LEAD, attributes={}, track_publications={})
+        events: list[tuple[float, str]] = []
+        t0 = asyncio.get_running_loop().time()
+
+        def mark(what):
+            events.append((asyncio.get_running_loop().time() - t0, what))
+
+        async def create_sip_participant(_req):
+            room.remote_participants[self.LEAD] = lead
+            mark("answered")
+
+        def delete_room(*_a, **_k):
+            mark("delete_room")
+            fut = asyncio.get_running_loop().create_future()
+            fut.set_result(None)
+            return fut
+
+        ctx = SimpleNamespace(
+            room=room,
+            job=SimpleNamespace(metadata=json.dumps({"phone_number": "+15550100000", "lead_name": "Sam"})),
+            connect=AsyncMock(),
+            wait_for_participant=AsyncMock(),
+            delete_room=delete_room,
+            add_shutdown_callback=lambda cb: None,
+            shutdown=lambda reason="": mark(f"shutdown:{reason}"),
+            api=SimpleNamespace(
+                sip=SimpleNamespace(create_sip_participant=create_sip_participant),
+                room=SimpleNamespace(remove_participant=AsyncMock()),
+            ),
+        )
+        return ctx, lead, events
+
+    async def _run(self, sessions, driver, **consts):
+        ctx, lead, events = self._ctx()
+        logged: list[tuple[str, str]] = []
+        made = iter(sessions)
+
+        async def fake_log_call(phone, lead_name, outcome, reason, *a, **k):
+            events.append((asyncio.get_running_loop().time(), f"log:{outcome}"))
+            logged.append((outcome, reason))
+
+        async def quiet(*_a, **_k):
+            return None
+
+        import tools as tools_mod
+
+        patches = [
+            patch.dict(os.environ, {"OUTBOUND_TRUNK_ID": "ST_test"}),
+            patch.object(self.mod, "_make_session", side_effect=lambda *_a: next(made)),
+            patch.object(self.mod, "log_error", new=quiet),
+            patch.object(tools_mod, "log_call", new=fake_log_call),
+            patch.object(self.mod.CallRecorder, "attach_session", new=quiet),
+            patch.object(self.mod.CallRecorder, "flush_and_upload", new=AsyncMock(return_value=0)),
+        ]
+        patches += [patch.object(self.mod, k, v) for k, v in consts.items()]
+        for p in patches:
+            p.start()
+        try:
+            entry = asyncio.create_task(self.mod.entrypoint(ctx))
+            await driver(ctx, lead, events, entry)
+            await asyncio.wait_for(entry, timeout=15)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        return ctx, events, logged
+
+    @staticmethod
+    async def _until(events, what, timeout=10.0):
+        loop = asyncio.get_running_loop()
+        end = loop.time() + timeout
+        while not any(w == what for _, w in events):
+            if loop.time() > end:
+                raise AssertionError(f"{what} never happened: {events}")
+            await asyncio.sleep(0.02)
+        return next(t for t, w in events if w == what)
+
+    async def test_agent_that_cannot_speak_retries_once_then_hangs_up_failed(self):
+        bad = [_FakeSession(start_error=ValueError("vad too low")), _FakeSession(start_error=ValueError("vad too low"))]
+
+        async def driver(ctx, lead, events, entry):
+            await self._until(events, "delete_room")
+
+        ctx, events, logged = await self._run(bad, driver)
+        self.assertEqual(logged[0], ("failed", "agent could not speak"))
+        self.assertEqual(len(logged), 1)
+        answered = next(t for t, w in events if w == "answered")
+        hung = next(t for t, w in events if w == "delete_room")
+        self.assertLess(hung - answered, 3.0)
+
+    async def test_silent_opener_is_bounded_by_deadline(self):
+        mute = [_FakeSession(speaks=False), _FakeSession(speaks=False)]
+
+        async def driver(ctx, lead, events, entry):
+            await self._until(events, "delete_room", timeout=12)
+
+        _ctx, events, logged = await self._run(mute, driver, OPENER_DEADLINE_SECONDS=0.5)
+        self.assertEqual(logged[0][0], "failed")
+
+    async def test_lead_disconnect_tears_down_within_two_seconds(self):
+        async def driver(ctx, lead, events, entry):
+            await self._until(events, "answered")
+            await asyncio.sleep(0.5)  # opener plays
+            ctx.room.remote_participants.pop(self.LEAD, None)
+            events.append((asyncio.get_running_loop().time(), "lead_left"))
+            ctx.room.fire("participant_disconnected", lead)
+            await self._until(events, "delete_room", timeout=3)
+
+        _ctx, events, logged = await self._run([_FakeSession()], driver)
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logged[0][0], "disconnected")
+        left = next(t for t, w in events if w == "lead_left")
+        hung = next(t for t, w in events if w == "delete_room")
+        self.assertLess(hung - left, 2.0)
+
+    async def test_sip_call_status_hangup_ends_call(self):
+        async def driver(ctx, lead, events, entry):
+            await self._until(events, "answered")
+            await asyncio.sleep(0.5)
+            ctx.room.fire("participant_attributes_changed", {"sip.callStatus": "hangup"}, lead)
+            await self._until(events, "delete_room", timeout=3)
+
+        _ctx, _events, logged = await self._run([_FakeSession()], driver)
+        self.assertEqual([o for o, _ in logged], ["disconnected"])
+
+    async def test_dead_air_after_opener_hangs_up_no_answer(self):
+        async def driver(ctx, lead, events, entry):
+            await self._until(events, "delete_room", timeout=8)
+
+        _ctx, _events, logged = await self._run([_FakeSession()], driver, DEAD_AIR_SECONDS=1.5)
+        self.assertEqual(logged[0][0], "no_answer")
+        self.assertIn("dead line", logged[0][1])
 
 
 class KnowledgeFilterTests(unittest.TestCase):
