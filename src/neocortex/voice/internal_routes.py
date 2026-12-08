@@ -51,11 +51,68 @@ SETTING_KEYS = (
     "vad_silence_ms",
     "vad_end_sensitivity",
     "vad_prefix_padding_ms",
+    "voice_engine",
+    "voice_model",
 )
 
-_VOICE_IDS = frozenset(
-    {"Puck", "Charon", "Achird", "Alnilam", "Fenrir", "Orus", "Schedar", "Umbriel"}
+# `voice_engine` is the rollback switch for English calls: "realtime" is the
+# speech-to-speech model, "pipeline" the classic STT -> LLM -> TTS chain.
+# Bangla always runs on the pipeline whatever this says.
+VOICE_ENGINES = ("realtime", "pipeline")
+DEFAULT_VOICE_ENGINE = "realtime"
+
+VOICE_MODELS = (
+    {"id": "openai/gpt-realtime-2.1", "label": "Standard"},
+    {"id": "openai/gpt-realtime-2.1-mini", "label": "Mini — cheaper"},
 )
+VOICE_MODEL_IDS = tuple(m["id"] for m in VOICE_MODELS)
+DEFAULT_VOICE_MODEL = VOICE_MODEL_IDS[0]
+
+# Speech-to-speech voices (English). `group` lets the UI filter by market.
+REALTIME_VOICES = (
+    {"id": "cedar", "label": "Cedar — warm male (default)", "group": "realtime"},
+    {"id": "marin", "label": "Marin — warm female", "group": "realtime"},
+    {"id": "ash", "label": "Ash — clear male", "group": "realtime"},
+    {"id": "ballad", "label": "Ballad — soft, expressive male", "group": "realtime"},
+    {"id": "coral", "label": "Coral — bright female", "group": "realtime"},
+    {"id": "echo", "label": "Echo — calm male", "group": "realtime"},
+    {"id": "sage", "label": "Sage — gentle female", "group": "realtime"},
+    {"id": "shimmer", "label": "Shimmer — light female", "group": "realtime"},
+    {"id": "verse", "label": "Verse — lively male", "group": "realtime"},
+    {"id": "alloy", "label": "Alloy — neutral", "group": "realtime"},
+)
+BANGLA_VOICES = (
+    {"id": "bn-IN-Wavenet-A", "label": "Bangla Wavenet A — female", "group": "bangla"},
+    {"id": "bn-IN-Standard-A", "label": "Bangla Standard A — female", "group": "bangla"},
+    {"id": "bn-IN-Standard-B", "label": "Bangla Standard B — male", "group": "bangla"},
+)
+DEFAULT_VOICE = "cedar"
+DEFAULT_BANGLA_VOICE = "bn-IN-Wavenet-A"
+_VOICE_IDS = frozenset(v["id"] for v in REALTIME_VOICES)
+_BANGLA_VOICE_IDS = frozenset(v["id"] for v in BANGLA_VOICES)
+
+
+def normalize_voice_engine(value: Any) -> str:
+    raw = str(value or "").strip().lower()
+    return raw if raw in VOICE_ENGINES else DEFAULT_VOICE_ENGINE
+
+
+def normalize_voice_model(value: Any) -> str:
+    raw = str(value or "").strip()
+    return raw if raw in VOICE_MODEL_IDS else DEFAULT_VOICE_MODEL
+
+
+def normalize_voice(voice: Any, language: str | None, market: str | None) -> str:
+    """Map a stored voice onto the catalog for the active language.
+
+    Legacy Gemini names ("Puck", "Alnilam", ...) are not valid for either
+    engine, so English falls back to cedar and Bangla to its default voice.
+    Read-side only: the stored row changes only when the user saves.
+    """
+    raw = str(voice or "").strip()
+    if wants_bangla(language, market):
+        return raw if raw in _BANGLA_VOICE_IDS else DEFAULT_BANGLA_VOICE
+    return raw if raw in _VOICE_IDS else DEFAULT_VOICE
 
 FINAL_OUTCOMES = frozenset(
     {
@@ -147,7 +204,7 @@ def default_settings(env: Any) -> dict[str, Any]:
     market = normalize_market(getattr(env, "AGENT_MARKET", None))
     return {
         "persona_name": getattr(env, "AGENT_PERSONA", None) or "Jake",
-        "voice": getattr(env, "GEMINI_TTS_VOICE", None) or "Puck",
+        "voice": DEFAULT_VOICE,
         "language": getattr(env, "GEMINI_LANGUAGE", None) or "en-US",
         "market": market,
         "timezone": getattr(env, "AGENT_TIMEZONE", None) or _default_timezone(market),
@@ -159,6 +216,8 @@ def default_settings(env: Any) -> dict[str, Any]:
         "vad_prefix_padding_ms": int(
             getattr(env, "VAD_PREFIX_PADDING_MS", None) or 200
         ),
+        "voice_engine": DEFAULT_VOICE_ENGINE,
+        "voice_model": DEFAULT_VOICE_MODEL,
     }
 
 
@@ -178,10 +237,17 @@ async def get_settings(db: D1, env: Any) -> dict[str, Any]:
             merged[key] = normalize_market(str(value))
         elif key == "time_format":
             merged[key] = _normalize_time_format(str(value))
+        elif key == "voice_engine":
+            merged[key] = normalize_voice_engine(value)
+        elif key == "voice_model":
+            merged[key] = normalize_voice_model(value)
         else:
             merged[key] = str(value)
     if not merged["timezone"]:
         merged["timezone"] = _default_timezone(merged["market"])
+    merged["voice"] = normalize_voice(
+        merged["voice"], merged["language"], merged["market"]
+    )
     return merged
 
 
@@ -191,13 +257,12 @@ async def coerce_unlocked_settings(env: Any, settings: dict[str, Any]) -> dict[s
         settings.get("language"), settings.get("market")
     ):
         return settings
-    voice = settings.get("voice") or "Puck"
     return {
         **settings,
         "language": "en-US",
         "market": "us",
         "timezone": _default_timezone("us"),
-        "voice": voice if voice in _VOICE_IDS else "Puck",
+        "voice": normalize_voice(settings.get("voice"), "en-US", "us"),
     }
 
 

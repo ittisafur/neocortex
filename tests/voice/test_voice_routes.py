@@ -109,7 +109,7 @@ async def test_settings_get_and_post():
 
     post_res = await handle(
         _FakeRequest(
-            body={"persona_name": "Ada", "voice": "Puck"},
+            body={"persona_name": "Ada", "voice": "cedar"},
             headers=_bearer(env),
         ),
         env,

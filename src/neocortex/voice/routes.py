@@ -55,8 +55,16 @@ from neocortex.voice.gates import (
     wants_bangla,
 )
 from neocortex.voice.internal_routes import (
+    BANGLA_VOICES,
+    REALTIME_VOICES,
     SETTING_KEYS,
+    VOICE_ENGINES,
+    VOICE_MODEL_IDS,
+    VOICE_MODELS,
     get_settings,
+    normalize_voice,
+    normalize_voice_engine,
+    normalize_voice_model,
 )
 from neocortex.voice.livekit_jwt import room_join_token
 from neocortex.voice.phone import to_e164, to_e164_loose
@@ -78,24 +86,6 @@ _FINAL_OUTCOMES = frozenset(
         "operator_dropped",
     }
 )
-
-_VOICES = [
-    {"id": "Puck", "label": "Puck — upbeat, energetic"},
-    {"id": "Charon", "label": "Charon — informative, calm"},
-    {"id": "Achird", "label": "Achird — friendly, conversational"},
-    {"id": "Alnilam", "label": "Alnilam — firm, confident"},
-    {"id": "Fenrir", "label": "Fenrir — excitable"},
-    {"id": "Orus", "label": "Orus — firm"},
-    {"id": "Schedar", "label": "Schedar — even"},
-    {"id": "Umbriel", "label": "Umbriel — easy-going"},
-]
-
-_BANGLA_VOICES = [
-    {"id": "bn-IN-Wavenet-A", "label": "Bangla Wavenet A — female"},
-    {"id": "bn-IN-Standard-A", "label": "Bangla Standard A — female"},
-    {"id": "bn-IN-Standard-B", "label": "Bangla Standard B — male"},
-]
-
 
 def _json(body: Any, status: int = 200) -> Response:
     return Response(
@@ -145,7 +135,13 @@ def _normalize_time_format(value: str | None) -> str:
 
 
 def catalog_voices(bangla_unlocked: bool) -> list[dict[str, str]]:
-    return list(_VOICES) + (list(_BANGLA_VOICES) if bangla_unlocked else [])
+    return [dict(v) for v in REALTIME_VOICES] + (
+        [dict(v) for v in BANGLA_VOICES] if bangla_unlocked else []
+    )
+
+
+def catalog_models() -> list[dict[str, str]]:
+    return [dict(m) for m in VOICE_MODELS]
 
 
 async def bangla_blocked(env: Any, language: str | None, market: str | None) -> str:
@@ -174,10 +170,17 @@ async def update_settings(db: D1, env: Any, patch: dict[str, Any]) -> dict[str, 
             next_settings[key] = normalize_market(str(value))
         elif key == "time_format":
             next_settings[key] = _normalize_time_format(str(value))
+        elif key == "voice_engine":
+            next_settings[key] = normalize_voice_engine(value)
+        elif key == "voice_model":
+            next_settings[key] = normalize_voice_model(value)
         else:
             next_settings[key] = str(value)
     if not next_settings.get("timezone"):
         next_settings["timezone"] = _default_timezone(next_settings["market"])
+    next_settings["voice"] = normalize_voice(
+        next_settings["voice"], next_settings["language"], next_settings["market"]
+    )
     repo = RuntimeSettingsRepo(db)
     for key in SETTING_KEYS:
         await repo.set(key, str(next_settings[key]))
@@ -781,6 +784,7 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
             {
                 "settings": await get_settings(db, env),
                 "voices": catalog_voices(state["bangla_unlocked"]),
+                "voice_models": catalog_models(),
                 "slot_value_usd": await get_slot_value_usd(db),
                 "gates": state,
             }
@@ -797,6 +801,14 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
             patch["vad_end_sensitivity"] = str(patch["vad_end_sensitivity"]).upper()
             if patch["vad_end_sensitivity"] not in ("HIGH", "LOW"):
                 return _fail("vad_end_sensitivity must be HIGH or LOW")
+        if patch.get("voice_engine") is not None:
+            patch["voice_engine"] = str(patch["voice_engine"]).strip().lower()
+            if patch["voice_engine"] not in VOICE_ENGINES:
+                return _fail("voice_engine must be realtime or pipeline")
+        if patch.get("voice_model") is not None:
+            patch["voice_model"] = str(patch["voice_model"]).strip()
+            if patch["voice_model"] not in VOICE_MODEL_IDS:
+                return _fail(f"voice_model must be one of {', '.join(VOICE_MODEL_IDS)}")
         state = await get_gates(db)
         voices = catalog_voices(state["bangla_unlocked"])
         if patch.get("voice") and not any(v["id"] == patch["voice"] for v in voices):
@@ -817,6 +829,7 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
             {
                 "settings": settings,
                 "voices": voices,
+                "voice_models": catalog_models(),
                 "slot_value_usd": await get_slot_value_usd(db),
                 "gates": await get_gates(db),
             }
