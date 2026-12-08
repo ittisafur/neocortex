@@ -21,11 +21,18 @@ type VoiceSettings = {
   vad_silence_ms: number;
   vad_end_sensitivity: string;
   vad_prefix_padding_ms: number;
+  voice_engine: VoiceEngine;
+  voice_model: string;
 };
+
+type VoiceEngine = "realtime" | "pipeline";
+
+type VoiceOption = { id: string; label: string; group?: "realtime" | "bangla" };
 
 type SettingsPayload = {
   settings: VoiceSettings;
-  voices: { id: string; label: string }[];
+  voices: VoiceOption[];
+  voice_models?: { id: string; label: string }[];
   slot_value_usd: number | null;
   gates: {
     bangla_unlocked: boolean;
@@ -60,6 +67,14 @@ function timezoneOptions(): ComboOption[] {
 }
 
 const DEFAULT_TIMEZONE = "America/Chicago";
+const DEFAULT_MODELS = [
+  { id: "openai/gpt-realtime-2.1", label: "Standard" },
+  { id: "openai/gpt-realtime-2.1-mini", label: "Mini — cheaper" },
+];
+
+function isBangla(market: string, language: string): boolean {
+  return market === "bd" || language.toLowerCase().startsWith("bn");
+}
 
 export function SettingsPage() {
   const qc = useQueryClient();
@@ -86,15 +101,45 @@ export function SettingsPage() {
   });
 
   const current = settings.data?.settings;
-  const voices = settings.data?.voices || [];
+  const voices = useMemo(() => settings.data?.voices ?? [], [settings.data?.voices]);
+  const models = settings.data?.voice_models?.length ? settings.data.voice_models : DEFAULT_MODELS;
   const unlocked = Boolean(settings.data?.gates?.bangla_unlocked);
   const [market, setMarket] = useState("us");
+  const [language, setLanguage] = useState("en-US");
+  const [engine, setEngine] = useState<VoiceEngine>("realtime");
+  const [voice, setVoice] = useState("");
   const [timezone, setTimezone] = useState(DEFAULT_TIMEZONE);
   const allZones = useMemo(timezoneOptions, []);
 
+  const bangla = isBangla(market, language);
+  const voiceGroup = bangla ? "bangla" : "realtime";
+  const visibleVoices = useMemo(
+    () => voices.filter((v) => (v.group ?? "realtime") === voiceGroup),
+    [voices, voiceGroup],
+  );
+
   useEffect(() => {
-    if (current?.market) setMarket(current.market);
-  }, [current?.market]);
+    if (current?.market) setMarket(unlocked ? current.market : "us");
+  }, [current?.market, unlocked]);
+
+  useEffect(() => {
+    if (current?.language) setLanguage(unlocked ? current.language : "en-US");
+  }, [current?.language, unlocked]);
+
+  useEffect(() => {
+    if (current?.voice_engine) setEngine(current.voice_engine);
+  }, [current?.voice_engine]);
+
+  useEffect(() => {
+    if (current?.voice) setVoice(current.voice);
+  }, [current?.voice]);
+
+  // Switching market/language swaps the catalog; fall back to its first (default) voice.
+  useEffect(() => {
+    if (visibleVoices.length && !visibleVoices.some((v) => v.id === voice)) {
+      setVoice(visibleVoices[0].id);
+    }
+  }, [visibleVoices, voice]);
 
   useEffect(() => {
     if (current?.timezone) setTimezone(current.timezone);
@@ -112,7 +157,9 @@ export function SettingsPage() {
     }
     save.mutate({
       persona_name: String(form.get("persona_name") || "").trim(),
-      voice: String(form.get("voice") || ""),
+      voice,
+      voice_engine: engine,
+      voice_model: String(form.get("voice_model") || current.voice_model),
       language: String(form.get("language") || "").trim(),
       market: String(form.get("market") || ""),
       timezone: timezone.trim(),
@@ -167,20 +214,64 @@ export function SettingsPage() {
                     required
                   />
                 </div>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="voice_engine">Voice engine</Label>
+                    <select
+                      id="voice_engine"
+                      name="voice_engine"
+                      className={selectClass}
+                      value={engine}
+                      onChange={(e) => setEngine(e.target.value as VoiceEngine)}
+                    >
+                      <option value="realtime">Natural (speech-to-speech)</option>
+                      <option value="pipeline">Classic (pipeline)</option>
+                    </select>
+                    <p className="text-xs text-ink/45">
+                      {bangla
+                        ? "Bangla calls always use the Classic pipeline."
+                        : "Classic is the fallback: switch to it if Natural misbehaves."}
+                    </p>
+                  </div>
+                  {engine === "realtime" && !bangla ? (
+                    <div className="space-y-1.5">
+                      <Label htmlFor="voice_model">Model</Label>
+                      <select
+                        id="voice_model"
+                        name="voice_model"
+                        className={selectClass}
+                        defaultValue={current.voice_model}
+                      >
+                        {models.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ) : null}
+                </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="voice">Voice</Label>
                   <select
                     id="voice"
                     name="voice"
                     className={selectClass}
-                    defaultValue={current.voice}
+                    value={voice}
+                    onChange={(e) => setVoice(e.target.value)}
+                    disabled={!bangla && engine === "pipeline"}
                   >
-                    {voices.map((v) => (
+                    {visibleVoices.map((v) => (
                       <option key={v.id} value={v.id}>
                         {v.label}
                       </option>
                     ))}
                   </select>
+                  {!bangla && engine === "pipeline" ? (
+                    <p className="text-xs text-ink/45">
+                      Classic uses its own built-in English voice; this choice applies to Natural.
+                    </p>
+                  ) : null}
                 </div>
                 <div className="grid gap-4 sm:grid-cols-2">
                   <div className="space-y-1.5">
@@ -208,6 +299,7 @@ export function SettingsPage() {
                       name="language"
                       className={selectClass}
                       defaultValue={unlocked ? current.language : "en-US"}
+                      onChange={(e) => setLanguage(e.target.value)}
                     >
                       <option value="en-US">English (US)</option>
                       <option value="bn-IN" disabled={!unlocked}>
