@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from api_client import _MEM, worker_configured, worker_request
+from api_client import _MEM, TOOL_TIMEOUT_SECONDS, worker_configured, worker_request
 
 
 def init_db() -> None:
@@ -57,6 +57,7 @@ async def insert_appointment(
         "POST",
         "/internal/appointments",
         {"name": name, "phone": phone, "date": date, "time": time, "service": service, "timezone": timezone},
+        timeout=TOOL_TIMEOUT_SECONDS,
     )
     return str(data["booking_id"])
 
@@ -67,7 +68,9 @@ async def check_slot(date: str, time: str) -> bool:
             a["date"] == date and a["time"] == time and a.get("status") == "booked"
             for a in _MEM["appointments"]
         )
-    data = await worker_request("POST", "/internal/appointments/check", {"date": date, "time": time})
+    data = await worker_request(
+        "POST", "/internal/appointments/check", {"date": date, "time": time}, timeout=TOOL_TIMEOUT_SECONDS
+    )
     return bool(data.get("available"))
 
 
@@ -124,6 +127,7 @@ async def get_next_available(date: str, time: str, timezone: str = "", market: s
         "POST",
         "/internal/appointments/next",
         {"date": date, "time": time, "timezone": timezone, "market": market},
+        timeout=TOOL_TIMEOUT_SECONDS,
     )
     return str(data.get("next") or "no open slots found in the next 7 days")
 

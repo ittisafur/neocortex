@@ -76,6 +76,37 @@ def record_turn_gap(quiet_at: float, speak_at: float) -> None:
     _schedule(_post({"type": "turn_gap", "reply_gap_ms": round(gap_s * 1000.0, 1)}))
 
 
+# Per-stage latency rows. latency_metrics has no dedicated columns for these,
+# so each stage is its own `type` with the value in reply_gap_ms (the same
+# column turn_gap uses); `stage_ms` carries it too for a future column.
+_STAGES: tuple[tuple[str, str, str], ...] = (
+    # (metrics class, attribute, row type)
+    ("RealtimeModelMetrics", "ttft", "realtime_ttft"),
+    ("LLMMetrics", "ttft", "llm_ttft"),
+    ("TTSMetrics", "ttfb", "tts_ttfb"),
+    ("EOUMetrics", "end_of_utterance_delay", "eou_delay"),
+    ("EOUMetrics", "transcription_delay", "transcription_delay"),
+)
+
+
+def stage_rows(obj: Any) -> list[dict[str, Any]]:
+    """TTFT / TTFB / end-of-utterance delay rows for one metrics object."""
+    name = type(obj).__name__
+    rows: list[dict[str, Any]] = []
+    for cls, attr, row_type in _STAGES:
+        if name != cls:
+            continue
+        raw = getattr(obj, attr, None)
+        if not isinstance(raw, (int, float)) or raw < 0:
+            # RealtimeModelMetrics.ttft is -1 when no audio token was sent.
+            continue
+        if name == "EOUMetrics" and raw == 0:
+            continue
+        ms = round(float(raw) * 1000.0, 1)
+        rows.append({"type": row_type, "reply_gap_ms": ms, "stage_ms": ms})
+    return rows
+
+
 def record_metrics_event(ev: Any) -> None:
     payload = getattr(ev, "metrics", ev)
     items = payload if isinstance(payload, (list, tuple)) else [payload]
@@ -83,3 +114,5 @@ def record_metrics_event(ev: Any) -> None:
         row = _extract_one(item)
         if row:
             _schedule(_post(row))
+        for stage in stage_rows(item):
+            _schedule(_post(stage))

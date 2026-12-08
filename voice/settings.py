@@ -8,7 +8,11 @@ from api_client import worker_configured, worker_request
 
 DEFAULTS: dict[str, Any] = {
     "persona_name": "Jake",
-    "voice": "Puck",
+    "voice": "cedar",
+    # "realtime" (OpenAI speech-to-speech through LiveKit Inference) or
+    # "pipeline" (STT -> LLM -> TTS). Bangla always runs the pipeline.
+    "voice_engine": "realtime",
+    "voice_model": "openai/gpt-realtime-2.1",
     "language": "en-US",
     "market": "us",
     "timezone": "America/Chicago",
@@ -23,6 +27,8 @@ def env_settings() -> dict[str, Any]:
     out = dict(DEFAULTS)
     out["persona_name"] = os.getenv("AGENT_PERSONA", out["persona_name"])
     out["voice"] = os.getenv("GEMINI_TTS_VOICE", out["voice"])
+    out["voice_engine"] = (os.getenv("VOICE_ENGINE") or out["voice_engine"]).strip().lower()
+    out["voice_model"] = (os.getenv("VOICE_REALTIME_MODEL") or out["voice_model"]).strip()
     out["language"] = os.getenv("GEMINI_LANGUAGE", out["language"])
     out["market"] = os.getenv("AGENT_MARKET", out["market"]).lower()
     if out["market"] != "bd":

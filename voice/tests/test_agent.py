@@ -578,7 +578,7 @@ class AgentSourceTests(unittest.TestCase):
         source = (ROOT / "agent.py").read_text(encoding="utf-8")
         dial_at = source.index("wait_until_answered=True")
         answered_at = source.index("Call ANSWERED")
-        started_at = source.index('"Agent session started"')
+        started_at = source.index("Agent session started")
         self.assertGreater(answered_at, dial_at)
         self.assertGreater(started_at, answered_at)
         self.assertIn("Waiting to start Gemini until the line is answered", source)
@@ -651,7 +651,7 @@ class AgentSourceTests(unittest.TestCase):
         self.assertIn("try_e164", source)
         self.assertNotIn("Native-audio model — skipping generate_reply", source)
         self.assertNotIn("status_file", source)
-        self.assertIn("agent.speak_text(opening, allow_interruptions=False)", source)
+        self.assertIn("agent.speak_text(opening, interruptible_after=OPENER_GRACE_SECONDS)", source)
         self.assertNotIn("agent.speak_text(opening, allow_interruptions=True)", source)
         self.assertNotIn("opening_in_progress", source)
         self.assertIn("gemini-3.5-flash-lite", source)
@@ -696,7 +696,9 @@ class AgentSourceTests(unittest.TestCase):
         self.assertNotIn("GeminiTTS", source)
         self.assertNotIn("tts=half-cascade", source)
         self.assertIn("set_participant", source)
-        self.assertIn("RoomOutputOptions", source)
+        self.assertIn("BVCTelephony", source)
+        self.assertIn("room_options", source)
+        self.assertNotIn("RoomInputOptions", source)
         self.assertIn("stt=deepgram tts=cartesia", source)
         self.assertIn("from livekit.plugins import google, silero", source)
         self.assertNotIn("from livekit.plugins import silero", source)
@@ -727,7 +729,9 @@ class AgentSourceTests(unittest.TestCase):
         self.assertIn("async def speak_text", tools)
         self.assertIn("/internal/gates", tools)
         self.assertIn("en_booking", tools)
-        self.assertNotIn("generate_reply", tools)
+        # generate_reply only speaks fixed lines on a realtime model (speak_line).
+        self.assertEqual(tools.count("session.generate_reply("), 1)
+        self.assertIn("def speak_line", tools)
         self.assertNotIn("user_input=", tools)
         self.assertIn("audio_started", tools)
         self.assertIn("_speech_error", tools)
@@ -1303,7 +1307,494 @@ class SettingsFallbackTests(unittest.IsolatedAsyncioTestCase):
 
         data = await fetch_settings()
         self.assertEqual(data["persona_name"], "Jake")
-        self.assertEqual(data["voice"], "Puck")
+        self.assertEqual(data["voice"], "cedar")
+        self.assertEqual(data["voice_engine"], "realtime")
+        self.assertEqual(data["voice_model"], "openai/gpt-realtime-2.1")
+
+
+class _FakeHandle:
+    """Just enough SpeechHandle: playout, interruption flag, done callbacks."""
+
+    def __init__(self, task, allow_interruptions):
+        self._task = task
+        self.allow_interruptions = allow_interruptions
+        self.interrupted = False
+        self.id = "speech_fake"
+
+    async def wait_for_playout(self):
+        await self._task
+
+    def exception(self):
+        return None
+
+    def add_done_callback(self, cb):
+        self._task.add_done_callback(lambda _t: cb(self))
+
+
+class _FakeRealtimeSession(_FakeSession):
+    """A session whose llm is a RealtimeModel: say() raises, generate_reply() speaks."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        from unittest.mock import MagicMock
+
+        from livekit.agents import llm as lk_llm
+
+        self.llm = MagicMock(spec=lk_llm.RealtimeModel)
+        self.replies: list[dict] = []
+        self.handles: list[_FakeHandle] = []
+        self.play_seconds = 0.05
+
+    def say(self, *_a, **_k):
+        raise RuntimeError("trying to generate speech from text without a TTS model")
+
+    def generate_reply(self, **kwargs):
+        from types import SimpleNamespace
+
+        self.replies.append(kwargs)
+        sess = self
+
+        async def _play():
+            if sess.speaks:
+                sess.fire("agent_state_changed", SimpleNamespace(old_state="listening", new_state="speaking", created_at=None))
+                await asyncio.sleep(sess.play_seconds)
+                sess.fire("agent_state_changed", SimpleNamespace(old_state="speaking", new_state="listening", created_at=None))
+
+        handle = _FakeHandle(asyncio.ensure_future(_play()), kwargs.get("allow_interruptions", True))
+        self.handles.append(handle)
+        self.fire("speech_created", SimpleNamespace(speech_handle=handle, source="generate_reply", user_initiated=True))
+        return handle
+
+
+class EngineSelectionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.mod = _import_agent_module()
+        if not self.mod:
+            self.skipTest("livekit-agents is not installed")
+
+    def test_english_defaults_to_realtime(self):
+        engine = self.mod._voice_engine
+        self.assertEqual(engine({"language": "en-US", "market": "us"}), "realtime")
+        self.assertEqual(engine({}), "realtime")
+        # Missing or unknown values from /internal/settings fall back to realtime.
+        self.assertEqual(engine({"language": "en-US", "voice_engine": ""}), "realtime")
+        self.assertEqual(engine({"language": "en-US", "voice_engine": "turbo"}), "realtime")
+        self.assertEqual(engine({"language": "en-US", "voice_engine": "REALTIME"}), "realtime")
+
+    def test_bangla_always_runs_the_pipeline(self):
+        engine = self.mod._voice_engine
+        self.assertEqual(engine({"language": "bn-IN", "market": "bd"}), "pipeline")
+        self.assertEqual(engine({"language": "en-US", "market": "bd"}), "pipeline")
+        self.assertEqual(engine({"language": "bn-IN", "voice_engine": "realtime"}), "pipeline")
+
+    def test_settings_rollback_to_pipeline(self):
+        self.assertEqual(self.mod._voice_engine({"language": "en-US", "voice_engine": "pipeline"}), "pipeline")
+        self.assertEqual(self.mod._voice_engine({"language": "en-US", "voice_engine": " Pipeline "}), "pipeline")
+
+    def test_invalid_voice_maps_to_cedar(self):
+        voice = self.mod._realtime_voice
+        for legacy in ("Alnilam", "Puck", "bn-IN-Wavenet-A", "", None, "9626c31c-bec5-4cca-baa8-f8ba9e84c8bc"):
+            self.assertEqual(voice({"voice": legacy}), "cedar", legacy)
+        for name in ("cedar", "marin", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "alloy"):
+            self.assertEqual(voice({"voice": name}), name)
+        self.assertEqual(voice({"voice": "Marin"}), "marin")
+
+    def test_realtime_model_setting(self):
+        model = self.mod._realtime_model
+        self.assertEqual(model({}), "openai/gpt-realtime-2.1")
+        self.assertEqual(model({"voice_model": "openai/gpt-realtime-2.1-mini"}), "openai/gpt-realtime-2.1-mini")
+        self.assertEqual(model({"voice_model": "gpt-4o"}), "openai/gpt-realtime-2.1")
+
+    def test_engine_label_for_session_log(self):
+        label = self.mod._engine_label({"language": "en-US", "voice": "Alnilam"})
+        self.assertEqual(label, "engine=realtime model=gpt-realtime-2.1 voice=cedar")
+        mini = self.mod._engine_label({"voice": "marin", "voice_model": "openai/gpt-realtime-2.1-mini"})
+        self.assertEqual(mini, "engine=realtime model=gpt-realtime-2.1-mini voice=marin")
+        self.assertTrue(self.mod._engine_label({"language": "bn-IN", "market": "bd"}).startswith("engine=pipeline"))
+
+    def test_make_session_routes_per_engine(self):
+        from unittest.mock import MagicMock
+
+        captured: list[dict] = []
+
+        def fake_session(**kwargs):
+            captured.append(kwargs)
+            return MagicMock()
+
+        with patch.object(self.mod, "AgentSession", side_effect=fake_session), patch.object(
+            self.mod, "_build_realtime", return_value="RT"
+        ), patch.object(self.mod, "_build_vad", return_value="VAD"), patch.object(
+            self.mod, "_build_stt", return_value="STT"
+        ), patch.object(self.mod, "_build_tts", return_value="TTS"), patch.object(
+            self.mod, "_build_llm", return_value="LLM"
+        ), patch.object(self.mod, "_realtime_turn_handling", return_value={"turn_detection": "TD"}):
+            self.mod._make_session("", {"language": "en-US", "market": "us"})
+            self.mod._make_session("", {"language": "en-US", "voice_engine": "pipeline"})
+            self.mod._make_session("", {"language": "bn-IN", "market": "bd"})
+        realtime, rollback, bangla = captured
+        self.assertEqual(realtime, {"llm": "RT", "vad": "VAD", "turn_handling": {"turn_detection": "TD"}})
+        for pipeline in (rollback, bangla):
+            self.assertEqual((pipeline["stt"], pipeline["llm"], pipeline["tts"], pipeline["vad"]), ("STT", "LLM", "TTS", "VAD"))
+
+    async def test_real_realtime_session_has_no_stt_tts_and_client_turns(self):
+        from livekit.agents import inference
+
+        with patch.dict(os.environ, {"LIVEKIT_API_KEY": "test-key", "LIVEKIT_API_SECRET": "test-secret"}):
+            sess = self.mod._make_session("", {"language": "en-US", "market": "us", "voice": "Alnilam"})
+        self.assertIsInstance(sess.llm, inference.RealtimeModel)
+        self.assertIsNone(sess.stt)
+        self.assertIsNone(sess.tts)
+        self.assertIsNotNone(sess.vad)
+        self.assertEqual(sess.llm._opts.voice, "cedar")
+        self.assertEqual(sess.llm.model, "openai/gpt-realtime-2.1")
+        caps = sess.llm.capabilities
+        self.assertFalse(caps.turn_detection)  # server-side turn detection off
+        self.assertTrue(caps.user_transcription)  # user_input_transcribed keeps firing
+        self.assertIsInstance(sess.options.turn_handling["turn_detection"], inference.TurnDetector)
+
+
+class InterruptionConfigTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.mod = _import_agent_module()
+        if not self.mod:
+            self.skipTest("livekit-agents is not installed")
+
+    EXPECTED = {
+        "mode": "adaptive",
+        "min_duration": 0.4,
+        "backchannel_boundary": (0.5, 1.0),
+        "resume_false_interruption": True,
+        "false_interruption_timeout": 1.5,
+    }
+
+    def test_options_use_real_keys(self):
+        from livekit.agents.voice.turn import InterruptionOptions
+
+        self.assertEqual(self.mod.INTERRUPTION_OPTIONS, self.EXPECTED)
+        self.assertLessEqual(set(self.mod.INTERRUPTION_OPTIONS), set(InterruptionOptions.__annotations__))
+
+    def test_both_engines_carry_the_interruption_options(self):
+        self.assertEqual(self.mod._realtime_turn_handling()["interruption"], self.EXPECTED)
+        self.assertEqual(self.mod._session_turn_kwargs()["turn_handling"]["interruption"], self.EXPECTED)
+
+    async def test_session_resolves_the_options(self):
+        with patch.dict(os.environ, {"LIVEKIT_API_KEY": "test-key", "LIVEKIT_API_SECRET": "test-secret"}):
+            sess = self.mod._make_session("", {"language": "en-US"})
+        resolved = sess.options.interruption
+        for key, value in self.EXPECTED.items():
+            self.assertEqual(resolved[key], value, key)
+        self.assertTrue(resolved["enabled"])
+
+    def test_opener_grace(self):
+        self.assertEqual(self.mod.OPENER_GRACE_SECONDS, 1.5)
+
+
+class SpeakLineTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.mod = _import_agent_module()
+        if not self.mod:
+            self.skipTest("livekit-agents is not installed")
+
+    def _agent(self, session):
+        from tools import BookingAgent
+
+        agent = BookingAgent.__new__(BookingAgent)
+        agent.voice_session = session
+        agent.audio_started = asyncio.Event()
+        agent.audio_idle = asyncio.Event()
+        agent.audio_idle.set()
+        session.on("agent_state_changed", lambda ev: agent.notify_agent_state(ev.new_state))
+        return agent
+
+    def test_speak_line_routes_per_engine(self):
+        from unittest.mock import MagicMock
+
+        from tools import speak_line
+
+        rt = _FakeRealtimeSession()
+        rt.generate_reply = MagicMock(return_value="handle")
+        rt.say = MagicMock()
+        self.assertEqual(speak_line(rt, "Hi, this is Jake.", False), "handle")
+        rt.say.assert_not_called()
+        kwargs = rt.generate_reply.call_args.kwargs
+        self.assertIn('"Hi, this is Jake."', kwargs["instructions"])
+        self.assertIn("word for word", kwargs["instructions"])
+        self.assertIs(kwargs["allow_interruptions"], False)
+        self.assertEqual(kwargs["tool_choice"], "none")
+
+        pipe = _FakeSession()
+        pipe.say = MagicMock(return_value="h2")
+        pipe.generate_reply = MagicMock()
+        self.assertEqual(speak_line(pipe, "Hi.", True), "h2")
+        pipe.say.assert_called_once_with("Hi.", allow_interruptions=True)
+        pipe.generate_reply.assert_not_called()
+
+    async def test_opener_opens_to_barge_in_after_grace(self):
+        rt = _FakeRealtimeSession()
+        rt.play_seconds = 0.4
+        agent = self._agent(rt)
+        spoken = await agent.speak_text("Hi, this is Jake.", interruptible_after=0.1)
+        self.assertTrue(spoken)
+        self.assertIs(rt.replies[0]["allow_interruptions"], False)  # starts protected
+        self.assertTrue(rt.handles[0].allow_interruptions)  # opened after the grace
+
+    async def test_short_line_never_opens_before_grace(self):
+        rt = _FakeRealtimeSession()
+        rt.play_seconds = 0.05
+        agent = self._agent(rt)
+        await agent.speak_text("Hi.", interruptible_after=1.5)
+        self.assertFalse(rt.handles[0].allow_interruptions)
+
+    async def test_goodbye_uses_generate_reply_on_realtime(self):
+        from tools import HANGUP_LINE
+
+        rt = _FakeRealtimeSession()
+        agent = self._agent(rt)
+        await agent._speak_goodbye()
+        self.assertEqual(len(rt.replies), 1)
+        self.assertIn(HANGUP_LINE, rt.replies[0]["instructions"])
+        self.assertIs(rt.replies[0]["allow_interruptions"], False)
+
+    async def test_goodbye_uses_say_on_pipeline(self):
+        from unittest.mock import MagicMock
+
+        from tools import HANGUP_LINE
+
+        pipe = _FakeSession()
+        agent = self._agent(pipe)
+        real_say = pipe.say
+        pipe.say = MagicMock(side_effect=real_say)
+        await agent._speak_goodbye()
+        pipe.say.assert_called_once_with(HANGUP_LINE, allow_interruptions=False)
+
+
+class RealtimeEntrypointTests(unittest.IsolatedAsyncioTestCase):
+    """entrypoint() on a realtime session: opener via generate_reply, events logged."""
+
+    LEAD = EntrypointFlowTests.LEAD
+
+    def setUp(self):
+        self.mod = _import_agent_module()
+        if not self.mod:
+            self.skipTest("livekit-agents is not installed")
+
+    async def test_opener_and_interruption_logging(self):
+        from types import SimpleNamespace
+
+        import tools as tools_mod
+
+        rt = _FakeRealtimeSession()
+        rt.play_seconds = 0.3
+        ctx, lead, events = EntrypointFlowTests._ctx(self)
+        logged: list[tuple[str, str]] = []
+        messages: list[str] = []
+
+        async def fake_log_call(phone, lead_name, outcome, reason, *a, **k):
+            logged.append((outcome, reason))
+
+        async def record_log(source, msg, detail="", level="error"):
+            messages.append(msg)
+
+        patches = [
+            patch.dict(os.environ, {"OUTBOUND_TRUNK_ID": "ST_test"}),
+            patch.object(self.mod, "_make_session", side_effect=lambda *_a: rt),
+            patch.object(self.mod, "log_error", new=record_log),
+            patch.object(tools_mod, "log_call", new=fake_log_call),
+            patch.object(self.mod.CallRecorder, "attach_session", new=AsyncMock()),
+            patch.object(self.mod.CallRecorder, "flush_and_upload", new=AsyncMock(return_value=0)),
+            patch.object(self.mod, "OPENER_GRACE_SECONDS", 0.1),
+        ]
+        for p in patches:
+            p.start()
+        try:
+            entry = asyncio.create_task(self.mod.entrypoint(ctx))
+            await EntrypointFlowTests._until(events, "answered")
+            for _ in range(100):
+                if any(m.startswith("Opening") for m in messages):
+                    break
+                await asyncio.sleep(0.02)
+            rt.fire("agent_false_interruption", SimpleNamespace(resumed=True))
+            rt.fire("overlapping_speech", SimpleNamespace(is_interruption=True, agent_ended=False, detection_delay=0.2))
+            rt.fire("overlapping_speech", SimpleNamespace(is_interruption=False, agent_ended=False, detection_delay=0.3))
+            # A reply the lead talked over.
+            cut = rt.generate_reply(instructions="x", allow_interruptions=True)
+            cut.interrupted = True
+            await cut.wait_for_playout()
+            await asyncio.sleep(0.05)
+            ctx.room.remote_participants.pop(self.LEAD, None)
+            ctx.room.fire("participant_disconnected", lead)
+            await asyncio.wait_for(entry, timeout=15)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        opener = rt.replies[0]
+        self.assertIn("Got a minute?", opener["instructions"])
+        self.assertIs(opener["allow_interruptions"], False)
+        self.assertTrue(rt.handles[0].allow_interruptions)
+        self.assertEqual(opener["tool_choice"], "none")
+        self.assertTrue(any(m.startswith("Agent session started engine=") for m in messages), messages)
+        self.assertIn("False interruption — resumed", messages)
+        self.assertIn("Barge-in detected", messages)
+        self.assertIn("Backchannel ignored — Jake kept talking", messages)
+        self.assertIn("Lead interrupted Jake", messages)
+        self.assertEqual(logged[0][0], "disconnected")
+
+
+class ToolTimeoutTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        try:
+            from tools import BookingAgent
+        except ImportError:
+            if os.getenv("REQUIRE_LIVEKIT"):
+                raise
+            self.skipTest("livekit-agents is not installed")
+        self.BookingAgent = BookingAgent
+
+    def _agent(self):
+        agent = self.BookingAgent.__new__(self.BookingAgent)
+        agent.phone_number = "+15551234567"
+        agent.market = "us"
+        agent._logged = False
+        agent._ending = False
+        agent._hangup_task = None
+        agent._booked_at = None
+        return agent
+
+    def test_tool_budget_is_four_seconds(self):
+        from api_client import TOOL_TIMEOUT_SECONDS
+
+        self.assertEqual(TOOL_TIMEOUT_SECONDS, 4.0)
+
+    async def test_slow_availability_speaks_fallback(self):
+        import tools as tools_mod
+
+        async def slow(*_a, **_k):
+            await asyncio.sleep(5)
+            return True
+
+        with patch.object(tools_mod, "TOOL_TIMEOUT_SECONDS", 0.05), patch.object(tools_mod, "check_slot", new=slow), patch.object(
+            tools_mod, "log_error", new=AsyncMock()
+        ):
+            result = await self.BookingAgent.check_availability(self._agent(), "2026-12-09", "10:00", "America/Chicago")
+        self.assertEqual(result, tools_mod.AVAILABILITY_FALLBACK)
+        self.assertIn(tools_mod.TOOL_TROUBLE_LINE, result)
+        self.assertNotIn("available America", result)
+
+    async def test_failed_availability_speaks_fallback(self):
+        import tools as tools_mod
+
+        with patch.object(tools_mod, "check_slot", new=AsyncMock(side_effect=RuntimeError("HTTP 503"))), patch.object(
+            tools_mod, "log_error", new=AsyncMock()
+        ):
+            result = await self.BookingAgent.check_availability(self._agent(), "2026-12-09", "10:00")
+        self.assertEqual(result, tools_mod.AVAILABILITY_FALLBACK)
+
+    async def test_slow_booking_speaks_fallback_and_is_not_booked(self):
+        import tools as tools_mod
+
+        async def slow(*_a, **_k):
+            await asyncio.sleep(5)
+            return "BK1"
+
+        agent = self._agent()
+        with patch.object(tools_mod, "TOOL_TIMEOUT_SECONDS", 0.05), patch.object(
+            tools_mod, "insert_appointment", new=slow
+        ), patch.object(tools_mod, "log_error", new=AsyncMock()):
+            result = await self.BookingAgent.book_appointment(
+                agent, name="Sam", date="2026-12-09", time="10:00", service="consult"
+            )
+        self.assertEqual(result, tools_mod.BOOKING_FALLBACK)
+        self.assertIn(tools_mod.TOOL_TROUBLE_LINE, result)
+        self.assertIsNone(agent._booked_at)
+        self.assertIsNone(agent._hangup_task)
+
+    async def test_tool_worker_calls_use_the_tool_timeout(self):
+        import db as db_mod
+        from api_client import TOOL_TIMEOUT_SECONDS
+
+        req = AsyncMock(return_value={"available": True, "booking_id": "BK1", "next": "x"})
+        with patch.object(db_mod, "worker_configured", return_value=True), patch.object(db_mod, "worker_request", new=req):
+            await db_mod.check_slot("2026-12-09", "10:00")
+            await db_mod.get_next_available("2026-12-09", "10:00")
+            await db_mod.insert_appointment("Sam", "+15551234567", "2026-12-09", "10:00", "consult")
+        self.assertEqual([c.kwargs.get("timeout") for c in req.await_args_list], [TOOL_TIMEOUT_SECONDS] * 3)
+
+    def test_tool_descriptions_ask_for_a_spoken_lead_in(self):
+        for name in ("check_availability", "book_appointment", "search_company_knowledge"):
+            doc = getattr(self.BookingAgent, name).__doc__ or ""
+            self.assertIn("lead-in out loud first", doc, name)
+
+
+class StageMetricsTests(unittest.TestCase):
+    def test_realtime_ttft_and_eou_delay_rows(self):
+        from metrics import stage_rows
+
+        RealtimeModelMetrics = type("RealtimeModelMetrics", (), {"ttft": 0.42})
+        EOUMetrics = type("EOUMetrics", (), {"end_of_utterance_delay": 0.31, "transcription_delay": 0.0})
+        self.assertEqual(
+            stage_rows(RealtimeModelMetrics()), [{"type": "realtime_ttft", "reply_gap_ms": 420.0, "stage_ms": 420.0}]
+        )
+        self.assertEqual(stage_rows(EOUMetrics()), [{"type": "eou_delay", "reply_gap_ms": 310.0, "stage_ms": 310.0}])
+        no_audio = type("RealtimeModelMetrics", (), {"ttft": -1})
+        self.assertEqual(stage_rows(no_audio()), [])
+
+    def test_record_posts_stage_rows(self):
+        import metrics as metrics_mod
+
+        posted: list[dict] = []
+
+        async def fake_post(row):
+            posted.append(row)
+
+        RealtimeModelMetrics = type(
+            "RealtimeModelMetrics", (), {"ttft": 0.5, "duration": 1.2, "input_tokens": 10, "output_tokens": 20}
+        )
+        with patch.object(metrics_mod, "_post", new=fake_post):
+            metrics_mod.record_metrics_event(type("Ev", (), {"metrics": RealtimeModelMetrics()})())
+        types = [row["type"] for row in posted]
+        self.assertIn("realtime_ttft", types)
+        self.assertIn("RealtimeModelMetrics", types)
+
+
+class RealtimePromptTests(unittest.TestCase):
+    def test_how_you_sound_section(self):
+        from prompts import build_prompt
+
+        text = build_prompt(lead_name="Sam", business_name="Acme", service_type="audit")
+        self.assertIn("HOW YOU SOUND", text)
+        self.assertIn("contractions", text)
+        self.assertIn("At most one per turn", text)
+        self.assertIn("Never use the same one twice in a row", text)
+        self.assertIn("Do not restart your sentence", text)
+        self.assertIn("Before any tool call, say a short lead-in", text)
+        self.assertNotIn("No filler", text)
+        self.assertIn("Relaxed, friendly, and direct.", text)
+        # Booking, timezone and seller framing are unchanged.
+        self.assertIn("ALWAYS call check_availability", text)
+        self.assertIn("Eastern, Central, Pacific", text)
+        self.assertIn("Follow the Seller line in company facts", text)
+
+    def test_stale_worker_template_detection(self):
+        from prompts import BANGLA_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT, template_is_current
+
+        self.assertTrue(template_is_current(DEFAULT_SYSTEM_PROMPT, "en-US"))
+        stale = DEFAULT_SYSTEM_PROMPT.replace("HOW YOU SOUND", "STYLE")
+        self.assertFalse(template_is_current(stale, "en-US"))
+        self.assertFalse(template_is_current("", "en-US"))
+        self.assertTrue(template_is_current(BANGLA_SYSTEM_PROMPT, "bn-IN"))
+        self.assertFalse(template_is_current(DEFAULT_SYSTEM_PROMPT, "bn-IN"))
+
+    def test_worker_copy_matches(self):
+        import importlib.util
+
+        from prompts import BANGLA_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT
+
+        path = ROOT.parent / "src" / "neocortex" / "llm" / "prompts.py"
+        spec = importlib.util.spec_from_file_location("worker_prompts", path)
+        worker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(worker)
+        self.assertEqual(worker.DEFAULT_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT)
+        self.assertEqual(worker.BANGLA_SYSTEM_PROMPT, BANGLA_SYSTEM_PROMPT)
 
 
 def main() -> int:

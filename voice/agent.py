@@ -31,7 +31,7 @@ from api_client import worker_configured, worker_request
 from db import init_db, log_call, log_error
 from metrics import event_ts, record_metrics_event, record_turn_gap
 from phone import try_e164
-from prompts import MISSING_PROFILE_FACTS, build_prompt, format_company_facts, opening_line
+from prompts import MISSING_PROFILE_FACTS, build_prompt, format_company_facts, opening_line, template_is_current
 from settings import fetch_profile, fetch_prompt_template, fetch_settings
 from recorder import CallRecorder
 from tools import (
@@ -60,7 +60,7 @@ SESSION_START_TIMEOUT = 12
 OPENING_SAY_TIMEOUT = 15
 HELLO_TEST_LISTEN_SECONDS = 12
 GCP_JSON_PATH = "/tmp/neocortex-gcp.json"
-# livekit-agents 1.6.10's default streaming TurnDetector rejects a VAD whose
+# livekit-agents' streaming TurnDetector (1.6.10 and 1.9.x) rejects a VAD whose
 # min_silence_duration is below (MIN_SILENCE_DURATION_MS + 50) / 1000 = 0.25s
 # (voice/audio_recognition.py::_check_vad_silence_requirement). Keep a margin.
 MIN_VAD_SILENCE_S = 0.3
@@ -72,6 +72,32 @@ SOLO_POLL_SECONDS = 0.5
 HANGUP_API_TIMEOUT_SECONDS = 3.0
 LOG_DRAIN_SECONDS = 3.0
 SIP_CALL_STATUS_ATTR = "sip.callStatus"
+# English runs speech-to-speech (OpenAI realtime through LiveKit Inference,
+# billed to the LiveKit project, no OpenAI key). Bangla, and the Settings
+# rollback switch voice_engine=pipeline, keep the STT -> LLM -> TTS chain.
+ENGINE_REALTIME = "realtime"
+ENGINE_PIPELINE = "pipeline"
+DEFAULT_REALTIME_MODEL = "openai/gpt-realtime-2.1"
+REALTIME_MODELS = frozenset({"openai/gpt-realtime-2.1", "openai/gpt-realtime-2.1-mini"})
+DEFAULT_REALTIME_VOICE = "cedar"
+OPENAI_VOICES = frozenset(
+    {"cedar", "marin", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "alloy"}
+)
+REALTIME_TRANSCRIBE_MODEL = "gpt-4o-mini-transcribe"
+# The opener plays uninterruptible for this long after its audio starts, so
+# line noise or a reflexive "hello?" at pickup cannot cut it; then it opens to
+# barge-in (tools.BookingAgent.speak_text flips SpeechHandle.allow_interruptions).
+OPENER_GRACE_SECONDS = 1.5
+# Smart barge-in: stop on a real interruption, ride over "uh-huh"/"okay".
+# Keys per livekit-agents 1.9 InterruptionOptions (voice/turn.py).
+INTERRUPTION_OPTIONS: dict[str, Any] = {
+    "mode": "adaptive",
+    "min_duration": 0.4,
+    "backchannel_boundary": (0.5, 1.0),
+    "resume_false_interruption": True,
+    "false_interruption_timeout": 1.5,
+}
+ENDPOINTING_OPTIONS: dict[str, Any] = {"min_delay": 0.2, "max_delay": 1.2}
 SIP_ENDED_STATUSES = frozenset({"hangup", "disconnected"})
 
 
@@ -326,6 +352,55 @@ def _build_tts(settings: dict[str, Any] | None = None):
         return "cartesia/sonic-3"
 
 
+def _voice_engine(settings: dict[str, Any]) -> str:
+    """realtime unless the call is Bangla or Settings rolled back to the pipeline."""
+    if _is_bangla(settings) or str(settings.get("market") or "").strip().lower() == "bd":
+        return ENGINE_PIPELINE
+    engine = str(settings.get("voice_engine") or "").strip().lower()
+    return ENGINE_PIPELINE if engine == ENGINE_PIPELINE else ENGINE_REALTIME
+
+
+def _realtime_voice(settings: dict[str, Any]) -> str:
+    """An OpenAI voice; anything else (legacy "Alnilam", "Puck", bn-IN-*) is cedar."""
+    voice = str(settings.get("voice") or "").strip().lower()
+    return voice if voice in OPENAI_VOICES else DEFAULT_REALTIME_VOICE
+
+
+def _realtime_model(settings: dict[str, Any]) -> str:
+    model = str(settings.get("voice_model") or "").strip()
+    return model if model in REALTIME_MODELS else DEFAULT_REALTIME_MODEL
+
+
+def _build_realtime(settings: dict[str, Any]):
+    from livekit.agents import inference
+    from openai.types.realtime import AudioTranscription
+
+    return inference.RealtimeModel(
+        model=_realtime_model(settings),
+        voice=_realtime_voice(settings),
+        # Off server-side: LiveKit's VAD + turn detector drive turns, which is
+        # what enables adaptive barge-in for a realtime model.
+        turn_detection=None,
+        # Keeps user_input_transcribed firing (call log transcript, hang-up
+        # and goodbye phrase watchdogs).
+        input_audio_transcription=AudioTranscription(model=REALTIME_TRANSCRIBE_MODEL, language="en"),
+        speed=1.0,
+    )
+
+
+def _engine_label(settings: dict[str, Any]) -> str:
+    """engine=... model=... voice=... for the session logs."""
+    if _voice_engine(settings) == ENGINE_REALTIME:
+        model = _realtime_model(settings).split("/", 1)[-1]
+        return f"engine=realtime model={model} voice={_realtime_voice(settings)}"
+    llm_model = os.getenv("GEMINI_LLM_MODEL") or "gemini-3.5-flash-lite"
+    return f"engine=pipeline model={llm_model} voice={_pipeline_voice(settings)} {_pipeline_label(settings)}"
+
+
+def _pipeline_voice(settings: dict[str, Any]) -> str:
+    return _bangla_voice(settings) if _is_bangla(settings) else "cartesia"
+
+
 def _pipeline_label(settings: dict[str, Any]) -> str:
     if _is_bangla(settings):
         return "stt=chirp tts=google-bn"
@@ -335,7 +410,8 @@ def _pipeline_label(settings: dict[str, Any]) -> str:
 def _session_turn_kwargs() -> dict[str, Any]:
     """Bias LiveKit toward sub-second replies after the lead stops talking."""
     turn_handling = {
-        "endpointing": {"min_delay": 0.2, "max_delay": 1.2},
+        "endpointing": dict(ENDPOINTING_OPTIONS),
+        "interruption": dict(INTERRUPTION_OPTIONS),
         "preemptive_generation": {"enabled": True, "preemptive_tts": True},
     }
     # Prefer turn_handling (1.6+); fall back to deprecated flat kwargs.
@@ -352,7 +428,25 @@ def _session_turn_kwargs() -> dict[str, Any]:
     )
 
 
+def _realtime_turn_handling() -> dict[str, Any]:
+    from livekit.agents import inference
+
+    return {
+        "turn_detection": inference.TurnDetector(),
+        "endpointing": dict(ENDPOINTING_OPTIONS),
+        "interruption": dict(INTERRUPTION_OPTIONS),
+    }
+
+
 def _make_session(_system_prompt: str, settings: dict[str, Any]) -> AgentSession:
+    if _voice_engine(settings) == ENGINE_REALTIME:
+        # No STT/TTS: the realtime model hears and speaks; silero VAD plus the
+        # turn detector decide turns and feed adaptive interruption handling.
+        return AgentSession(
+            llm=_build_realtime(settings),
+            vad=_build_vad(settings),
+            turn_handling=_realtime_turn_handling(),
+        )
     return AgentSession(
         stt=_build_stt(settings),
         llm=_build_llm(),
@@ -394,31 +488,24 @@ def _build_llm():
 
 
 def _room_start_kwargs(*, telephony: bool = False):
-    extra: dict = {}
+    from livekit.agents import room_io
+
     try:
-        from livekit.agents import RoomInputOptions, RoomOutputOptions
         from livekit.plugins import noise_cancellation
 
-        extra["room_input_options"] = RoomInputOptions(
-            noise_cancellation=noise_cancellation.BVCTelephony() if telephony else noise_cancellation.BVC(),
-        )
-        try:
-            extra["room_output_options"] = RoomOutputOptions(audio_enabled=True)
-        except TypeError:
-            extra["room_output_options"] = RoomOutputOptions()
-        return extra
-    except Exception:
-        pass
+        noise = noise_cancellation.BVCTelephony() if telephony else noise_cancellation.BVC()
+        return {
+            "room_options": room_io.RoomOptions(
+                audio_input=room_io.AudioInputOptions(noise_cancellation=noise),
+                audio_output=True,
+            )
+        }
+    except Exception as exc:
+        logger.warning("noise cancellation unavailable: %s", exc)
     try:
-        from livekit.agents import room_io
-
-        extra["room_options"] = room_io.RoomOptions(
-            audio_input=True,
-            audio_output=True,
-        )
-        return extra
+        return {"room_options": room_io.RoomOptions(audio_input=True, audio_output=True)}
     except Exception:
-        return extra
+        return {}
 
 
 async def entrypoint(ctx: agents.JobContext) -> None:
@@ -747,7 +834,14 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             if meta_market.lower() == "bd":
                 settings["timezone"] = settings.get("timezone") if str(settings.get("timezone") or "").startswith("Asia/") else "Asia/Dhaka"
         await _log("info", "Fetching prompt")
-        template = custom_prompt or await fetch_prompt_template()
+        template = custom_prompt
+        if not template:
+            template = await fetch_prompt_template()
+            if template and not template_is_current(template, str(settings.get("language") or "en-US")):
+                # The Worker caches the template in D1; an older copy lacks the
+                # speech-to-speech guidance (or is the wrong language).
+                await _log("warning", "Worker prompt template is stale — using the built-in template")
+                template = None
         persona = str(settings.get("persona_name") or "Jake")
         profile = await fetch_profile(company_profile_id) if company_profile_id else None
         if profile:
@@ -916,6 +1010,45 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             except Exception as exc:
                 logger.warning("user_input_transcribed: %s", exc)
 
+        def _winding_down() -> bool:
+            return call_over.is_set() or bool(getattr(agent, "_ending", False) or getattr(agent, "_logged", False))
+
+        def _on_speech_done(handle: Any) -> None:
+            try:
+                if getattr(handle, "interrupted", False) and not _winding_down():
+                    asyncio.create_task(_log("info", "Lead interrupted Jake", f"speech={getattr(handle, 'id', '')}"))
+            except Exception as exc:
+                logger.warning("speech done: %s", exc)
+
+        def _on_speech_created(ev) -> None:
+            try:
+                handle = getattr(ev, "speech_handle", None)
+                if handle is not None and hasattr(handle, "add_done_callback"):
+                    handle.add_done_callback(_on_speech_done)
+            except Exception as exc:
+                logger.warning("speech_created: %s", exc)
+
+        def _on_false_interruption(ev) -> None:
+            try:
+                resumed = bool(getattr(ev, "resumed", False))
+                msg = "False interruption — resumed" if resumed else "False interruption — not resumed"
+                asyncio.create_task(_log("info", msg))
+            except Exception as exc:
+                logger.warning("agent_false_interruption: %s", exc)
+
+        def _on_overlapping_speech(ev) -> None:
+            # Adaptive detector verdict on speech over Jake.
+            try:
+                delay = float(getattr(ev, "detection_delay", 0.0) or 0.0)
+                if getattr(ev, "is_interruption", False):
+                    asyncio.create_task(_log("info", "Barge-in detected", f"detection_delay={delay:.2f}s"))
+                elif not getattr(ev, "agent_ended", False):
+                    asyncio.create_task(
+                        _log("info", "Backchannel ignored — Jake kept talking", f"detection_delay={delay:.2f}s")
+                    )
+            except Exception as exc:
+                logger.warning("overlapping_speech: %s", exc)
+
         def _bind_session(sess: AgentSession) -> None:
             try:
                 sess.on("metrics_collected", _on_metrics)
@@ -923,6 +1056,9 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 sess.on("agent_state_changed", _on_agent_state)
                 sess.on("conversation_item_added", _on_conversation_item)
                 sess.on("user_input_transcribed", _on_user_transcript)
+                sess.on("speech_created", _on_speech_created)
+                sess.on("agent_false_interruption", _on_false_interruption)
+                sess.on("overlapping_speech", _on_overlapping_speech)
             except Exception as exc:
                 logger.warning("metrics listener skipped: %s", exc)
 
@@ -985,7 +1121,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         await _log(
             "info",
             "Waiting to start Gemini until the line is answered",
-            f"voice={settings.get('voice')} vad={settings.get('vad_silence_ms')}ms end={settings.get('vad_end_sensitivity')} {_pipeline_label(settings)}",
+            f"{_engine_label(settings)} vad={settings.get('vad_silence_ms')}ms end={settings.get('vad_end_sensitivity')}",
         )
 
         sip_identity = agent.sip_identity
@@ -1091,7 +1227,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             started = time.time()
             try:
                 spoken = await asyncio.wait_for(
-                    agent.speak_text(opening, allow_interruptions=False),
+                    agent.speak_text(opening, interruptible_after=OPENER_GRACE_SECONDS),
                     timeout=OPENING_SAY_TIMEOUT,
                 )
             except Exception as exc:
@@ -1135,12 +1271,11 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                         raise
                 await _log(
                     "info",
-                    "Agent session started",
+                    f"Agent session started {_engine_label(settings)}",
                     (
-                        f"voice={settings.get('voice')} vad={settings.get('vad_silence_ms')}ms "
+                        f"vad={settings.get('vad_silence_ms')}ms "
                         f"end={settings.get('vad_end_sensitivity')} min_silence={_vad_min_silence(settings):.2f}s "
-                        f"{_pipeline_label(settings)} "
-                        f"llm={os.getenv('GEMINI_LLM_MODEL') or 'gemini-3.5-flash-lite'} "
+                        f"interruption={INTERRUPTION_OPTIONS} "
                         f"think={os.getenv('GEMINI_THINKING_LEVEL') or 'n/a'}"
                     ),
                 )

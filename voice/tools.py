@@ -11,7 +11,7 @@ from livekit import agents
 from livekit.agents import Agent, function_tool
 
 from db import check_slot, get_next_available, insert_appointment, log_call, log_error
-from api_client import worker_configured, worker_request
+from api_client import TOOL_TIMEOUT_SECONDS, worker_configured, worker_request
 from knowledge import NO_COMPANY_INFO
 from prompts import opening_line
 
@@ -29,6 +29,20 @@ LEAD_HANGUP_MARKERS = (
 )
 
 
+# Spoken when a tool's Worker call fails or exceeds TOOL_TIMEOUT_SECONDS. The
+# tool returns it to the model as an instruction, so Jake says it in his own
+# voice (realtime has no TTS for say()) instead of going quiet.
+TOOL_TROUBLE_LINE = "I'm having trouble pulling that up right now."
+AVAILABILITY_FALLBACK = (
+    f'The calendar did not answer. Say: "{TOOL_TROUBLE_LINE}" Then ask once whether a different '
+    "day or time works, or whether they'd like a quick follow-up instead. "
+    "Do not say any slot is free or booked."
+)
+BOOKING_FALLBACK = (
+    f'The booking did not save. Say: "{TOOL_TROUBLE_LINE}" Do not say it is booked or confirmed. '
+    "Offer a quick follow-up to lock the time in; if they agree, call end_call(outcome='callback_requested')."
+)
+
 FINAL_LOG_TIMEOUT_SECONDS = 15.0
 # Uploads run concurrently (recorder.UPLOAD_REQUEST_TIMEOUT_SECONDS each).
 RECORDING_UPLOAD_TIMEOUT_SECONDS = 30.0
@@ -40,6 +54,52 @@ async def _warn(msg: str) -> None:
         await log_error("agent", msg, "", "warning")
     except Exception:
         pass
+
+
+def _warn_later(msg: str) -> None:
+    """Ship a warning without making the lead wait on the Worker round trip."""
+    logger.warning(msg)
+    try:
+        asyncio.get_running_loop().create_task(_ship_warning(msg))
+    except RuntimeError:
+        pass
+
+
+async def _ship_warning(msg: str) -> None:
+    try:
+        await asyncio.wait_for(log_error("agent", msg, "", "warning"), timeout=10)
+    except Exception:
+        pass
+
+
+def is_realtime_session(session: Any) -> bool:
+    """True when the session runs a speech-to-speech model (no TTS for say())."""
+    try:
+        from livekit.agents import llm as lk_llm
+
+        return isinstance(getattr(session, "llm", None), lk_llm.RealtimeModel)
+    except Exception:
+        return False
+
+
+def verbatim_instructions(text: str) -> str:
+    return f'Say exactly this, word for word, and nothing else: "{text}"'
+
+
+def speak_line(session: Any, text: str, interruptible: bool = True) -> Any:
+    """Speak a fixed line on either engine and return its SpeechHandle.
+
+    The pipeline reads it through TTS with say(). A realtime model has no TTS,
+    so it is asked to say the line verbatim with generate_reply(); tool calls
+    are off for that reply.
+    """
+    if is_realtime_session(session):
+        return session.generate_reply(
+            instructions=verbatim_instructions(text),
+            allow_interruptions=interruptible,
+            tool_choice="none",
+        )
+    return session.say(text, allow_interruptions=interruptible)
 
 
 async def _shielded(coro: Any, timeout: float) -> Any:
@@ -196,7 +256,19 @@ class BookingAgent(Agent):
 
         self._hangup_task = asyncio.create_task(_run())
 
-    async def speak_text(self, text: str, *, allow_interruptions: bool = True) -> bool:
+    async def speak_text(
+        self,
+        text: str,
+        *,
+        allow_interruptions: bool = True,
+        interruptible_after: float | None = None,
+    ) -> bool:
+        """Speak `text` and wait for playout. True once audio really played.
+
+        With `interruptible_after`, the line starts uninterruptible and opens to
+        barge-in that many seconds after its audio starts (line noise at pickup
+        cannot cut the opener, a real "who is this?" a moment later can).
+        """
         session = self.voice_session
         spoken = (text or "").strip()
         if session is None or not spoken:
@@ -204,18 +276,24 @@ class BookingAgent(Agent):
         self.audio_started.clear()
         t0 = _time.time()
         handle = None
+        grace: Optional[asyncio.Task] = None
         try:
-            handle = session.say(spoken, allow_interruptions=allow_interruptions)
+            handle = speak_line(session, spoken, allow_interruptions and interruptible_after is None)
             if asyncio.iscoroutine(handle):
                 handle = await handle
+            if allow_interruptions and interruptible_after is not None:
+                grace = asyncio.create_task(self._open_to_barge_in(handle, interruptible_after))
             await _wait_playout(handle)
         except Exception as exc:
-            logger.warning("session.say failed: %s", exc)
+            logger.warning("speak_line failed: %s", exc)
             return False
+        finally:
+            if grace is not None and not grace.done():
+                grace.cancel()
         elapsed = _time.time() - t0
         err = _speech_error(handle)
         if err is not None:
-            logger.warning("session.say error after %.2fs: %s", elapsed, err)
+            logger.warning("speak_line error after %.2fs: %s", elapsed, err)
             return False
         if self.audio_started.is_set():
             try:
@@ -224,10 +302,20 @@ class BookingAgent(Agent):
                 pass
             return True
         if elapsed >= 0.8:
-            logger.info("session.say finished in %.2fs without speaking state", elapsed)
+            logger.info("speak_line finished in %.2fs without speaking state", elapsed)
             return True
-        logger.warning("session.say too fast (%.2fs) — no audio", elapsed)
+        logger.warning("speak_line too fast (%.2fs) — no audio", elapsed)
         return False
+
+    async def _open_to_barge_in(self, handle: Any, delay: float) -> None:
+        """Flip a playing SpeechHandle to interruptible `delay` s after audio starts."""
+        await self.audio_started.wait()
+        await asyncio.sleep(max(0.0, delay))
+        try:
+            handle.allow_interruptions = True
+            logger.info("opener open to barge-in after %.1fs", delay)
+        except Exception as exc:
+            logger.warning("allow_interruptions flip failed: %s", exc)
 
     async def _speak_goodbye(self) -> None:
         await self.speak_text(HANGUP_LINE, allow_interruptions=False)
@@ -319,15 +407,21 @@ class BookingAgent(Agent):
     async def check_availability(self, date: str, time: str, timezone: str = "") -> str:
         """Check whether a date/time slot is free. date=YYYY-MM-DD, time=HH:MM 24h.
         timezone is whatever zone the prompt locked (IANA like Asia/Dhaka, or a named zone).
-        Call this BEFORE confirming any slot with the lead."""
-        try:
+        Call this BEFORE confirming any slot with the lead.
+        In the same turn, say a short lead-in out loud first ("One sec, let me check."), then call this."""
+
+        async def _lookup() -> str:
             if await check_slot(date, time):
                 zone = f" {timezone}" if timezone else ""
                 return f"available{zone}"
             next_slot = await get_next_available(date, time, timezone, getattr(self, "market", "us"))
             return f"unavailable: next available slot is {next_slot}"
-        except Exception:
-            return "Unable to check availability right now — please suggest a date and I will confirm."
+
+        try:
+            return await asyncio.wait_for(_lookup(), timeout=TOOL_TIMEOUT_SECONDS)
+        except Exception as exc:
+            _warn_later(f"check_availability failed: {exc!r}"[:300])
+            return AVAILABILITY_FALLBACK
 
     @function_tool
     async def book_appointment(
@@ -342,22 +436,28 @@ class BookingAgent(Agent):
         """Book after the lead verbally confirms date, time, and service.
         Pass timezone as whatever IANA or label the prompt locked.
         Omit phone when the lead confirms the number you dialled; the tool uses that number.
-        Only pass phone if they give a different callback number with country code."""
+        Only pass phone if they give a different callback number with country code.
+        In the same turn, say a short lead-in out loud first ("Okay, locking that in."), then call this."""
         resolved = (phone or "").strip() or (self.phone_number or "").strip()
         if not resolved:
             return "Need a phone number — confirm the dialled number or ask once for a callback number."
         try:
-            booking_id = await insert_appointment(name, resolved, date, time, service, timezone)
-            self._booked_at = _time.time()
-            self.arm_hangup_watchdog(BOOK_WATCHDOG_SECONDS, "booked", "booked watchdog", replace=True)
-            zone = f" {timezone}" if timezone else ""
-            return f"Confirmed. Booking ID {booking_id}. {date} at {time}{zone} for {service}."
-        except Exception:
-            return "Technical issue saving the booking. Our team will confirm shortly."
+            booking_id = await asyncio.wait_for(
+                insert_appointment(name, resolved, date, time, service, timezone),
+                timeout=TOOL_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            _warn_later(f"book_appointment failed: {exc!r}"[:300])
+            return BOOKING_FALLBACK
+        self._booked_at = _time.time()
+        self.arm_hangup_watchdog(BOOK_WATCHDOG_SECONDS, "booked", "booked watchdog", replace=True)
+        zone = f" {timezone}" if timezone else ""
+        return f"Confirmed. Booking ID {booking_id}. {date} at {time}{zone} for {service}."
 
     @function_tool
     async def search_company_knowledge(self, question: str) -> str:
-        """Look up approved brochure or PDF snippets for this company. Use for details not in company facts. Returns snippet text only."""
+        """Look up approved brochure or PDF snippets for this company. Use for details not in company facts. Returns snippet text only.
+        In the same turn, say a short lead-in out loud first ("Good question, let me look."), then call this."""
         profile_id = str(getattr(self, "profile_id", "") or "").strip()
         query = (question or "").strip()
         if not profile_id or not query or not worker_configured():

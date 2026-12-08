@@ -2,10 +2,11 @@
 
 LiveKit Cloud–hosted Python agent (SIP outbound). Talks to the Neocortex Worker over `WORKER_URL` for settings, prompts, bookings, and knowledge.
 
-Voice pipeline (cascaded, not a realtime model):
+Voice engines (runtime setting `voice_engine`, default `realtime`):
 
-- **English:** Deepgram `nova-3` STT → Gemini text LLM (`GEMINI_LLM_MODEL`, default `gemini-3.5-flash-lite`) → Cartesia `sonic-3` TTS (via LiveKit Inference).
-- **Bangla:** Google Cloud Speech `chirp_3` STT → Gemini text LLM → Google Cloud TTS (`bn-IN` voices). Needs `GOOGLE_CREDENTIALS` / `GCP_SERVICE_ACCOUNT_JSON`.
+- **English, `realtime`:** OpenAI `gpt-realtime-2.1` speech-to-speech through LiveKit Inference (`voice_model` can pick `gpt-realtime-2.1-mini`; `voice` is an OpenAI voice, anything else falls back to `cedar`). Silero VAD + LiveKit turn detector drive turns, with adaptive barge-in. No OpenAI key: it bills to the LiveKit project.
+- **English, `pipeline` (rollback):** Deepgram `nova-3` STT → Gemini text LLM (`GEMINI_LLM_MODEL`, default `gemini-3.5-flash-lite`) → Cartesia `sonic-3` TTS (via LiveKit Inference).
+- **Bangla (always pipeline):** Google Cloud Speech `chirp_3` STT → Gemini text LLM → Google Cloud TTS (`bn-IN` voices). Needs `GOOGLE_CREDENTIALS` / `GCP_SERVICE_ACCOUNT_JSON`.
 
 Agent id (existing LiveKit Cloud agent): `CA_kPqLBeRcq556`  
 Project subdomain: `fns-poc-1-yxda85dr`  

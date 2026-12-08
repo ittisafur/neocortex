@@ -30,6 +30,9 @@ def _headers() -> dict[str, str]:
 
 
 ERROR_BODY_SNIPPET_CHARS = 300
+# Worker calls made while the lead waits on a tool (availability, booking).
+# The 8 s default left callers in ~38 s of silence on a slow tool chain.
+TOOL_TIMEOUT_SECONDS = 4.0
 
 
 class WorkerRequestError(httpx.HTTPStatusError):
