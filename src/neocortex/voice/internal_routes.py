@@ -62,8 +62,8 @@ VOICE_ENGINES = ("realtime", "pipeline")
 DEFAULT_VOICE_ENGINE = "realtime"
 
 VOICE_MODELS = (
-    {"id": "openai/gpt-realtime-2.1", "label": "Standard"},
-    {"id": "openai/gpt-realtime-2.1-mini", "label": "Mini — cheaper"},
+    {"id": "openai/gpt-realtime-2.1-mini", "label": "Mini — lower cost (default)"},
+    {"id": "openai/gpt-realtime-2.1", "label": "Standard — about 3× the cost"},
 )
 VOICE_MODEL_IDS = tuple(m["id"] for m in VOICE_MODELS)
 DEFAULT_VOICE_MODEL = VOICE_MODEL_IDS[0]

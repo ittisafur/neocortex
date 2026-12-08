@@ -68,8 +68,8 @@ function timezoneOptions(): ComboOption[] {
 
 const DEFAULT_TIMEZONE = "America/Chicago";
 const DEFAULT_MODELS = [
-  { id: "openai/gpt-realtime-2.1", label: "Standard" },
-  { id: "openai/gpt-realtime-2.1-mini", label: "Mini — cheaper" },
+  { id: "openai/gpt-realtime-2.1-mini", label: "Mini — lower cost (default)" },
+  { id: "openai/gpt-realtime-2.1", label: "Standard — about 3× the cost" },
 ];
 
 function isBangla(market: string, language: string): boolean {

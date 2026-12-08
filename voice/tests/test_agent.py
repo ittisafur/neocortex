@@ -1309,7 +1309,7 @@ class SettingsFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["persona_name"], "Jake")
         self.assertEqual(data["voice"], "cedar")
         self.assertEqual(data["voice_engine"], "realtime")
-        self.assertEqual(data["voice_model"], "openai/gpt-realtime-2.1")
+        self.assertEqual(data["voice_model"], "openai/gpt-realtime-2.1-mini")
 
 
 class _FakeHandle:
@@ -1401,13 +1401,13 @@ class EngineSelectionTests(unittest.IsolatedAsyncioTestCase):
 
     def test_realtime_model_setting(self):
         model = self.mod._realtime_model
-        self.assertEqual(model({}), "openai/gpt-realtime-2.1")
+        self.assertEqual(model({}), "openai/gpt-realtime-2.1-mini")
         self.assertEqual(model({"voice_model": "openai/gpt-realtime-2.1-mini"}), "openai/gpt-realtime-2.1-mini")
-        self.assertEqual(model({"voice_model": "gpt-4o"}), "openai/gpt-realtime-2.1")
+        self.assertEqual(model({"voice_model": "gpt-4o"}), "openai/gpt-realtime-2.1-mini")
 
     def test_engine_label_for_session_log(self):
         label = self.mod._engine_label({"language": "en-US", "voice": "Alnilam"})
-        self.assertEqual(label, "engine=realtime model=gpt-realtime-2.1 voice=cedar")
+        self.assertEqual(label, "engine=realtime model=gpt-realtime-2.1-mini voice=cedar")
         mini = self.mod._engine_label({"voice": "marin", "voice_model": "openai/gpt-realtime-2.1-mini"})
         self.assertEqual(mini, "engine=realtime model=gpt-realtime-2.1-mini voice=marin")
         self.assertTrue(self.mod._engine_label({"language": "bn-IN", "market": "bd"}).startswith("engine=pipeline"))
@@ -1446,7 +1446,7 @@ class EngineSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(sess.tts)
         self.assertIsNotNone(sess.vad)
         self.assertEqual(sess.llm._opts.voice, "cedar")
-        self.assertEqual(sess.llm.model, "openai/gpt-realtime-2.1")
+        self.assertEqual(sess.llm.model, "openai/gpt-realtime-2.1-mini")
         caps = sess.llm.capabilities
         self.assertFalse(caps.turn_detection)  # server-side turn detection off
         self.assertTrue(caps.user_transcription)  # user_input_transcribed keeps firing

@@ -12,7 +12,7 @@ DEFAULTS: dict[str, Any] = {
     # "realtime" (OpenAI speech-to-speech through LiveKit Inference) or
     # "pipeline" (STT -> LLM -> TTS). Bangla always runs the pipeline.
     "voice_engine": "realtime",
-    "voice_model": "openai/gpt-realtime-2.1",
+    "voice_model": "openai/gpt-realtime-2.1-mini",
     "language": "en-US",
     "market": "us",
     "timezone": "America/Chicago",

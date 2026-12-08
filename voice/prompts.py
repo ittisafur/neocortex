@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from datetime import date, datetime, timedelta
 from typing import Any, Mapping
+from zoneinfo import ZoneInfo
 
 DEFAULT_SYSTEM_PROMPT = """\
 You are {persona_name}, a sharp, warm sales assistant calling for {business_name}.
@@ -227,6 +229,37 @@ def default_timezone(market: str | None = None, timezone: str | None = None) -> 
     return "Asia/Dhaka" if str(market or "").lower() == "bd" else "America/Chicago"
 
 
+def _ordinal(n: int) -> str:
+    suffix = "th" if 11 <= n % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def date_context(tz_name: str | None = None, today: date | None = None) -> str:
+    """Today's date plus a two-week calendar, so Jake resolves "next Wednesday" himself."""
+    if today is None:
+        try:
+            zone = ZoneInfo(tz_name or "America/Chicago")
+        except Exception:
+            zone = ZoneInfo("America/Chicago")
+        today = datetime.now(zone).date()
+    week_start = today - timedelta(days=today.weekday())
+    lines = []
+    for offset in range(15):
+        day = today + timedelta(days=offset)
+        week = (day - week_start).days // 7
+        label = "today" if offset == 0 else ("tomorrow, " if offset == 1 else "") + ("this week" if week == 0 else "next week" if week == 1 else "in two weeks")
+        lines.append(f"- {day:%A} {_ordinal(day.day)} {day:%B} = {day.isoformat()} ({label})")
+    return (
+        "DATES\n"
+        f"Today is {today:%A}, {today:%B} {_ordinal(today.day)}, {today.year}.\n"
+        + "\n".join(lines)
+        + "\nWork out the date yourself from this list. \"Next week Wednesday\" or \"next Wednesday\" = the Wednesday marked next week; "
+        "\"this Wednesday\" = the one this week; a bare weekday = the next one coming up. "
+        "Never ask the caller for a date or month when they gave a day. Say it back naturally (\"Wednesday the 16th\") "
+        "and pass YYYY-MM-DD to the tools."
+    )
+
+
 def spoken_phone(phone_number: str | None) -> str:
     digits = "".join(ch for ch in (phone_number or "") if ch.isdigit())
     if not digits:
@@ -387,4 +420,4 @@ def build_prompt(
     out = template
     for key, value in values.items():
         out = out.replace("{" + key + "}", str(value))
-    return out
+    return f"{out}\n\n{date_context(values['default_timezone'])}"

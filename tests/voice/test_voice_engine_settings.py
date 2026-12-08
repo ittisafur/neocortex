@@ -89,7 +89,7 @@ async def _unlock_bangla(env: _Env) -> None:
 
 def test_defaults():
     assert DEFAULT_VOICE_ENGINE == "realtime"
-    assert DEFAULT_VOICE_MODEL == "openai/gpt-realtime-2.1"
+    assert DEFAULT_VOICE_MODEL == "openai/gpt-realtime-2.1-mini"
     assert DEFAULT_VOICE == "cedar"
 
 
@@ -112,8 +112,8 @@ def test_normalize_voice_model():
     assert normalize_voice_model("openai/gpt-realtime-2.1-mini") == (
         "openai/gpt-realtime-2.1-mini"
     )
-    assert normalize_voice_model("gpt-4o") == "openai/gpt-realtime-2.1"
-    assert normalize_voice_model(None) == "openai/gpt-realtime-2.1"
+    assert normalize_voice_model("gpt-4o") == "openai/gpt-realtime-2.1-mini"
+    assert normalize_voice_model(None) == "openai/gpt-realtime-2.1-mini"
 
 
 @pytest.mark.parametrize("legacy", ["Alnilam", "Puck", "Charon", "", None])
@@ -139,7 +139,7 @@ async def test_internal_settings_defaults():
     env = _Env()
     body = await _internal_settings(env)
     assert body["voice_engine"] == "realtime"
-    assert body["voice_model"] == "openai/gpt-realtime-2.1"
+    assert body["voice_model"] == "openai/gpt-realtime-2.1-mini"
     assert body["voice"] == "cedar"
 
 
@@ -173,7 +173,7 @@ async def test_internal_settings_garbage_stored_values_fall_back():
     await repo.set("voice_model", "bogus")
     body = await _internal_settings(env)
     assert body["voice_engine"] == "realtime"
-    assert body["voice_model"] == "openai/gpt-realtime-2.1"
+    assert body["voice_model"] == "openai/gpt-realtime-2.1-mini"
 
 
 @pytest.mark.asyncio
@@ -211,13 +211,13 @@ async def test_api_settings_get_exposes_catalog():
     assert resp.status == 200
     body = _body(resp)
     assert body["settings"]["voice_engine"] == "realtime"
-    assert body["settings"]["voice_model"] == "openai/gpt-realtime-2.1"
+    assert body["settings"]["voice_model"] == "openai/gpt-realtime-2.1-mini"
     assert body["settings"]["voice"] == "cedar"
     assert {v["id"] for v in body["voices"]} == REALTIME_IDS
     assert all(v["group"] == "realtime" for v in body["voices"])
     assert [m["id"] for m in body["voice_models"]] == [
-        "openai/gpt-realtime-2.1",
         "openai/gpt-realtime-2.1-mini",
+        "openai/gpt-realtime-2.1",
     ]
 
 
