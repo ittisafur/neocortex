@@ -75,3 +75,16 @@ def test_voice_agent_copy_matches_worker_templates():
     spec.loader.exec_module(voice)
     assert voice.DEFAULT_SYSTEM_PROMPT == DEFAULT_SYSTEM_PROMPT
     assert voice.BANGLA_SYSTEM_PROMPT == BANGLA_SYSTEM_PROMPT
+
+
+def test_stored_english_template_without_speech_section_is_refreshed():
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+
+    stale = DEFAULT_SYSTEM_PROMPT.replace("HOW YOU SOUND", "")
+    repo = AsyncMock()
+    repo.get.return_value = {"body": stale}
+    with patch.object(routes_mod, "PromptTemplatesRepo", return_value=repo):
+        body = asyncio.run(routes_mod.get_prompt_template(object(), "en-US"))
+    assert body == DEFAULT_SYSTEM_PROMPT
+    repo.upsert.assert_awaited_once_with("default", DEFAULT_SYSTEM_PROMPT)

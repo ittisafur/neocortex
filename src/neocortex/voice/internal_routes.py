@@ -292,7 +292,8 @@ async def get_prompt_template(db: D1, language: str | None) -> str:
     repo = PromptTemplatesRepo(db)
     row = await repo.get(template_id)
     body = str(row["body"]) if row and row.get("body") else ""
-    if body and _template_body_ok(body):
+    stale_speech = "HOW YOU SOUND" in expected and "HOW YOU SOUND" not in body
+    if body and _template_body_ok(body) and not stale_speech:
         return body
     await repo.upsert(template_id, expected)
     return expected
