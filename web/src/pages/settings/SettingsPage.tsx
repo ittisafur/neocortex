@@ -27,12 +27,21 @@ type VoiceSettings = {
 
 type VoiceEngine = "realtime" | "pipeline";
 
-type VoiceOption = { id: string; label: string; group?: "realtime" | "bangla" };
+type VoiceProvider = "google" | "openai";
+
+type VoiceOption = {
+  id: string;
+  label: string;
+  group?: "realtime" | "bangla";
+  provider?: VoiceProvider;
+};
+
+type VoiceModelOption = { id: string; label: string; provider?: VoiceProvider };
 
 type SettingsPayload = {
   settings: VoiceSettings;
   voices: VoiceOption[];
-  voice_models?: { id: string; label: string }[];
+  voice_models?: VoiceModelOption[];
   slot_value_usd: number | null;
   gates: {
     bangla_unlocked: boolean;
@@ -67,10 +76,23 @@ function timezoneOptions(): ComboOption[] {
 }
 
 const DEFAULT_TIMEZONE = "America/Chicago";
-const DEFAULT_MODELS = [
-  { id: "openai/gpt-realtime-2.1-mini", label: "Mini — lower cost (default)" },
-  { id: "openai/gpt-realtime-2.1", label: "Standard — about 3× the cost" },
+const DEFAULT_MODEL = "google/gemini-4-live";
+const DEFAULT_MODELS: VoiceModelOption[] = [
+  { id: DEFAULT_MODEL, label: "Gemini 4 Live — smartest, lowest cost (default)", provider: "google" },
+  { id: "google/gemini-3.8-live", label: "Gemini 3.8 Live", provider: "google" },
+  {
+    id: "google/gemini-3.8-live-extended-thinking",
+    label: "Gemini 3.8 Live Extended Thinking — thinks before answering, slower replies",
+    provider: "google",
+  },
+  { id: "openai/gpt-realtime-2.1-mini", label: "OpenAI Mini — about 1.4× the cost", provider: "openai" },
+  { id: "openai/gpt-realtime-2.1", label: "OpenAI Standard — about 4× the cost", provider: "openai" },
 ];
+
+function modelProvider(models: VoiceModelOption[], id: string): VoiceProvider {
+  const found = models.find((m) => m.id === id);
+  return found?.provider ?? (id.startsWith("openai/") ? "openai" : "google");
+}
 
 function isBangla(market: string, language: string): boolean {
   return market === "bd" || language.toLowerCase().startsWith("bn");
@@ -108,14 +130,23 @@ export function SettingsPage() {
   const [language, setLanguage] = useState("en-US");
   const [engine, setEngine] = useState<VoiceEngine>("realtime");
   const [voice, setVoice] = useState("");
+  const [model, setModel] = useState("");
   const [timezone, setTimezone] = useState(DEFAULT_TIMEZONE);
   const allZones = useMemo(timezoneOptions, []);
 
   const bangla = isBangla(market, language);
   const voiceGroup = bangla ? "bangla" : "realtime";
+  const selectedModel = model || current?.voice_model || DEFAULT_MODEL;
+  const provider = modelProvider(models, selectedModel);
+  // English voices belong to the model's provider: Gemini and OpenAI each have their own.
   const visibleVoices = useMemo(
-    () => voices.filter((v) => (v.group ?? "realtime") === voiceGroup),
-    [voices, voiceGroup],
+    () =>
+      voices.filter(
+        (v) =>
+          (v.group ?? "realtime") === voiceGroup &&
+          (voiceGroup === "bangla" || (v.provider ?? "openai") === provider),
+      ),
+    [voices, voiceGroup, provider],
   );
 
   useEffect(() => {
@@ -134,8 +165,13 @@ export function SettingsPage() {
     if (current?.voice) setVoice(current.voice);
   }, [current?.voice]);
 
-  // Switching market/language swaps the catalog; fall back to its first (default) voice.
   useEffect(() => {
+    if (current?.voice_model) setModel(current.voice_model);
+  }, [current?.voice_model]);
+
+  // Switching market/language/model swaps the catalog; fall back to its first (default) voice.
+  useEffect(() => {
+    if (!voice) return; // wait for the stored voice before falling back
     if (visibleVoices.length && !visibleVoices.some((v) => v.id === voice)) {
       setVoice(visibleVoices[0].id);
     }
@@ -159,7 +195,7 @@ export function SettingsPage() {
       persona_name: String(form.get("persona_name") || "").trim(),
       voice,
       voice_engine: engine,
-      voice_model: String(form.get("voice_model") || current.voice_model),
+      voice_model: selectedModel,
       language: String(form.get("language") || "").trim(),
       market: String(form.get("market") || ""),
       timezone: timezone.trim(),
@@ -240,7 +276,8 @@ export function SettingsPage() {
                         id="voice_model"
                         name="voice_model"
                         className={selectClass}
-                        defaultValue={current.voice_model}
+                        value={selectedModel}
+                        onChange={(e) => setModel(e.target.value)}
                       >
                         {models.map((m) => (
                           <option key={m.id} value={m.id}>

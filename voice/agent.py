@@ -72,17 +72,34 @@ SOLO_POLL_SECONDS = 0.5
 HANGUP_API_TIMEOUT_SECONDS = 3.0
 LOG_DRAIN_SECONDS = 3.0
 SIP_CALL_STATUS_ATTR = "sip.callStatus"
-# English runs speech-to-speech (OpenAI realtime through LiveKit Inference,
-# billed to the LiveKit project, no OpenAI key). Bangla, and the Settings
-# rollback switch voice_engine=pipeline, keep the STT -> LLM -> TTS chain.
+# English runs speech-to-speech (Gemini Live or OpenAI realtime through LiveKit
+# Inference, billed to the LiveKit project, no provider key). Bangla, and the
+# Settings rollback switch voice_engine=pipeline, keep the STT -> LLM -> TTS chain.
 ENGINE_REALTIME = "realtime"
 ENGINE_PIPELINE = "pipeline"
-DEFAULT_REALTIME_MODEL = "openai/gpt-realtime-2.1-mini"
-REALTIME_MODELS = frozenset({"openai/gpt-realtime-2.1", "openai/gpt-realtime-2.1-mini"})
-DEFAULT_REALTIME_VOICE = "cedar"
+GEMINI_THINKING_MODEL = "google/gemini-3.8-live-extended-thinking"
+GEMINI_REALTIME_MODELS = frozenset(
+    {"google/gemini-4-live", "google/gemini-3.8-live", GEMINI_THINKING_MODEL}
+)
+OPENAI_REALTIME_MODELS = frozenset({"openai/gpt-realtime-2.1", "openai/gpt-realtime-2.1-mini"})
+REALTIME_MODELS = GEMINI_REALTIME_MODELS | OPENAI_REALTIME_MODELS
+DEFAULT_REALTIME_MODEL = "google/gemini-4-live"
+DEFAULT_OPENAI_VOICE = "cedar"
 OPENAI_VOICES = frozenset(
     {"cedar", "marin", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "alloy"}
 )
+DEFAULT_GEMINI_VOICE = "Charon"
+# Gemini Live voices (livekit.plugins.google.realtime.api_proto.Voice).
+GEMINI_VOICES = frozenset(
+    {
+        "Achernar", "Achird", "Algenib", "Algieba", "Alnilam", "Aoede", "Autonoe",
+        "Callirrhoe", "Charon", "Despina", "Enceladus", "Erinome", "Fenrir", "Gacrux",
+        "Iapetus", "Kore", "Laomedeia", "Leda", "Orus", "Pulcherrima", "Puck",
+        "Rasalgethi", "Sadachbia", "Sadaltager", "Schedar", "Sulafat", "Umbriel",
+        "Vindemiatrix", "Zephyr", "Zubenelgenubi",
+    }
+)
+_GEMINI_VOICE_BY_KEY = {v.lower(): v for v in GEMINI_VOICES}
 REALTIME_TRANSCRIBE_MODEL = "gpt-4o-mini-transcribe"
 # The opener plays uninterruptible for this long after its audio starts, so
 # line noise or a reflexive "hello?" at pickup cannot cut it; then it opens to
@@ -360,10 +377,8 @@ def _voice_engine(settings: dict[str, Any]) -> str:
     return ENGINE_PIPELINE if engine == ENGINE_PIPELINE else ENGINE_REALTIME
 
 
-def _realtime_voice(settings: dict[str, Any]) -> str:
-    """An OpenAI voice; anything else (legacy "Alnilam", "Puck", bn-IN-*) is cedar."""
-    voice = str(settings.get("voice") or "").strip().lower()
-    return voice if voice in OPENAI_VOICES else DEFAULT_REALTIME_VOICE
+def _is_gemini(model: str) -> bool:
+    return model.startswith("google/")
 
 
 def _realtime_model(settings: dict[str, Any]) -> str:
@@ -371,21 +386,54 @@ def _realtime_model(settings: dict[str, Any]) -> str:
     return model if model in REALTIME_MODELS else DEFAULT_REALTIME_MODEL
 
 
-def _build_realtime(settings: dict[str, Any]):
-    from livekit.agents import inference
+def _realtime_voice(settings: dict[str, Any]) -> str:
+    """A voice the model's provider has; anything else maps to its default.
+
+    An OpenAI voice on a Gemini model is Charon, a Gemini voice (or bn-IN-*)
+    on an OpenAI model is cedar. Legacy "Alnilam" is a real Gemini voice.
+    """
+    voice = str(settings.get("voice") or "").strip().lower()
+    if _is_gemini(_realtime_model(settings)):
+        return _GEMINI_VOICE_BY_KEY.get(voice, DEFAULT_GEMINI_VOICE)
+    return voice if voice in OPENAI_VOICES else DEFAULT_OPENAI_VOICE
+
+
+def _realtime_model_kwargs(settings: dict[str, Any]) -> dict[str, Any]:
+    """inference.RealtimeModel kwargs, only the ones the provider supports.
+
+    OpenAI hands turn-taking to LiveKit (turn_detection=None) so silero VAD +
+    the turn detector drive turns and adaptive barge-in, and transcribes the
+    caller with gpt-4o-mini-transcribe (user_input_transcribed keeps firing).
+
+    Gemini Live through Inference keeps its own server-side turn detection
+    (livekit-agents pins can_disable_turn_detection=False for google/ models;
+    the docs list Gemini as not supporting client-side turn-taking), so
+    turn_detection stays unset; the gateway transcribes the caller with the
+    default input transcription. reasoning applies only to the
+    extended-thinking model: keep it at the lowest effort.
+    """
+    model = _realtime_model(settings)
+    kwargs: dict[str, Any] = {"model": model, "voice": _realtime_voice(settings)}
+    if _is_gemini(model):
+        if model == GEMINI_THINKING_MODEL:
+            from openai.types.realtime import RealtimeReasoning
+
+            kwargs["reasoning"] = RealtimeReasoning(effort="low")
+        return kwargs
     from openai.types.realtime import AudioTranscription
 
-    return inference.RealtimeModel(
-        model=_realtime_model(settings),
-        voice=_realtime_voice(settings),
-        # Off server-side: LiveKit's VAD + turn detector drive turns, which is
-        # what enables adaptive barge-in for a realtime model.
+    kwargs.update(
         turn_detection=None,
-        # Keeps user_input_transcribed firing (call log transcript, hang-up
-        # and goodbye phrase watchdogs).
         input_audio_transcription=AudioTranscription(model=REALTIME_TRANSCRIBE_MODEL, language="en"),
         speed=1.0,
     )
+    return kwargs
+
+
+def _build_realtime(settings: dict[str, Any]):
+    from livekit.agents import inference
+
+    return inference.RealtimeModel(**_realtime_model_kwargs(settings))
 
 
 def _engine_label(settings: dict[str, Any]) -> str:
@@ -428,7 +476,12 @@ def _session_turn_kwargs() -> dict[str, Any]:
     )
 
 
-def _realtime_turn_handling() -> dict[str, Any]:
+def _realtime_turn_handling(settings: dict[str, Any]) -> dict[str, Any]:
+    if _is_gemini(_realtime_model(settings)):
+        # Gemini's server VAD decides turns and barge-in; a TurnDetector or
+        # adaptive interruption options would only be ignored with a warning.
+        return {"turn_detection": "realtime_llm"}
+
     from livekit.agents import inference
 
     return {
@@ -438,14 +491,21 @@ def _realtime_turn_handling() -> dict[str, Any]:
     }
 
 
+def _turns_label(settings: dict[str, Any]) -> str:
+    if _voice_engine(settings) == ENGINE_REALTIME and _is_gemini(_realtime_model(settings)):
+        return "turns=gemini-server-vad"
+    return f"interruption={INTERRUPTION_OPTIONS}"
+
+
 def _make_session(_system_prompt: str, settings: dict[str, Any]) -> AgentSession:
     if _voice_engine(settings) == ENGINE_REALTIME:
-        # No STT/TTS: the realtime model hears and speaks; silero VAD plus the
-        # turn detector decide turns and feed adaptive interruption handling.
+        # No STT/TTS: the realtime model hears and speaks. On OpenAI silero VAD
+        # plus the turn detector decide turns and feed adaptive interruption
+        # handling; Gemini Live keeps its own server-side turn detection.
         return AgentSession(
             llm=_build_realtime(settings),
             vad=_build_vad(settings),
-            turn_handling=_realtime_turn_handling(),
+            turn_handling=_realtime_turn_handling(settings),
         )
     return AgentSession(
         stt=_build_stt(settings),
@@ -1275,7 +1335,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                     (
                         f"vad={settings.get('vad_silence_ms')}ms "
                         f"end={settings.get('vad_end_sensitivity')} min_silence={_vad_min_silence(settings):.2f}s "
-                        f"interruption={INTERRUPTION_OPTIONS} "
+                        f"{_turns_label(settings)} "
                         f"think={os.getenv('GEMINI_THINKING_LEVEL') or 'n/a'}"
                     ),
                 )

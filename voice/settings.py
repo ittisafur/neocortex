@@ -8,11 +8,11 @@ from api_client import worker_configured, worker_request
 
 DEFAULTS: dict[str, Any] = {
     "persona_name": "Jake",
-    "voice": "cedar",
-    # "realtime" (OpenAI speech-to-speech through LiveKit Inference) or
+    "voice": "Charon",
+    # "realtime" (Gemini Live / OpenAI speech-to-speech through LiveKit Inference) or
     # "pipeline" (STT -> LLM -> TTS). Bangla always runs the pipeline.
     "voice_engine": "realtime",
-    "voice_model": "openai/gpt-realtime-2.1-mini",
+    "voice_model": "google/gemini-4-live",
     "language": "en-US",
     "market": "us",
     "timezone": "America/Chicago",

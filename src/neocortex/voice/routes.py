@@ -179,7 +179,10 @@ async def update_settings(db: D1, env: Any, patch: dict[str, Any]) -> dict[str, 
     if not next_settings.get("timezone"):
         next_settings["timezone"] = _default_timezone(next_settings["market"])
     next_settings["voice"] = normalize_voice(
-        next_settings["voice"], next_settings["language"], next_settings["market"]
+        next_settings["voice"],
+        next_settings["language"],
+        next_settings["market"],
+        next_settings["voice_model"],
     )
     repo = RuntimeSettingsRepo(db)
     for key in SETTING_KEYS:

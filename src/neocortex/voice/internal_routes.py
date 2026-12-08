@@ -62,33 +62,72 @@ VOICE_ENGINES = ("realtime", "pipeline")
 DEFAULT_VOICE_ENGINE = "realtime"
 
 VOICE_MODELS = (
-    {"id": "openai/gpt-realtime-2.1-mini", "label": "Mini — lower cost (default)"},
-    {"id": "openai/gpt-realtime-2.1", "label": "Standard — about 3× the cost"},
+    {
+        "id": "google/gemini-4-live",
+        "label": "Gemini 4 Live — smartest, lowest cost (default)",
+        "provider": "google",
+    },
+    {"id": "google/gemini-3.8-live", "label": "Gemini 3.8 Live", "provider": "google"},
+    {
+        "id": "google/gemini-3.8-live-extended-thinking",
+        "label": "Gemini 3.8 Live Extended Thinking — thinks before answering, slower replies",
+        "provider": "google",
+    },
+    {
+        "id": "openai/gpt-realtime-2.1-mini",
+        "label": "OpenAI Mini — about 1.4× the cost",
+        "provider": "openai",
+    },
+    {
+        "id": "openai/gpt-realtime-2.1",
+        "label": "OpenAI Standard — about 4× the cost",
+        "provider": "openai",
+    },
 )
 VOICE_MODEL_IDS = tuple(m["id"] for m in VOICE_MODELS)
 DEFAULT_VOICE_MODEL = VOICE_MODEL_IDS[0]
+_MODEL_PROVIDER = {m["id"]: m["provider"] for m in VOICE_MODELS}
 
-# Speech-to-speech voices (English). `group` lets the UI filter by market.
-REALTIME_VOICES = (
-    {"id": "cedar", "label": "Cedar — warm male (default)", "group": "realtime"},
-    {"id": "marin", "label": "Marin — warm female", "group": "realtime"},
-    {"id": "ash", "label": "Ash — clear male", "group": "realtime"},
-    {"id": "ballad", "label": "Ballad — soft, expressive male", "group": "realtime"},
-    {"id": "coral", "label": "Coral — bright female", "group": "realtime"},
-    {"id": "echo", "label": "Echo — calm male", "group": "realtime"},
-    {"id": "sage", "label": "Sage — gentle female", "group": "realtime"},
-    {"id": "shimmer", "label": "Shimmer — light female", "group": "realtime"},
-    {"id": "verse", "label": "Verse — lively male", "group": "realtime"},
-    {"id": "alloy", "label": "Alloy — neutral", "group": "realtime"},
+# Speech-to-speech voices (English). `group` lets the UI filter by market,
+# `provider` by the selected model: Gemini and OpenAI have their own voices.
+GEMINI_VOICES = (
+    {"id": "Charon", "label": "Charon — informative male (default)", "group": "realtime", "provider": "google"},
+    {"id": "Puck", "label": "Puck — upbeat male", "group": "realtime", "provider": "google"},
+    {"id": "Fenrir", "label": "Fenrir — excitable male", "group": "realtime", "provider": "google"},
+    {"id": "Orus", "label": "Orus — firm male", "group": "realtime", "provider": "google"},
+    {"id": "Alnilam", "label": "Alnilam — firm male", "group": "realtime", "provider": "google"},
+    {"id": "Kore", "label": "Kore — firm female", "group": "realtime", "provider": "google"},
+    {"id": "Aoede", "label": "Aoede — breezy female", "group": "realtime", "provider": "google"},
+    {"id": "Leda", "label": "Leda — youthful female", "group": "realtime", "provider": "google"},
+    {"id": "Zephyr", "label": "Zephyr — bright female", "group": "realtime", "provider": "google"},
 )
+OPENAI_VOICES = (
+    {"id": "cedar", "label": "Cedar — warm male (default)", "group": "realtime", "provider": "openai"},
+    {"id": "marin", "label": "Marin — warm female", "group": "realtime", "provider": "openai"},
+    {"id": "ash", "label": "Ash — clear male", "group": "realtime", "provider": "openai"},
+    {"id": "ballad", "label": "Ballad — soft, expressive male", "group": "realtime", "provider": "openai"},
+    {"id": "coral", "label": "Coral — bright female", "group": "realtime", "provider": "openai"},
+    {"id": "echo", "label": "Echo — calm male", "group": "realtime", "provider": "openai"},
+    {"id": "sage", "label": "Sage — gentle female", "group": "realtime", "provider": "openai"},
+    {"id": "shimmer", "label": "Shimmer — light female", "group": "realtime", "provider": "openai"},
+    {"id": "verse", "label": "Verse — lively male", "group": "realtime", "provider": "openai"},
+    {"id": "alloy", "label": "Alloy — neutral", "group": "realtime", "provider": "openai"},
+)
+REALTIME_VOICES = GEMINI_VOICES + OPENAI_VOICES
 BANGLA_VOICES = (
     {"id": "bn-IN-Wavenet-A", "label": "Bangla Wavenet A — female", "group": "bangla"},
     {"id": "bn-IN-Standard-A", "label": "Bangla Standard A — female", "group": "bangla"},
     {"id": "bn-IN-Standard-B", "label": "Bangla Standard B — male", "group": "bangla"},
 )
-DEFAULT_VOICE = "cedar"
+DEFAULT_GEMINI_VOICE = "Charon"
+DEFAULT_OPENAI_VOICE = "cedar"
+DEFAULT_VOICE = DEFAULT_GEMINI_VOICE
 DEFAULT_BANGLA_VOICE = "bn-IN-Wavenet-A"
-_VOICE_IDS = frozenset(v["id"] for v in REALTIME_VOICES)
+_PROVIDER_VOICES = {
+    "google": {v["id"].lower(): v["id"] for v in GEMINI_VOICES},
+    "openai": {v["id"].lower(): v["id"] for v in OPENAI_VOICES},
+}
+_PROVIDER_DEFAULT_VOICE = {"google": DEFAULT_GEMINI_VOICE, "openai": DEFAULT_OPENAI_VOICE}
 _BANGLA_VOICE_IDS = frozenset(v["id"] for v in BANGLA_VOICES)
 
 
@@ -102,17 +141,26 @@ def normalize_voice_model(value: Any) -> str:
     return raw if raw in VOICE_MODEL_IDS else DEFAULT_VOICE_MODEL
 
 
-def normalize_voice(voice: Any, language: str | None, market: str | None) -> str:
-    """Map a stored voice onto the catalog for the active language.
+def voice_provider(model: Any) -> str:
+    """"google" or "openai" for a voice_model (unknown -> the default's)."""
+    return _MODEL_PROVIDER[normalize_voice_model(model)]
 
-    Legacy Gemini names ("Puck", "Alnilam", ...) are not valid for either
-    engine, so English falls back to cedar and Bangla to its default voice.
+
+def normalize_voice(
+    voice: Any, language: str | None, market: str | None, model: Any = None
+) -> str:
+    """Map a stored voice onto the catalog for the active language and model.
+
+    English voices belong to the model's provider: an OpenAI voice on a
+    Gemini model becomes Charon, a Gemini voice on an OpenAI model becomes
+    cedar. Bangla always uses its own voices.
     Read-side only: the stored row changes only when the user saves.
     """
     raw = str(voice or "").strip()
     if wants_bangla(language, market):
         return raw if raw in _BANGLA_VOICE_IDS else DEFAULT_BANGLA_VOICE
-    return raw if raw in _VOICE_IDS else DEFAULT_VOICE
+    provider = voice_provider(model)
+    return _PROVIDER_VOICES[provider].get(raw.lower(), _PROVIDER_DEFAULT_VOICE[provider])
 
 FINAL_OUTCOMES = frozenset(
     {
@@ -246,7 +294,7 @@ async def get_settings(db: D1, env: Any) -> dict[str, Any]:
     if not merged["timezone"]:
         merged["timezone"] = _default_timezone(merged["market"])
     merged["voice"] = normalize_voice(
-        merged["voice"], merged["language"], merged["market"]
+        merged["voice"], merged["language"], merged["market"], merged["voice_model"]
     )
     return merged
 
@@ -262,7 +310,9 @@ async def coerce_unlocked_settings(env: Any, settings: dict[str, Any]) -> dict[s
         "language": "en-US",
         "market": "us",
         "timezone": _default_timezone("us"),
-        "voice": normalize_voice(settings.get("voice"), "en-US", "us"),
+        "voice": normalize_voice(
+            settings.get("voice"), "en-US", "us", settings.get("voice_model")
+        ),
     }
 
 

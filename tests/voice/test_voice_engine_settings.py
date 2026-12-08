@@ -22,12 +22,23 @@ from neocortex.voice.internal_routes import (
     normalize_voice,
     normalize_voice_engine,
     normalize_voice_model,
+    voice_provider,
 )
 from neocortex.voice.internal_routes import handle as handle_internal
 from neocortex.voice.routes import handle as handle_api
 
 TOKEN = "agent-secret"
-REALTIME_IDS = {
+GEMINI = "google/gemini-4-live"
+MINI = "openai/gpt-realtime-2.1-mini"
+MODEL_IDS = [
+    "google/gemini-4-live",
+    "google/gemini-3.8-live",
+    "google/gemini-3.8-live-extended-thinking",
+    "openai/gpt-realtime-2.1-mini",
+    "openai/gpt-realtime-2.1",
+]
+GEMINI_IDS = {"Charon", "Puck", "Fenrir", "Orus", "Alnilam", "Kore", "Aoede", "Leda", "Zephyr"}
+OPENAI_IDS = {
     "cedar",
     "marin",
     "ash",
@@ -89,8 +100,8 @@ async def _unlock_bangla(env: _Env) -> None:
 
 def test_defaults():
     assert DEFAULT_VOICE_ENGINE == "realtime"
-    assert DEFAULT_VOICE_MODEL == "openai/gpt-realtime-2.1-mini"
-    assert DEFAULT_VOICE == "cedar"
+    assert DEFAULT_VOICE_MODEL == GEMINI
+    assert DEFAULT_VOICE == "Charon"
 
 
 @pytest.mark.parametrize(
@@ -108,27 +119,59 @@ def test_normalize_voice_engine(raw, expected):
     assert normalize_voice_engine(raw) == expected
 
 
-def test_normalize_voice_model():
-    assert normalize_voice_model("openai/gpt-realtime-2.1-mini") == (
-        "openai/gpt-realtime-2.1-mini"
-    )
-    assert normalize_voice_model("gpt-4o") == "openai/gpt-realtime-2.1-mini"
-    assert normalize_voice_model(None) == "openai/gpt-realtime-2.1-mini"
+@pytest.mark.parametrize("model", MODEL_IDS)
+def test_normalize_voice_model_keeps_known(model):
+    assert normalize_voice_model(model) == model
 
 
-@pytest.mark.parametrize("legacy", ["Alnilam", "Puck", "Charon", "", None])
-def test_legacy_gemini_voice_maps_to_cedar_for_english(legacy):
-    assert normalize_voice(legacy, "en-US", "us") == "cedar"
+@pytest.mark.parametrize("bad", ["gpt-4o", None, "", "google/gemini-live", "openai/gpt-realtime-2"])
+def test_normalize_voice_model_falls_back_to_gemini(bad):
+    assert normalize_voice_model(bad) == GEMINI
+
+
+def test_voice_provider():
+    assert voice_provider("google/gemini-3.8-live-extended-thinking") == "google"
+    assert voice_provider("openai/gpt-realtime-2.1") == "openai"
+    assert voice_provider(None) == "google"
+
+
+@pytest.mark.parametrize("other", ["cedar", "marin", "bn-IN-Wavenet-A", "", None])
+def test_openai_voice_on_gemini_maps_to_charon(other):
+    assert normalize_voice(other, "en-US", "us", GEMINI) == "Charon"
+    assert normalize_voice(other, "en-US", "us") == "Charon"  # default model is Gemini
+
+
+@pytest.mark.parametrize("other", ["Alnilam", "Puck", "Charon", "bn-IN-Wavenet-A", "", None])
+def test_gemini_voice_on_openai_maps_to_cedar(other):
+    assert normalize_voice(other, "en-US", "us", MINI) == "cedar"
+    assert normalize_voice(other, "en-US", "us", "openai/gpt-realtime-2.1") == "cedar"
+
+
+@pytest.mark.parametrize("voice", sorted(GEMINI_IDS))
+def test_gemini_voices_kept_on_gemini(voice):
+    for model in MODEL_IDS[:3]:
+        assert normalize_voice(voice, "en-US", "us", model) == voice
+    assert normalize_voice(voice.lower(), "en-US", "us", GEMINI) == voice
+
+
+def test_legacy_alnilam_is_a_gemini_voice():
+    assert normalize_voice("Alnilam", "en-US", "us", GEMINI) == "Alnilam"
+
+
+@pytest.mark.parametrize("voice", sorted(OPENAI_IDS))
+def test_openai_voices_kept_on_openai(voice):
+    assert normalize_voice(voice, "en-US", "us", MINI) == voice
 
 
 def test_bangla_voice_kept_for_bangla_market():
     assert normalize_voice("bn-IN-Standard-B", "bn-IN", "bd") == "bn-IN-Standard-B"
-    assert normalize_voice("cedar", "en-US", "bd") == "bn-IN-Wavenet-A"
-    assert normalize_voice("Alnilam", "bn-IN", "us") == "bn-IN-Wavenet-A"
+    assert normalize_voice("cedar", "en-US", "bd", MINI) == "bn-IN-Wavenet-A"
+    assert normalize_voice("Alnilam", "bn-IN", "us", GEMINI) == "bn-IN-Wavenet-A"
 
 
 def test_bangla_voice_not_used_for_english():
-    assert normalize_voice("bn-IN-Wavenet-A", "en-US", "us") == "cedar"
+    assert normalize_voice("bn-IN-Wavenet-A", "en-US", "us", MINI) == "cedar"
+    assert normalize_voice("bn-IN-Wavenet-A", "en-US", "us", GEMINI) == "Charon"
 
 
 # --- GET /internal/settings -----------------------------------------------
@@ -139,15 +182,30 @@ async def test_internal_settings_defaults():
     env = _Env()
     body = await _internal_settings(env)
     assert body["voice_engine"] == "realtime"
-    assert body["voice_model"] == "openai/gpt-realtime-2.1-mini"
-    assert body["voice"] == "cedar"
+    assert body["voice_model"] == GEMINI
+    assert body["voice"] == "Charon"
 
 
 @pytest.mark.asyncio
-async def test_internal_settings_maps_legacy_voice_without_rewriting_row():
+async def test_internal_settings_keeps_legacy_alnilam_on_gemini():
     env = _Env()
     await RuntimeSettingsRepo(D1(env.DB)).set("voice", "Alnilam")
     body = await _internal_settings(env)
+    assert body["voice_model"] == GEMINI
+    assert body["voice"] == "Alnilam"
+    assert await _stored(env, "voice") == "Alnilam"
+
+
+@pytest.mark.asyncio
+async def test_internal_settings_maps_voice_to_model_provider_without_rewriting_row():
+    env = _Env()
+    repo = RuntimeSettingsRepo(D1(env.DB))
+    await repo.set("voice", "cedar")
+    assert (await _internal_settings(env))["voice"] == "Charon"
+    await repo.set("voice_model", MINI)
+    await repo.set("voice", "Alnilam")
+    body = await _internal_settings(env)
+    assert body["voice_model"] == MINI
     assert body["voice"] == "cedar"
     assert await _stored(env, "voice") == "Alnilam"
 
@@ -157,12 +215,23 @@ async def test_internal_settings_reads_stored_engine_and_model():
     env = _Env()
     repo = RuntimeSettingsRepo(D1(env.DB))
     await repo.set("voice_engine", "pipeline")
-    await repo.set("voice_model", "openai/gpt-realtime-2.1-mini")
+    await repo.set("voice_model", MINI)
     await repo.set("voice", "marin")
     body = await _internal_settings(env)
     assert body["voice_engine"] == "pipeline"
-    assert body["voice_model"] == "openai/gpt-realtime-2.1-mini"
+    assert body["voice_model"] == MINI
     assert body["voice"] == "marin"
+
+
+@pytest.mark.asyncio
+async def test_internal_settings_reads_stored_gemini_model():
+    env = _Env()
+    repo = RuntimeSettingsRepo(D1(env.DB))
+    await repo.set("voice_model", "google/gemini-3.8-live-extended-thinking")
+    await repo.set("voice", "Puck")
+    body = await _internal_settings(env)
+    assert body["voice_model"] == "google/gemini-3.8-live-extended-thinking"
+    assert body["voice"] == "Puck"
 
 
 @pytest.mark.asyncio
@@ -173,7 +242,7 @@ async def test_internal_settings_garbage_stored_values_fall_back():
     await repo.set("voice_model", "bogus")
     body = await _internal_settings(env)
     assert body["voice_engine"] == "realtime"
-    assert body["voice_model"] == "openai/gpt-realtime-2.1-mini"
+    assert body["voice_model"] == GEMINI
 
 
 @pytest.mark.asyncio
@@ -190,7 +259,7 @@ async def test_internal_settings_keeps_bangla_voice_when_unlocked():
 
 
 @pytest.mark.asyncio
-async def test_internal_settings_locked_bangla_coerces_to_cedar():
+async def test_internal_settings_locked_bangla_coerces_to_model_voice():
     env = _Env()
     repo = RuntimeSettingsRepo(D1(env.DB))
     await repo.set("market", "bd")
@@ -198,7 +267,9 @@ async def test_internal_settings_locked_bangla_coerces_to_cedar():
     await repo.set("voice", "bn-IN-Standard-B")
     body = await _internal_settings(env)
     assert body["market"] == "us"
-    assert body["voice"] == "cedar"
+    assert body["voice"] == "Charon"
+    await repo.set("voice_model", MINI)
+    assert (await _internal_settings(env))["voice"] == "cedar"
 
 
 # --- GET/POST /api/settings ----------------------------------------------
@@ -211,14 +282,20 @@ async def test_api_settings_get_exposes_catalog():
     assert resp.status == 200
     body = _body(resp)
     assert body["settings"]["voice_engine"] == "realtime"
-    assert body["settings"]["voice_model"] == "openai/gpt-realtime-2.1-mini"
-    assert body["settings"]["voice"] == "cedar"
-    assert {v["id"] for v in body["voices"]} == REALTIME_IDS
-    assert all(v["group"] == "realtime" for v in body["voices"])
-    assert [m["id"] for m in body["voice_models"]] == [
-        "openai/gpt-realtime-2.1-mini",
-        "openai/gpt-realtime-2.1",
-    ]
+    assert body["settings"]["voice_model"] == GEMINI
+    assert body["settings"]["voice"] == "Charon"
+    voices = body["voices"]
+    assert all(v["group"] == "realtime" for v in voices)
+    assert {v["id"] for v in voices if v["provider"] == "google"} == GEMINI_IDS
+    assert {v["id"] for v in voices if v["provider"] == "openai"} == OPENAI_IDS
+    assert len(voices) == len(GEMINI_IDS) + len(OPENAI_IDS)
+    assert voices[0]["id"] == "Charon"  # first Gemini voice is the default
+    models = body["voice_models"]
+    assert [m["id"] for m in models] == MODEL_IDS
+    assert [m["provider"] for m in models] == ["google"] * 3 + ["openai"] * 2
+    labels = {m["id"]: m["label"] for m in models}
+    assert "smartest, lowest cost" in labels[GEMINI]
+    assert "slower replies" in labels["google/gemini-3.8-live-extended-thinking"]
 
 
 @pytest.mark.asyncio
@@ -237,19 +314,42 @@ async def test_api_settings_post_engine_and_model():
         env,
         {
             "voice_engine": "pipeline",
-            "voice_model": "openai/gpt-realtime-2.1-mini",
+            "voice_model": MINI,
             "voice": "marin",
         },
     )
     assert resp.status == 200
     settings = _body(resp)["settings"]
     assert settings["voice_engine"] == "pipeline"
-    assert settings["voice_model"] == "openai/gpt-realtime-2.1-mini"
+    assert settings["voice_model"] == MINI
     assert settings["voice"] == "marin"
     assert await _stored(env, "voice_engine") == "pipeline"
-    assert await _stored(env, "voice_model") == "openai/gpt-realtime-2.1-mini"
+    assert await _stored(env, "voice_model") == MINI
     internal = await _internal_settings(env)
     assert internal["voice_engine"] == "pipeline"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", MODEL_IDS[:3])
+async def test_api_settings_post_gemini_models(model):
+    env = _Env()
+    resp = await _post(env, {"voice_model": model, "voice": "Fenrir"})
+    assert resp.status == 200
+    settings = _body(resp)["settings"]
+    assert settings["voice_model"] == model
+    assert settings["voice"] == "Fenrir"
+    assert await _stored(env, "voice_model") == model
+    assert await _stored(env, "voice") == "Fenrir"
+
+
+@pytest.mark.asyncio
+async def test_api_settings_post_maps_voice_across_providers():
+    env = _Env()
+    resp = await _post(env, {"voice_model": GEMINI, "voice": "marin"})
+    assert _body(resp)["settings"]["voice"] == "Charon"
+    resp = await _post(env, {"voice_model": MINI, "voice": "Puck"})
+    assert _body(resp)["settings"]["voice"] == "cedar"
+    assert await _stored(env, "voice") == "cedar"
 
 
 @pytest.mark.asyncio
@@ -263,7 +363,9 @@ async def test_api_settings_rejects_bad_engine(bad):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad", ["gpt-4o-realtime", "", "openai/gpt-realtime-2"])
+@pytest.mark.parametrize(
+    "bad", ["gpt-4o-realtime", "", "openai/gpt-realtime-2", "google/gemini-live", "gemini-4-live"]
+)
 async def test_api_settings_rejects_bad_model(bad):
     env = _Env()
     resp = await _post(env, {"voice_model": bad})
@@ -272,20 +374,28 @@ async def test_api_settings_rejects_bad_model(bad):
 
 
 @pytest.mark.asyncio
-async def test_api_settings_rejects_legacy_voice_on_post():
+async def test_api_settings_rejects_unknown_voice_on_post():
     env = _Env()
-    resp = await _post(env, {"voice": "Alnilam"})
+    resp = await _post(env, {"voice": "Bogus"})
     assert resp.status == 400
 
 
 @pytest.mark.asyncio
-async def test_api_settings_save_rewrites_legacy_voice():
+async def test_api_settings_accepts_alnilam_on_post():
     env = _Env()
-    await RuntimeSettingsRepo(D1(env.DB)).set("voice", "Alnilam")
+    resp = await _post(env, {"voice": "Alnilam"})
+    assert resp.status == 200
+    assert _body(resp)["settings"]["voice"] == "Alnilam"
+
+
+@pytest.mark.asyncio
+async def test_api_settings_save_rewrites_mismatched_voice():
+    env = _Env()
+    await RuntimeSettingsRepo(D1(env.DB)).set("voice", "cedar")
     resp = await _post(env, {"persona_name": "Jake"})
     assert resp.status == 200
-    assert _body(resp)["settings"]["voice"] == "cedar"
-    assert await _stored(env, "voice") == "cedar"
+    assert _body(resp)["settings"]["voice"] == "Charon"
+    assert await _stored(env, "voice") == "Charon"
 
 
 @pytest.mark.asyncio

@@ -1307,9 +1307,9 @@ class SettingsFallbackTests(unittest.IsolatedAsyncioTestCase):
 
         data = await fetch_settings()
         self.assertEqual(data["persona_name"], "Jake")
-        self.assertEqual(data["voice"], "cedar")
+        self.assertEqual(data["voice"], "Charon")
         self.assertEqual(data["voice_engine"], "realtime")
-        self.assertEqual(data["voice_model"], "openai/gpt-realtime-2.1-mini")
+        self.assertEqual(data["voice_model"], "google/gemini-4-live")
 
 
 class _FakeHandle:
@@ -1391,26 +1391,84 @@ class EngineSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.mod._voice_engine({"language": "en-US", "voice_engine": "pipeline"}), "pipeline")
         self.assertEqual(self.mod._voice_engine({"language": "en-US", "voice_engine": " Pipeline "}), "pipeline")
 
-    def test_invalid_voice_maps_to_cedar(self):
-        voice = self.mod._realtime_voice
-        for legacy in ("Alnilam", "Puck", "bn-IN-Wavenet-A", "", None, "9626c31c-bec5-4cca-baa8-f8ba9e84c8bc"):
-            self.assertEqual(voice({"voice": legacy}), "cedar", legacy)
+    MINI = "openai/gpt-realtime-2.1-mini"
+
+    def test_invalid_voice_maps_to_cedar_on_openai(self):
+        voice = lambda v: self.mod._realtime_voice({"voice": v, "voice_model": self.MINI})  # noqa: E731
+        for other in ("Alnilam", "Puck", "Charon", "bn-IN-Wavenet-A", "", None, "9626c31c-bec5-4cca-baa8-f8ba9e84c8bc"):
+            self.assertEqual(voice(other), "cedar", other)
         for name in ("cedar", "marin", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "alloy"):
-            self.assertEqual(voice({"voice": name}), name)
-        self.assertEqual(voice({"voice": "Marin"}), "marin")
+            self.assertEqual(voice(name), name)
+        self.assertEqual(voice("Marin"), "marin")
+
+    def test_voice_maps_to_charon_on_gemini(self):
+        for model in ("google/gemini-4-live", "google/gemini-3.8-live", "google/gemini-3.8-live-extended-thinking", None):
+            voice = lambda v: self.mod._realtime_voice({"voice": v, "voice_model": model})  # noqa: E731
+            for other in ("cedar", "marin", "bn-IN-Wavenet-A", "", None):
+                self.assertEqual(voice(other), "Charon", (model, other))
+            for name in ("Charon", "Puck", "Fenrir", "Orus", "Kore", "Aoede", "Leda", "Zephyr", "Alnilam"):
+                self.assertEqual(voice(name), name, (model, name))
+            self.assertEqual(voice("alnilam"), "Alnilam")  # canonical casing for the API
 
     def test_realtime_model_setting(self):
         model = self.mod._realtime_model
-        self.assertEqual(model({}), "openai/gpt-realtime-2.1-mini")
-        self.assertEqual(model({"voice_model": "openai/gpt-realtime-2.1-mini"}), "openai/gpt-realtime-2.1-mini")
-        self.assertEqual(model({"voice_model": "gpt-4o"}), "openai/gpt-realtime-2.1-mini")
+        self.assertEqual(self.mod.DEFAULT_REALTIME_MODEL, "google/gemini-4-live")
+        self.assertEqual(model({}), "google/gemini-4-live")
+        for known in (
+            "google/gemini-4-live",
+            "google/gemini-3.8-live",
+            "google/gemini-3.8-live-extended-thinking",
+            "openai/gpt-realtime-2.1-mini",
+            "openai/gpt-realtime-2.1",
+        ):
+            self.assertEqual(model({"voice_model": known}), known)
+        self.assertEqual(model({"voice_model": "gpt-4o"}), "google/gemini-4-live")
+        self.assertEqual(model({"voice_model": "google/gemini-live"}), "google/gemini-4-live")
+
+    def test_realtime_kwargs_per_provider(self):
+        from openai.types.realtime import AudioTranscription, RealtimeReasoning
+
+        gemini = self.mod._realtime_model_kwargs({"voice_model": "google/gemini-4-live", "voice": "cedar"})
+        self.assertEqual(gemini, {"model": "google/gemini-4-live", "voice": "Charon"})
+        flash = self.mod._realtime_model_kwargs({"voice_model": "google/gemini-3.8-live", "voice": "Puck"})
+        self.assertEqual(flash, {"model": "google/gemini-3.8-live", "voice": "Puck"})
+        thinking = self.mod._realtime_model_kwargs({"voice_model": "google/gemini-3.8-live-extended-thinking"})
+        self.assertEqual(set(thinking), {"model", "voice", "reasoning"})
+        self.assertEqual(thinking["reasoning"], RealtimeReasoning(effort="low"))
+        openai = self.mod._realtime_model_kwargs({"voice_model": self.MINI, "voice": "Charon"})
+        self.assertEqual(
+            openai,
+            {
+                "model": self.MINI,
+                "voice": "cedar",
+                "turn_detection": None,
+                "input_audio_transcription": AudioTranscription(model="gpt-4o-mini-transcribe", language="en"),
+                "speed": 1.0,
+            },
+        )
 
     def test_engine_label_for_session_log(self):
-        label = self.mod._engine_label({"language": "en-US", "voice": "Alnilam"})
-        self.assertEqual(label, "engine=realtime model=gpt-realtime-2.1-mini voice=cedar")
-        mini = self.mod._engine_label({"voice": "marin", "voice_model": "openai/gpt-realtime-2.1-mini"})
+        label = self.mod._engine_label({"language": "en-US", "voice": "cedar"})
+        self.assertEqual(label, "engine=realtime model=gemini-4-live voice=Charon")
+        legacy = self.mod._engine_label({"language": "en-US", "voice": "Alnilam"})
+        self.assertEqual(legacy, "engine=realtime model=gemini-4-live voice=Alnilam")
+        thinking = self.mod._engine_label({"voice": "Puck", "voice_model": "google/gemini-3.8-live-extended-thinking"})
+        self.assertEqual(thinking, "engine=realtime model=gemini-3.8-live-extended-thinking voice=Puck")
+        mini = self.mod._engine_label({"voice": "marin", "voice_model": self.MINI})
         self.assertEqual(mini, "engine=realtime model=gpt-realtime-2.1-mini voice=marin")
+        swapped = self.mod._engine_label({"voice": "Alnilam", "voice_model": self.MINI})
+        self.assertEqual(swapped, "engine=realtime model=gpt-realtime-2.1-mini voice=cedar")
         self.assertTrue(self.mod._engine_label({"language": "bn-IN", "market": "bd"}).startswith("engine=pipeline"))
+
+    def test_turn_handling_per_provider(self):
+        from livekit.agents import inference
+
+        self.assertEqual(self.mod._realtime_turn_handling({}), {"turn_detection": "realtime_llm"})
+        openai = self.mod._realtime_turn_handling({"voice_model": self.MINI})
+        self.assertIsInstance(openai["turn_detection"], inference.TurnDetector)
+        self.assertEqual(openai["interruption"], self.mod.INTERRUPTION_OPTIONS)
+        self.assertEqual(self.mod._turns_label({}), "turns=gemini-server-vad")
+        self.assertTrue(self.mod._turns_label({"voice_model": self.MINI}).startswith("interruption="))
 
     def test_make_session_routes_per_engine(self):
         from unittest.mock import MagicMock
@@ -1440,7 +1498,9 @@ class EngineSelectionTests(unittest.IsolatedAsyncioTestCase):
         from livekit.agents import inference
 
         with patch.dict(os.environ, {"LIVEKIT_API_KEY": "test-key", "LIVEKIT_API_SECRET": "test-secret"}):
-            sess = self.mod._make_session("", {"language": "en-US", "market": "us", "voice": "Alnilam"})
+            sess = self.mod._make_session(
+                "", {"language": "en-US", "market": "us", "voice": "Alnilam", "voice_model": self.MINI}
+            )
         self.assertIsInstance(sess.llm, inference.RealtimeModel)
         self.assertIsNone(sess.stt)
         self.assertIsNone(sess.tts)
@@ -1451,6 +1511,35 @@ class EngineSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(caps.turn_detection)  # server-side turn detection off
         self.assertTrue(caps.user_transcription)  # user_input_transcribed keeps firing
         self.assertIsInstance(sess.options.turn_handling["turn_detection"], inference.TurnDetector)
+
+    async def test_real_gemini_session_keeps_server_turns(self):
+        from livekit.agents import inference
+
+        with patch.dict(os.environ, {"LIVEKIT_API_KEY": "test-key", "LIVEKIT_API_SECRET": "test-secret"}):
+            sess = self.mod._make_session("", {"language": "en-US", "market": "us", "voice": "cedar"})
+        self.assertIsInstance(sess.llm, inference.RealtimeModel)
+        self.assertIsNone(sess.stt)
+        self.assertIsNone(sess.tts)
+        self.assertIsNotNone(sess.vad)
+        self.assertEqual(sess.llm.model, "google/gemini-4-live")
+        self.assertEqual(sess.llm._opts.voice, "Charon")
+        self.assertIsNone(sess.llm._opts.reasoning)
+        caps = sess.llm.capabilities
+        # Gemini Live through Inference keeps its own turn detection; the
+        # framework cannot hand turns to the client for google/ models.
+        self.assertTrue(caps.turn_detection)
+        self.assertFalse(caps.can_disable_turn_detection)
+        self.assertTrue(caps.user_transcription)
+        self.assertEqual(sess.options.turn_handling["turn_detection"], "realtime_llm")
+
+    async def test_real_gemini_thinking_session_uses_low_reasoning(self):
+        with patch.dict(os.environ, {"LIVEKIT_API_KEY": "test-key", "LIVEKIT_API_SECRET": "test-secret"}):
+            sess = self.mod._make_session(
+                "", {"language": "en-US", "voice": "Puck", "voice_model": "google/gemini-3.8-live-extended-thinking"}
+            )
+        self.assertEqual(sess.llm.model, "google/gemini-3.8-live-extended-thinking")
+        self.assertEqual(sess.llm._opts.voice, "Puck")
+        self.assertEqual(sess.llm._opts.reasoning.effort, "low")
 
 
 class InterruptionConfigTests(unittest.IsolatedAsyncioTestCase):
@@ -1474,12 +1563,13 @@ class InterruptionConfigTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(set(self.mod.INTERRUPTION_OPTIONS), set(InterruptionOptions.__annotations__))
 
     def test_both_engines_carry_the_interruption_options(self):
-        self.assertEqual(self.mod._realtime_turn_handling()["interruption"], self.EXPECTED)
+        openai = {"voice_model": "openai/gpt-realtime-2.1-mini"}
+        self.assertEqual(self.mod._realtime_turn_handling(openai)["interruption"], self.EXPECTED)
         self.assertEqual(self.mod._session_turn_kwargs()["turn_handling"]["interruption"], self.EXPECTED)
 
     async def test_session_resolves_the_options(self):
         with patch.dict(os.environ, {"LIVEKIT_API_KEY": "test-key", "LIVEKIT_API_SECRET": "test-secret"}):
-            sess = self.mod._make_session("", {"language": "en-US"})
+            sess = self.mod._make_session("", {"language": "en-US", "voice_model": "openai/gpt-realtime-2.1-mini"})
         resolved = sess.options.interruption
         for key, value in self.EXPECTED.items():
             self.assertEqual(resolved[key], value, key)
@@ -1528,6 +1618,23 @@ class SpeakLineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(speak_line(pipe, "Hi.", True), "h2")
         pipe.say.assert_called_once_with("Hi.", allow_interruptions=True)
         pipe.generate_reply.assert_not_called()
+
+    def test_speak_line_leaves_interruptions_to_gemini(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from tools import server_owns_turns, speak_line
+
+        rt = _FakeRealtimeSession()
+        self.assertFalse(server_owns_turns(rt))
+        rt.llm.capabilities = SimpleNamespace(turn_detection=True)
+        self.assertTrue(server_owns_turns(rt))
+        rt.generate_reply = MagicMock(return_value="handle")
+        self.assertEqual(speak_line(rt, "Hi, this is Jake.", False), "handle")
+        kwargs = rt.generate_reply.call_args.kwargs
+        self.assertNotIn("allow_interruptions", kwargs)  # the framework would refuse False
+        self.assertEqual(kwargs["tool_choice"], "none")
+        self.assertIn('"Hi, this is Jake."', kwargs["instructions"])
 
     async def test_opener_opens_to_barge_in_after_grace(self):
         rt = _FakeRealtimeSession()

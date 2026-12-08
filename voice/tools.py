@@ -86,19 +86,32 @@ def verbatim_instructions(text: str) -> str:
     return f'Say exactly this, word for word, and nothing else: "{text}"'
 
 
+def server_owns_turns(session: Any) -> bool:
+    """True when the realtime model keeps its own server-side turn detection.
+
+    Gemini Live through LiveKit Inference does; the framework then refuses
+    allow_interruptions=False (it warns and plays the line interruptible).
+    """
+    caps = getattr(getattr(session, "llm", None), "capabilities", None)
+    return getattr(caps, "turn_detection", False) is True
+
+
 def speak_line(session: Any, text: str, interruptible: bool = True) -> Any:
     """Speak a fixed line on either engine and return its SpeechHandle.
 
     The pipeline reads it through TTS with say(). A realtime model has no TTS,
     so it is asked to say the line verbatim with generate_reply(); tool calls
-    are off for that reply.
+    are off for that reply. When the model owns turn-taking (Gemini) the line
+    is always interruptible, so allow_interruptions is left out.
     """
     if is_realtime_session(session):
-        return session.generate_reply(
-            instructions=verbatim_instructions(text),
-            allow_interruptions=interruptible,
-            tool_choice="none",
-        )
+        kwargs: dict[str, Any] = {
+            "instructions": verbatim_instructions(text),
+            "tool_choice": "none",
+        }
+        if not server_owns_turns(session):
+            kwargs["allow_interruptions"] = interruptible
+        return session.generate_reply(**kwargs)
     return session.say(text, allow_interruptions=interruptible)
 
 
