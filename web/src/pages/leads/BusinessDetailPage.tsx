@@ -468,6 +468,19 @@ export function BusinessDetailPage() {
                 </div>
                 <div className="text-ink/60">
                   {[c.title, c.email, c.phone].filter(Boolean).join(" · ") || "—"}
+                  {/^https:\/\/www\.linkedin\.com\//.test(c.linkedin_url) ? (
+                    <>
+                      {" · "}
+                      <a
+                        href={c.linkedin_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="underline"
+                      >
+                        LinkedIn
+                      </a>
+                    </>
+                  ) : null}
                 </div>
               </li>
             ))}
@@ -514,6 +527,24 @@ export function BusinessDetailPage() {
               </li>
             ))}
           </ul>
+          {/* Geoapify's free plan requires this credit wherever its data shows. */}
+          {sources.some((s) => s.provider === "geoapify") ? (
+            <p className="mt-2 text-xs text-ink/50">
+              Powered by{" "}
+              <a href="https://www.geoapify.com/" target="_blank" rel="noreferrer" className="underline">
+                Geoapify
+              </a>{" "}
+              ·{" "}
+              <a
+                href="https://www.openstreetmap.org/copyright"
+                target="_blank"
+                rel="noreferrer"
+                className="underline"
+              >
+                © OpenStreetMap contributors
+              </a>
+            </p>
+          ) : null}
         </section>
       ) : null}
     </div>

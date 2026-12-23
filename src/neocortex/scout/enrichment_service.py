@@ -22,12 +22,14 @@ from neocortex.db.repos.business_research import BusinessResearchRepo
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.db.repos.contacts import ContactsRepo
-from neocortex.scout.normalize import normalize_domain
-from neocortex.scout.lifecycle import after_enrichment
+from neocortex.db.repos.lead_scores import LeadScoresRepo
+from neocortex.scout.normalize import is_shared_host, normalize_domain
+from neocortex.scout.lifecycle import QUALIFY_THRESHOLD, after_enrichment
 
 # Port of `ENRICH_TTL_MS` (7 days).
 ENRICH_TTL_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_TITLES = ["Owner", "Founder", "CEO"]
+WEBSITE_ONLY_NOTE = "lead not qualified, so only its website was read"
 
 
 def _age_seconds(iso_timestamp: str) -> float | None:
@@ -93,9 +95,18 @@ async def run_business_enrichment(
     if not business.get("domain") and not business.get("website_url"):
         raise ValueError("Business has no domain/website for enrichment")
 
+    # Finder allowances are small, so automatic runs keep them for leads worth
+    # contacting. An unscored lead still gets the full lookup.
+    score = await LeadScoresRepo(db).get_by_business_id(business_id)
+    rejected = score is not None and float(score.get("overall_score") or 0) < QUALIFY_THRESHOLD
+    website_only = rejected and not force
+
     if not force:
         existing = await enrichment_repo.get_by_business_id(business_id)
-        if _is_fresh(existing):
+        now_qualified = not rejected and WEBSITE_ONLY_NOTE in str(
+            (existing or {}).get("summary") or ""
+        )
+        if _is_fresh(existing) and not now_qualified:
             return {
                 "skipped": True,
                 "reason": "fresh_cache",
@@ -134,6 +145,9 @@ async def run_business_enrichment(
         domain = normalize_domain(
             business.get("domain") or business.get("website_url") or ""
         )
+        # Looking up "Jane Doe at facebook.com" would find a stranger.
+        if is_shared_host(domain):
+            domain = ""
         location = ", ".join(
             p
             for p in [
@@ -155,6 +169,7 @@ async def run_business_enrichment(
                 "evidence": evidence,
                 "contact_hits": contact_hits,
                 "business_phone": business.get("phone") or "",
+                "website_only": website_only,
             },
         )
 
@@ -165,7 +180,8 @@ async def run_business_enrichment(
         for person in people or []:
             email = normalize_email(person.get("email") or "")
             phone = str(person.get("phone") or "")
-            if not email and not phone:
+            linkedin_url = str(person.get("linkedin_url") or "")
+            if not email and not phone and not linkedin_url:
                 continue
 
             email_status = str(person.get("email_status") or "unknown").lower()
@@ -177,7 +193,7 @@ async def run_business_enrichment(
                 "email": email,
                 "email_status": email_status or "unknown",
                 "phone": phone,
-                "linkedin_url": str(person.get("linkedin_url") or ""),
+                "linkedin_url": linkedin_url,
                 "source_provider": str(person.get("source_provider") or ""),
                 "confidence": float(person.get("confidence") or 0),
                 "verified_at": (
@@ -227,6 +243,9 @@ async def run_business_enrichment(
             if saved
             else "No contacts found from available providers"
         )
+        if website_only:
+            summary += f" · {WEBSITE_ONLY_NOTE}"
+        reachable = any(c.get("email") or c.get("phone") for c in saved)
         content_hash = hashlib.sha256(
             json.dumps(
                 {
@@ -249,7 +268,7 @@ async def run_business_enrichment(
         )
 
         await businesses.set_lifecycle_status(
-            business_id, after_enrichment(previous_lifecycle, bool(saved))
+            business_id, after_enrichment(previous_lifecycle, reachable)
         )
 
         return {

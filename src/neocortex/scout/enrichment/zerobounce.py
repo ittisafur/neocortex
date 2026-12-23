@@ -1,7 +1,6 @@
 """ZeroBounce email verification.
 
-Ported from
-`scout-legacy/apps/api/src/providers/enrichment/zerobounce-provider.ts`.
+API: https://www.zerobounce.net/docs/email-validation-api-quickstart/v2-validate-emails
 
 Outbound HTTP via `workers.fetch`. Status strings returned lowercase.
 Client-side AbortSignal timeout from the TS port is skipped.
@@ -14,7 +13,8 @@ from urllib.parse import urlencode
 
 from workers import fetch
 
-from neocortex.scout.enrichment.types import ProviderRotateError, is_rotate_status
+from neocortex.scout.enrichment.types import ProviderRotateError, error_detail
+from neocortex.scout.free_tier import secret, spend
 
 
 class ZeroBounceProvider:
@@ -24,22 +24,32 @@ class ZeroBounceProvider:
         self._env = env
 
     def is_configured(self) -> bool:
-        key = getattr(self._env, "ZEROBOUNCE_API_KEY", "") or ""
-        return bool(str(key).strip())
+        return bool(secret(self._env, "ZEROBOUNCE_API_KEY"))
 
     async def verify_email(self, email: str) -> str:
-        api_key = (getattr(self._env, "ZEROBOUNCE_API_KEY", "") or "").strip()
-        params = urlencode({"api_key": api_key, "email": email})
-        url = f"https://api.zerobounce.net/v2/validate?{params}"
-
-        res = await fetch(url, method="GET")
+        api_key = secret(self._env, "ZEROBOUNCE_API_KEY")
+        await spend(self._env, "zerobounce", 1)
+        # POST, so that the key stays out of the URL (there is no key header).
+        res = await fetch(
+            "https://api.zerobounce.net/v2/validate",
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body=urlencode({"api_key": api_key, "email": email}),
+        )
         if not (200 <= res.status < 300):
-            if is_rotate_status(res.status):
-                raise ProviderRotateError(f"ZeroBounce HTTP {res.status}", res.status)
-            return "unknown_provider"
+            raise ProviderRotateError(
+                f"ZeroBounce HTTP {res.status}{await error_detail(res, api_key)}",
+                res.status,
+            )
 
         data = await res.json()
-        status = (data.get("status") or "").lower()
+        if not isinstance(data, dict):
+            return "unknown_provider"
+        # A bad key and an empty balance share one documented body,
+        # {"error": "Invalid API Key or your account ran out of credits"}.
+        if data.get("error"):
+            raise ProviderRotateError("ZeroBounce: invalid API key or no credits", 402)
+        status = str(data.get("status") or "").lower()
         if status == "valid":
             return "valid"
         if status in ("catch-all", "catch_all"):

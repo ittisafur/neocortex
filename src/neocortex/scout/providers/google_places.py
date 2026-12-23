@@ -27,6 +27,7 @@ from urllib.parse import quote
 
 from workers import fetch
 
+from neocortex.scout.free_tier import FreeTierExhausted, spend
 from neocortex.scout.geo import country_name
 from neocortex.scout.normalize import normalize_domain
 
@@ -160,8 +161,9 @@ class GooglePlacesProvider:
 
     name = "google_places"
 
-    def __init__(self, api_key: str) -> None:
+    def __init__(self, api_key: str, env: Any = None) -> None:
         self.api_key = api_key
+        self._env = env
 
     async def search_businesses(
         self,
@@ -203,6 +205,14 @@ class GooglePlacesProvider:
 
             # Google serves at most 20 places per page and 60 per query.
             while True:
+                try:
+                    if self._env is not None:
+                        await spend(self._env, self.name)
+                except FreeTierExhausted:
+                    # Keep what this run already paid for.
+                    if results:
+                        return results[:max_results]
+                    raise
                 data = await self._search_page(body)
                 for place in data.get("places") or []:
                     mapped = map_place(place, industry)

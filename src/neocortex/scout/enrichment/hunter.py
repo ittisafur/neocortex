@@ -1,7 +1,6 @@
-"""Hunter.io domain-search + email-finder.
+"""Hunter.io email-finder (for a person we can already name) + domain-search.
 
-Ported from
-`scout-legacy/apps/api/src/providers/enrichment/hunter-provider.ts`.
+API: https://hunter.io/api-documentation/v2
 
 Outbound HTTP via `workers.fetch`. Client-side AbortSignal timeout from the
 TS port is skipped (Workers platform timeout applies).
@@ -18,46 +17,98 @@ from neocortex.scout.enrichment.types import (
     ProviderRotateError,
     enrich_person,
     error_detail,
-    is_rotate_status,
     normalize_email,
 )
+from neocortex.scout.free_tier import secret, spend
+
+_SEARCH_LIMIT = 5
+
+
+def text(value: Any) -> str:
+    """A response field as a string; `""` for null or any other type."""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def percent(value: Any, default: float = 0.6) -> float:
+    """A 0-100 score as 0-1; `default` when it is missing or not a number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return min(max(value / 100, 0.0), 1.0)
+
+
+def known_person(input: dict[str, Any]) -> dict[str, Any] | None:
+    """The first already-named person whose email is worth one lookup."""
+    if not text(input.get("domain")):
+        return None
+    for person in input.get("known_people") or []:
+        if (
+            isinstance(person, dict)
+            and text(person.get("first_name"))
+            and text(person.get("last_name"))
+            and not normalize_email(text(person.get("email")))
+        ):
+            return person
+    return None
+
+
+def with_email(
+    person: dict[str, Any],
+    source_provider: str,
+    email: str,
+    confidence: float,
+    title: str = "",
+    linkedin_url: str = "",
+) -> dict[str, Any]:
+    """`person` plus the email found; what we already knew about them wins."""
+    first, last = text(person.get("first_name")), text(person.get("last_name"))
+    return enrich_person(
+        source_provider=source_provider,
+        full_name=text(person.get("full_name")) or f"{first} {last}",
+        first_name=first,
+        last_name=last,
+        title=text(person.get("title")) or title,
+        email=email,
+        linkedin_url=text(person.get("linkedin_url")) or linkedin_url,
+        confidence=confidence,
+    )
 
 
 def build_hunter_domain_search_url(api_key: str, input: dict[str, Any]) -> str:
-    """Build Hunter domain-search query URL (exported for unit tests)."""
+    """Build Hunter domain-search query URL (exported for unit tests).
+
+    The provider passes no key here: it goes in a header, not the URL.
+    `titles` is left out on purpose: from 2027-01-12 a search filtered by job
+    title costs 1 credit per email instead of 1 per 10.
+    """
     params: dict[str, str] = {
-        "api_key": api_key,
-        "limit": "5",
+        "limit": str(_SEARCH_LIMIT),
         "type": "personal",
         "decision_maker": "true",
     }
+    if api_key:
+        params["api_key"] = api_key
     domain = input.get("domain") or ""
     company_name = input.get("company_name") or ""
     if domain:
         params["domain"] = domain
     if company_name:
         params["company"] = company_name
-    titles = [t.strip() for t in (input.get("titles") or []) if t and str(t).strip()]
-    if titles:
-        params["job_titles"] = ",".join(titles)
     return f"https://api.hunter.io/v2/domain-search?{urlencode(params)}"
 
 
 def _map_hunter_row(row: dict[str, Any], source_provider: str) -> dict[str, Any]:
-    first = row.get("first_name") or ""
-    last = row.get("last_name") or ""
-    full = " ".join(p for p in (first, last) if p)
-    confidence = row.get("confidence")
+    first = text(row.get("first_name"))
+    last = text(row.get("last_name"))
     return enrich_person(
         source_provider=source_provider,
         first_name=first,
         last_name=last,
-        full_name=full,
-        title=row.get("position") or "",
-        email=normalize_email(row.get("value") or ""),
-        phone=row.get("phone_number") or "",
-        linkedin_url=row.get("linkedin") or "",
-        confidence=(confidence / 100) if confidence is not None else 0.6,
+        full_name=" ".join(p for p in (first, last) if p),
+        title=text(row.get("position")),
+        email=normalize_email(text(row.get("value"))),
+        phone=text(row.get("phone_number")),
+        linkedin_url=text(row.get("linkedin")),
+        confidence=percent(row.get("confidence")),
     )
 
 
@@ -68,75 +119,67 @@ class HunterProvider:
         self._env = env
 
     def is_configured(self) -> bool:
-        key = getattr(self._env, "HUNTER_API_KEY", "") or ""
-        return bool(str(key).strip())
+        return bool(secret(self._env, "HUNTER_API_KEY"))
 
     async def find_people(self, input: dict[str, Any]) -> list[dict[str, Any]]:
-        api_key = (getattr(self._env, "HUNTER_API_KEY", "") or "").strip()
-        if not api_key:
+        if not self.is_configured():
             return []
-        if not (input.get("domain") or input.get("company_name")):
+        # By company name alone, Hunter may answer for a namesake.
+        if not text(input.get("domain")):
             return []
 
-        url = build_hunter_domain_search_url(api_key, input)
-        res = await fetch(url, method="GET")
-        if not (200 <= res.status < 300):
-            if is_rotate_status(res.status):
-                raise ProviderRotateError(
-                    f"Hunter search HTTP {res.status}{await error_detail(res, api_key)}",
-                    res.status,
-                )
-            raise RuntimeError(f"Hunter search failed: {res.status}")
-
-        data = await res.json()
-        emails = ((data.get("data") or {}).get("emails")) or []
-        people = [_map_hunter_row(row, self.name) for row in emails]
-
-        missing = [
-            p
-            for p in people
-            if not normalize_email(p.get("email") or "")
-            and (p.get("first_name") or p.get("last_name"))
-        ][:2]
-
-        for person in missing:
-            found = await self._find_email(api_key, input, person)
+        person = known_person(input)
+        if person:
+            found = await self._find_email(text(input["domain"]), person)
             if found:
-                person["email"] = found["email"]
-                if found.get("confidence") is not None:
-                    person["confidence"] = found["confidence"]
+                return [found]
 
-        return people
+        # 1 credit per 10 emails returned.
+        await spend(self._env, "hunter", 1)
+        data = await self._get(build_hunter_domain_search_url("", input))
+        emails = data.get("emails")
+        return [
+            _map_hunter_row(row, self.name)
+            for row in (emails if isinstance(emails, list) else [])
+            if isinstance(row, dict)
+        ]
 
     async def _find_email(
-        self, api_key: str, input: dict[str, Any], person: dict[str, Any]
+        self, domain: str, person: dict[str, Any]
     ) -> dict[str, Any] | None:
-        params: dict[str, str] = {"api_key": api_key}
-        if input.get("domain"):
-            params["domain"] = str(input["domain"])
-        if input.get("company_name"):
-            params["company"] = str(input["company_name"])
-        if person.get("first_name"):
-            params["first_name"] = str(person["first_name"])
-        if person.get("last_name"):
-            params["last_name"] = str(person["last_name"])
-
-        url = f"https://api.hunter.io/v2/email-finder?{urlencode(params)}"
-        res = await fetch(url, method="GET")
-        if not (200 <= res.status < 300):
-            if is_rotate_status(res.status):
-                raise ProviderRotateError(
-                    f"Hunter email-finder HTTP {res.status}", res.status
-                )
-            return None
-
-        data = await res.json()
-        payload = data.get("data") or {}
-        email = normalize_email(payload.get("email") or "")
+        params = {
+            "domain": domain,
+            "first_name": text(person.get("first_name")),
+            "last_name": text(person.get("last_name")),
+        }
+        await spend(self._env, "hunter", 1)
+        data = await self._get(
+            f"https://api.hunter.io/v2/email-finder?{urlencode(params)}"
+        )
+        email = normalize_email(text(data.get("email")))
         if not email:
             return None
-        score = payload.get("score")
-        return {
-            "email": email,
-            "confidence": (score / 100) if score is not None else None,
-        }
+        return with_email(
+            person,
+            self.name,
+            email,
+            percent(data.get("score")),
+            title=text(data.get("position")),
+            linkedin_url=text(data.get("linkedin_url")),
+        )
+
+    async def _get(self, url: str) -> dict[str, Any]:
+        """The `data` object of a response; `{}` when there is none."""
+        api_key = secret(self._env, "HUNTER_API_KEY")
+        res = await fetch(url, method="GET", headers={"X-API-KEY": api_key})
+        # 451: this person asked Hunter not to share their data.
+        if res.status == 451:
+            return {}
+        if not (200 <= res.status < 300):
+            raise ProviderRotateError(
+                f"Hunter HTTP {res.status}{await error_detail(res, api_key)}",
+                res.status,
+            )
+        body = await res.json()
+        data = body.get("data") if isinstance(body, dict) else None
+        return data if isinstance(data, dict) else {}

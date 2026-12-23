@@ -41,10 +41,19 @@ class ContactsRepo:
         """Existing contact for the same person: email, then LinkedIn URL,
         then phone, then (name + title). Email is already lower-cased."""
         if email:
-            return await self._db.first(
+            row = await self._db.first(
                 "SELECT * FROM contacts WHERE business_id = ? AND email = ?",
                 business_id,
                 email,
+            )
+            if row or not linkedin_url:
+                return row
+            # Someone first saved by profile only, whose email is now known.
+            return await self._db.first(
+                "SELECT * FROM contacts WHERE business_id = ? AND email = '' "
+                "AND linkedin_url = ?",
+                business_id,
+                linkedin_url,
             )
         if linkedin_url:
             row = await self._db.first(

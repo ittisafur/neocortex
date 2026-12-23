@@ -31,6 +31,7 @@ real deploy):
 
 from __future__ import annotations
 
+import re
 from urllib.parse import urljoin, urlsplit
 
 from workers import fetch
@@ -44,6 +45,23 @@ MAX_REDIRECTS = 3
 RESEARCH_PATHS = ["/", "/about", "/contact", "/services", "/book", "/booking", "/pricing"]
 
 
+_BOT_NAME = "NeocortexScoutBot"
+_DISALLOW_ALL_RE = re.compile(r"^(\s*disallow\s*:)\s*/?\*+\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def robots_allow(robots_txt: str, agent: str, path: str) -> bool:
+    """Whether `robots_txt` lets `agent` read `path`."""
+    if not robots_txt.strip():
+        return True
+    # Imported here: it pulls in the whole of urllib.request.
+    from urllib.robotparser import RobotFileParser
+
+    parser = RobotFileParser()
+    # Older Pythons read "Disallow: /*" as a literal path.
+    parser.parse(_DISALLOW_ALL_RE.sub(r"\1 /", robots_txt.lstrip("\ufeff")).splitlines())
+    return parser.can_fetch(agent, path)
+
+
 async def _fetch_once(url: str):
     """Port of `fetchOnce`: validate, then issue a manual-redirect GET."""
     assert_safe_url(url)
@@ -52,7 +70,7 @@ async def _fetch_once(url: str):
         method="GET",
         redirect="manual",
         headers={
-            "User-Agent": "NeocortexScoutBot/0.1 (+internal research; respectful)",
+            "User-Agent": f"{_BOT_NAME}/0.1 (+internal research; respectful)",
             "Accept": "text/html,application/xhtml+xml",
         },
     )
@@ -68,7 +86,7 @@ async def _read_limited(response) -> str:
     return encoded[:MAX_BYTES].decode("utf-8", errors="ignore")
 
 
-async def _fetch_with_redirects(start_url: str) -> dict:
+async def _fetch_with_redirects(start_url: str, *, allow_text: bool = False) -> dict:
     """Port of `fetchWithRedirects`: follows up to `MAX_REDIRECTS` manual
     redirects, short-circuits on a non-HTML content-type, and converts any
     exception (including a re-validation `SsrfError` on a redirect target)
@@ -106,6 +124,7 @@ async def _fetch_with_redirects(start_url: str) -> dict:
                 content_type
                 and "text/html" not in content_type
                 and "application/xhtml" not in content_type
+                and not (allow_text and "text/plain" in content_type)
             ):
                 return {
                     "url": start_url,
@@ -152,9 +171,7 @@ async def _fetch_with_redirects(start_url: str) -> dict:
 async def fetch_website(website_url: str) -> dict:
     """Port of `fetchWebsite`. Validates `website_url`, fetches
     `/robots.txt` best-effort, then fetches each `RESEARCH_PATHS` entry
-    (skipping any path `robots.txt` disallows via a simple
-    `"disallow: {path}"` substring check, same as the TS original — not a
-    real robots.txt parser).
+    (skipping any path `robots.txt` disallows for our bot).
 
     Returns `{"origin", "ssl_enabled", "pages", "robots_txt"}`.
     """
@@ -164,7 +181,7 @@ async def fetch_website(website_url: str) -> dict:
 
     robots_txt = ""
     try:
-        robots = await _fetch_with_redirects(f"{origin}/robots.txt")
+        robots = await _fetch_with_redirects(f"{origin}/robots.txt", allow_text=True)
         if 200 <= robots["status"] < 300 and robots["html"]:
             robots_txt = robots["html"][:20_000]
     except Exception:  # noqa: BLE001 - best-effort; robots_txt stays ""
@@ -173,10 +190,8 @@ async def fetch_website(website_url: str) -> dict:
     pages: list[dict] = []
     for path in RESEARCH_PATHS:
         target = f"{origin}/" if path == "/" else f"{origin}{path}"
-        if path != "/" and robots_txt:
-            needle = f"disallow: {path.lower()}"
-            if needle in robots_txt.lower():
-                continue
+        if path != "/" and not robots_allow(robots_txt, _BOT_NAME, path):
+            continue
         pages.append(await _fetch_with_redirects(target))
 
     return {"origin": origin, "ssl_enabled": ssl_enabled, "pages": pages, "robots_txt": robots_txt}

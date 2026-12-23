@@ -51,6 +51,30 @@ def normalize_domain(input: str) -> str:
     return cleaned
 
 
+# Sites where many businesses keep a page. Their domain is not the business's
+# own, so it says nothing about its email addresses or identity.
+_SHARED_HOSTS = frozenset(
+    """
+    facebook.com fb.com fb.me m.me instagram.com linkedin.com tiktok.com twitter.com x.com
+    youtube.com youtu.be pinterest.com whatsapp.com wa.me nextdoor.com threads.net
+    google.com goo.gl g.page business.site negocio.site linktr.ee beacons.ai bio.link
+    yelp.com yellowpages.com tripadvisor.com angi.com thumbtack.com houzz.com bbb.org
+    booksy.com vagaro.com fresha.com square.site squareup.com glossgenius.com
+    doordash.com ubereats.com grubhub.com opentable.com toasttab.com booking.com airbnb.com
+    wixsite.com weebly.com wordpress.com blogspot.com godaddysites.com webflow.io
+    myshopify.com squarespace.com carrd.co canva.site notion.site github.io netlify.app
+    vercel.app pages.dev jimdosite.com strikingly.com ueniweb.com site123.me etsy.com
+    zillow.com realtor.com justdial.com healthgrades.com zocdoc.com
+    """.split()
+)
+
+
+def is_shared_host(domain: str) -> bool:
+    """True for a listed site or any of its subdomains."""
+    labels = (domain or "").lower().split(".")
+    return any(".".join(labels[i:]) in _SHARED_HOSTS for i in range(len(labels)))
+
+
 def normalize_phone(input: str) -> str:
     """Port of `normalizePhone`: strip to digits, reject anything under 7
     digits, and collapse an 11-digit NANP number with a leading `1` down

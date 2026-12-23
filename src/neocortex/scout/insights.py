@@ -195,6 +195,7 @@ class InsightsService:
                    SUM(estimated_cost_usd) AS cost_usd,
                    COUNT(*) AS events
             FROM provider_usage
+            WHERE operation != 'free_tier'
             GROUP BY provider
             ORDER BY units DESC
             """

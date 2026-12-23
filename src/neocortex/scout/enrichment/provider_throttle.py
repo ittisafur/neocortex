@@ -14,8 +14,12 @@ from typing import Any, Literal, TypedDict
 ThrottleDenyReason = Literal["rpm", "daily_cap", "cooldown"]
 ProviderKind = Literal["finder", "verifier", "ai", "free"]
 
-FINDER_PROVIDERS = frozenset({"pdl", "hunter", "apollo", "snov"})
-VERIFIER_PROVIDERS = frozenset({"myaddr", "millionverifier", "zerobounce"})
+FINDER_PROVIDERS = frozenset(
+    {"pdl", "hunter", "apollo", "snov", "web_search", "tomba", "treg"}
+)
+VERIFIER_PROVIDERS = frozenset(
+    {"myaddr", "millionverifier", "zerobounce", "verifalia"}
+)
 FREE_PROVIDERS = frozenset({"website"})
 
 DEFAULT_FINDER_RPM = 25

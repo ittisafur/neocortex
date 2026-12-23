@@ -52,6 +52,7 @@ from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.lead_scores import LeadScoresRepo
 from neocortex.obs import log_error
 from neocortex.scout.deterministic_scores import compute_deterministic_scores, should_analyze_with_ai
+from neocortex.scout.free_tier import REFUSED, is_configured, void_rejected
 from neocortex.scout.lifecycle import after_research
 from neocortex.scout.website_fetcher import fetch_website
 from neocortex.scout.website_signals import extract_signals
@@ -83,6 +84,18 @@ def _is_fresh(existing: dict[str, Any] | None) -> bool:
     if existing.get("research_status") != "completed":
         return False
     age = _age_seconds(existing.get("researched_at") or "")
+    return age is not None and age < RESEARCH_TTL_SECONDS
+
+
+_FIRECRAWL_NOTE = "Firecrawl could not read it either"
+
+
+def _firecrawl_failed_recently(existing: dict[str, Any] | None) -> bool:
+    """Every run retries unreadable sites; paying for the same dead site each
+    time would use up the monthly credits."""
+    if not existing or _FIRECRAWL_NOTE not in str(existing.get("research_summary") or ""):
+        return False
+    age = _age_seconds(existing.get("updated_at") or "")
     return age is not None and age < RESEARCH_TTL_SECONDS
 
 
@@ -149,8 +162,8 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
     if not business.get("website_url"):
         raise ValueError("business has no website url")
 
+    existing = await research_repo.get_by_business_id(business_id)
     if not force:
-        existing = await research_repo.get_by_business_id(business_id)
         if _is_fresh(existing):
             # A run that died after saving research left the lead unscored;
             # finish it instead of skipping it for the whole cache window.
@@ -164,10 +177,37 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
     try:
         fetched = await fetch_website(business["website_url"])
         pages = fetched.get("pages") or []
+        tried_firecrawl = not force and _firecrawl_failed_recently(existing)
+        try:
+            from neocortex.scout.firecrawl import fetch_with_firecrawl, is_js_shell, needs_browser
+
+            if (
+                not tried_firecrawl
+                and is_configured(env, "firecrawl")
+                and needs_browser(fetched)
+            ):
+                scraped = await fetch_with_firecrawl(env, business["website_url"])
+                tried_firecrawl = True
+                rendered = [p for p in scraped if p["html"]]
+                if rendered:
+                    paths = {p["path"] for p in rendered}
+                    # Keep what we did read, e.g. /contact when only "/" is down.
+                    pages = rendered + [
+                        p
+                        for p in pages
+                        if p.get("html")
+                        and p.get("path") not in paths
+                        and not is_js_shell(p["html"])
+                    ]
+        except Exception as exc:  # noqa: BLE001 - optional; keep our own pages
+            log_error("firecrawl_failed", exc, business_id=business_id)
+            if getattr(exc, "status", None) in REFUSED:
+                await void_rejected(env, "firecrawl")
         if not any((p.get("html") or "").strip() for p in pages):
             home = pages[0] if pages else {}
             detail = home.get("error") or f"HTTP {home.get('status') or 0}"
-            raise RuntimeError(f"Website returned no readable page ({detail})")
+            note = f"; {_FIRECRAWL_NOTE}" if tried_firecrawl else ""
+            raise RuntimeError(f"Website returned no readable page ({detail}){note}")
         signals = extract_signals(pages)
         scores = compute_deterministic_scores(signals, bool(fetched.get("ssl_enabled")))
     except Exception as exc:  # noqa: BLE001 - recorded on the research row, not raised
@@ -204,6 +244,7 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
             "final_url": p.get("final_url", ""),
             "error": p.get("error", "") or "",
             "bytes": len(p.get("html") or ""),
+            "source": p.get("source") or "direct",
         }
         for p in pages
     ]

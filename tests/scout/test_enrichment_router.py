@@ -88,10 +88,13 @@ def test_orders_finders() -> None:
     router = EnrichmentRouter(_mock_env())
     assert [f.name for f in router.finders] == [
         "website",
+        "web_search",
         "pdl",
         "hunter",
+        "tomba",
         "apollo",
         "snov",
+        "treg",
     ]
 
 
@@ -100,6 +103,7 @@ def test_orders_verifiers() -> None:
     assert [v.name for v in router.verifiers] == [
         "myaddr",
         "millionverifier",
+        "verifalia",
         "zerobounce",
     ]
 

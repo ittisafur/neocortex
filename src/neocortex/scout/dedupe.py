@@ -16,10 +16,18 @@ returns `""` (not `None`) when nothing matches, so callers can do
 from __future__ import annotations
 
 from neocortex.scout.normalize import (
+    is_shared_host,
     normalize_address_key,
     normalize_domain,
     normalize_phone,
 )
+
+
+def _is_shared_page(domain: str) -> bool:
+    """Two businesses with Facebook pages share "facebook.com". A subdomain
+    like acme.wixsite.com still belongs to one business."""
+    root = domain.removeprefix("m.").removeprefix("business.")
+    return is_shared_host(root) and root.count(".") == 1
 
 
 def find_duplicate_business_id(candidate: dict, existing: list[dict]) -> str:
@@ -41,7 +49,7 @@ def find_duplicate_business_id(candidate: dict, existing: list[dict]) -> str:
     candidate_domain = normalize_domain(
         candidate.get("domain") or candidate.get("website_url", "")
     )
-    if candidate_domain:
+    if candidate_domain and not _is_shared_page(candidate_domain):
         for row in existing:
             if row.get("domain") and row["domain"] == candidate_domain:
                 return row["id"]

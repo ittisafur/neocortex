@@ -47,7 +47,9 @@ from neocortex.db.repos.business_sources import BusinessSourcesRepo
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.campaign_leads import CampaignLeadsRepo
 from neocortex.db.repos.campaigns import CampaignsRepo
+from neocortex.obs import log_error
 from neocortex.scout.dedupe import find_duplicate_business_id
+from neocortex.scout.free_tier import FREE_TIERS, REFUSED, secret, void_rejected
 from neocortex.scout.gbp_claim import infer_claim_from_places_signals, scrape_gbp_claim_status
 from neocortex.scout.normalize import normalize_domain, normalize_phone
 from neocortex.scout.providers.google_places import GooglePlacesProvider, MockDiscoveryProvider
@@ -63,20 +65,77 @@ _GBP_CLAIM_PACE_SECONDS = 1.2
 _MOCK_PROVIDER_RECORD_PREFIX = "mock_places_"
 
 
-def _resolve_provider(env: Any) -> Any:
-    """Port of `createDiscoveryService`'s provider selection: a real
-    `GooglePlacesProvider` if `env.GOOGLE_MAPS_API_KEY` is set and
-    non-blank, else `MockDiscoveryProvider`. `getattr` (not `env.
-    GOOGLE_MAPS_API_KEY` directly) since this secret may not be bound in
-    every environment (e.g. local/dev without it configured) and a
-    missing-attribute `AttributeError` here would be a worse failure mode
-    than silently falling back to the mock provider.
-    """
-    api_key = getattr(env, "GOOGLE_MAPS_API_KEY", "") or ""
-    api_key = api_key.strip() if isinstance(api_key, str) else ""
-    if api_key:
-        return GooglePlacesProvider(api_key)
-    return MockDiscoveryProvider()
+def _sources(env: Any) -> list[Any]:
+    """Configured business sources in the order they are tried. Without any
+    key, the offline mock provider keeps discovery usable in development."""
+    from neocortex.scout.providers.apify import ApifyPlacesProvider
+    from neocortex.scout.providers.foursquare import FoursquareProvider
+    from neocortex.scout.providers.geoapify import GeoapifyProvider
+
+    sources: list[Any] = []
+    google_key = secret(env, "GOOGLE_MAPS_API_KEY")
+    if google_key:
+        sources.append(GooglePlacesProvider(google_key, env))
+    for backup in (GeoapifyProvider(env), FoursquareProvider(env), ApifyPlacesProvider(env)):
+        if backup.is_configured():
+            sources.append(backup)
+    return sources or [MockDiscoveryProvider()]
+
+
+async def _find_businesses(
+    env: Any, *, industry: str, geography: dict, max_results: int
+) -> list[dict[str, Any]]:
+    """Ask each source in turn until `max_results` distinct businesses are
+    found. Raises when nothing was found and a source failed."""
+    found: list[dict[str, Any]] = []
+    known: list[dict[str, Any]] = []
+    answered: set[str] = set()
+    failures: list[str] = []
+
+    for source in _sources(env):
+        if len(found) >= max_results:
+            break
+        # Apify reads the same Google Maps listings, at a higher price.
+        if source.name == "apify" and "google_places" in answered:
+            continue
+        try:
+            items = await source.search_businesses(
+                industry=industry, geography=geography, max_results=max_results
+            )
+        except Exception as exc:  # noqa: BLE001 - the next source may still answer
+            log_error("discovery_source_failed", exc, provider=source.name)
+            failures.append(str(exc))
+            if getattr(exc, "status", None) in REFUSED and source.name in FREE_TIERS:
+                await void_rejected(env, source.name)
+            continue
+        # Duplicates within one source are left for the caller to count.
+        fresh = [i for i in items if not find_duplicate_business_id(i, known)]
+        answered.add(source.name)
+        for item in fresh[: max_results - len(found)]:
+            found.append(item)
+            known.append(
+                {
+                    "id": item.get("provider_record_id") or item.get("name") or "?",
+                    "google_place_id": _google_place_id(item),
+                    "domain": item.get("domain") or "",
+                    "phone": item.get("phone") or "",
+                    "name": item.get("name") or "",
+                    "address": item.get("address") or "",
+                }
+            )
+
+    # A backup may have nothing for this industry; that must not turn the main
+    # source's failure into "0 businesses found".
+    if failures and not found:
+        raise RuntimeError("No business source could answer: " + "; ".join(failures))
+    return found
+
+
+def _google_place_id(item: dict[str, Any]) -> str:
+    """Only Google Places and the Google Maps scraper return Google's ids."""
+    if item.get("provider") in ("google_places", "apify"):
+        return item.get("provider_record_id") or ""
+    return ""
 
 
 async def run_campaign_discovery(
@@ -112,8 +171,8 @@ async def run_campaign_discovery(
 
     max_results = max_results_override or campaign["filters"].get("max_results") or 40
 
-    provider = _resolve_provider(env)
-    discovered = await provider.search_businesses(
+    discovered = await _find_businesses(
+        env,
         industry=campaign["industry"],
         geography=campaign["geography"],
         max_results=max_results,
@@ -214,7 +273,8 @@ async def run_campaign_discovery(
                 raw_reference=item.get("raw_reference") or item.get("provider_record_id") or "",
             )
             await leads.attach(campaign_id=campaign_id, business_id=duplicate_id)
-            await _refresh_gbp_claim(duplicate_id, item)
+            if _google_place_id(item):
+                await _refresh_gbp_claim(duplicate_id, item)
             linked_existing += 1
             research_targets.append((duplicate_id, item.get("website_url") or ""))
             continue
@@ -232,7 +292,7 @@ async def run_campaign_discovery(
             latitude=item.get("latitude") or 0,
             longitude=item.get("longitude") or 0,
             phone=item.get("phone") or "",
-            google_place_id=item.get("provider_record_id") or "",
+            google_place_id=_google_place_id(item),
             business_status=item.get("business_status") or "",
             google_maps_uri=item.get("google_maps_uri") or "",
             rating=item.get("rating") or 0,
@@ -244,7 +304,7 @@ async def run_campaign_discovery(
         existing_rows.append(
             {
                 "id": business["id"],
-                "google_place_id": item.get("provider_record_id") or "",
+                "google_place_id": _google_place_id(item),
                 "domain": item.get("domain") or "",
                 "phone": item.get("phone") or "",
                 "name": item.get("name") or "",
@@ -258,7 +318,8 @@ async def run_campaign_discovery(
             raw_reference=item.get("raw_reference") or item.get("provider_record_id") or "",
         )
         await leads.attach(campaign_id=campaign_id, business_id=business["id"])
-        await _refresh_gbp_claim(business["id"], item)
+        if _google_place_id(item):
+            await _refresh_gbp_claim(business["id"], item)
         created += 1
         research_targets.append((business["id"], item.get("website_url") or ""))
 

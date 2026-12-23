@@ -89,7 +89,9 @@ def test_hunter_domain_search_params() -> None:
     assert qs["domain"] == ["acme.com"]
     assert qs["company"] == ["Acme Inc"]
     assert qs["decision_maker"] == ["true"]
-    assert qs["job_titles"] == ["Owner,CEO"]
+    # Title filters cost 1 credit per email from 2027-01-12.
+    assert "job_titles" not in qs
+    assert qs["decision_maker"] == ["true"]
     assert qs["type"] == ["personal"]
     assert qs["api_key"] == ["key"]
 

@@ -33,6 +33,10 @@ class FindPeopleInput(TypedDict):
     # {kind: "email"|"phone", value, source_path} from website_signals.
     contact_hits: NotRequired[list[dict]]
     business_phone: NotRequired[str]
+    # People already found in this run by name only, for an email lookup.
+    known_people: NotRequired[list[dict]]
+    # Rejected lead: read its own website but spend no provider credits.
+    website_only: NotRequired[bool]
 
 
 class ProviderRotateError(Exception):
@@ -121,7 +125,8 @@ def enrich_person(
 
 
 def dedupe_people(people: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Dedupe by email (prefer higher confidence); keep unique no-email rows."""
+    """Dedupe by email (prefer higher confidence); keep unique no-email rows.
+    A no-email row for someone who also has an email row fills its blanks."""
     by_email: dict[str, dict[str, Any]] = {}
     no_email: list[dict[str, Any]] = []
 
@@ -142,4 +147,18 @@ def dedupe_people(people: list[dict[str, Any]]) -> list[dict[str, Any]]:
             merged["email"] = email
             by_email[email] = merged
 
-    return [*by_email.values(), *no_email]
+    by_name = {
+        name: person
+        for person in by_email.values()
+        if (name := (person.get("full_name") or "").strip().lower())
+    }
+    unmatched: list[dict[str, Any]] = []
+    for person in no_email:
+        match = by_name.get((person.get("full_name") or "").strip().lower())
+        if match is None:
+            unmatched.append(person)
+            continue
+        for key in ("first_name", "last_name", "title", "phone", "linkedin_url"):
+            match[key] = match.get(key) or person.get(key) or ""
+
+    return [*by_email.values(), *unmatched]

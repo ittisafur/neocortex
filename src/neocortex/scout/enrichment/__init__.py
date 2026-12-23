@@ -8,21 +8,7 @@ Email statuses are lowercase (`valid`, `invalid`, `catch_all`, …).
 AbortController / client-side fetch timeouts from the TS port are skipped
 here (same deviation as `website_fetcher` / `gbp_claim`); the Workers
 platform timeout still applies.
+
+Nothing is re-exported here: `free_tier` needs `enrichment.types`, and loading
+the router along with it would be a circular import.
 """
-
-from neocortex.scout.enrichment.router import EnrichmentRouter, create_enrichment_router
-from neocortex.scout.enrichment.types import (
-    ProviderRotateError,
-    dedupe_people,
-    is_rotate_status,
-    normalize_email,
-)
-
-__all__ = [
-    "EnrichmentRouter",
-    "ProviderRotateError",
-    "create_enrichment_router",
-    "dedupe_people",
-    "is_rotate_status",
-    "normalize_email",
-]

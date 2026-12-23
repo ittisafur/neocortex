@@ -23,6 +23,7 @@ from typing import Any
 
 from neocortex.db.d1 import D1
 from neocortex.scout.enrichment.apollo import ApolloProvider
+from neocortex.scout.enrichment.decision_makers import DecisionMakerFinder
 from neocortex.scout.enrichment.hunter import HunterProvider
 from neocortex.scout.enrichment.millionverifier import MillionVerifierProvider
 from neocortex.scout.enrichment.myaddr import MyAddrProvider
@@ -32,35 +33,56 @@ from neocortex.scout.enrichment.provider_throttle import (
     provider_kind,
 )
 from neocortex.scout.enrichment.snov import SnovProvider
+from neocortex.scout.enrichment.tomba import TombaProvider
+from neocortex.scout.enrichment.treg import TregProvider
 from neocortex.scout.enrichment.types import (
     ProviderRotateError,
     dedupe_people,
     is_abort_error,
     normalize_email,
 )
+from neocortex.scout.enrichment.verifalia import VerifaliaProvider
 from neocortex.scout.enrichment.website_local import WebsiteLocalProvider
 from neocortex.scout.enrichment.zerobounce import ZeroBounceProvider
+from neocortex.scout.free_tier import FREE_TIERS, REFUSED, void_rejected
 
 EnrichmentProgressFn = Callable[[dict[str, Any]], Awaitable[None] | None]
+
+
+def _listed_company(
+    provider: str, people: list[dict[str, Any]], known: list[dict[str, Any]]
+) -> bool:
+    """False when the finder only looked up one person, or searched the web:
+    neither says anything about the company's other contacts."""
+    if provider == "web_search":
+        return False
+    known_names = {str(p.get("full_name") or "").lower() for p in known}
+    return not any(str(p.get("full_name") or "").lower() in known_names for p in people)
 
 
 class EnrichmentRouter:
     def __init__(self, env: Any) -> None:
         self._env = env
         self._db = D1(env.DB)
-        # Finders that answered during this run (even with no results).
+        # Finders that listed the company during this run (even with no
+        # results), so contacts they no longer return can be marked stale.
         self.succeeded: set[str] = set()
         self.throttle = create_provider_throttle(env)
         self.finders = [
             WebsiteLocalProvider(),
+            # Names the owner; the finders below look up that person's email.
+            DecisionMakerFinder(env),
             PdlProvider(env),
             HunterProvider(env),
+            TombaProvider(env),
             ApolloProvider(env),
             SnovProvider(env),
+            TregProvider(env),
         ]
         self.verifiers = [
             MyAddrProvider(env),
             MillionVerifierProvider(env),
+            VerifaliaProvider(env),
             ZeroBounceProvider(env),
         ]
 
@@ -73,8 +95,12 @@ class EnrichmentRouter:
         collected: list[dict[str, Any]] = []
         entity_name = input.get("company_name") or ""
 
+        website_only = bool(input.get("website_only"))
+
         for finder in self.finders:
             if not finder.is_configured():
+                continue
+            if website_only and provider_kind(finder.name) != "free":
                 continue
 
             if provider_kind(finder.name) != "free":
@@ -117,9 +143,15 @@ class EnrichmentRouter:
                     },
                 },
             )
+            known = [
+                p
+                for p in collected
+                if p.get("full_name") and not normalize_email(p.get("email"))
+            ]
             try:
-                people = await finder.find_people(input)
-                self.succeeded.add(finder.name)
+                people = await finder.find_people({**input, "known_people": known})
+                if _listed_company(finder.name, people, known):
+                    self.succeeded.add(finder.name)
                 await self._record_usage(
                     business_id,
                     finder.name,
@@ -170,10 +202,11 @@ class EnrichmentRouter:
                     )
                 elif (
                     isinstance(error, ProviderRotateError)
-                    and error.status in (401, 402, 403)
+                    and error.status in REFUSED
                 ):
                     # Bad key or plan: every other lead would fail the same way.
                     await self.throttle.mark_cooldown(finder.name, 3600)
+                    await self._void_rejected(finder.name)
                 await self._record_usage(
                     business_id,
                     finder.name,
@@ -191,7 +224,7 @@ class EnrichmentRouter:
 
         for person in deduped:
             email = normalize_email(person.get("email") or "")
-            if not email:
+            if not email or website_only:
                 continue
             status = await self.verify_with_rotation(
                 business_id,
@@ -295,6 +328,12 @@ class EnrichmentRouter:
                     await self.throttle.mark_cooldown(
                         verifier.name, error.retry_after_sec
                     )
+                elif (
+                    isinstance(error, ProviderRotateError)
+                    and error.status in REFUSED
+                ):
+                    await self.throttle.mark_cooldown(verifier.name, 3600)
+                    await self._void_rejected(verifier.name)
                 await self._record_usage(
                     business_id,
                     verifier.name,
@@ -306,6 +345,10 @@ class EnrichmentRouter:
                     continue
                 return "unknown_provider"
         return "unknown"
+
+    async def _void_rejected(self, provider: str) -> None:
+        if provider in FREE_TIERS:
+            await void_rejected(self._env, provider)
 
     async def _record_usage(
         self,
