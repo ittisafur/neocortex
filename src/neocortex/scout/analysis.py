@@ -23,9 +23,42 @@ from neocortex.db.repos.opportunities import OpportunitiesRepo
 from neocortex.db.repos.pain_points import PainPointsRepo
 from neocortex.llm.router import route
 from neocortex.scout.ai_analysis import analyze_website
+from neocortex.scout.lifecycle import QUALIFY_THRESHOLD, after_analysis
 from neocortex.scout.scoring import compute_transparent_score
 
-_QUALIFY_THRESHOLD = 60
+
+async def _target_customer(db: D1, business_id: str) -> dict[str, Any]:
+    """Who the lead's newest campaign is looking for: its ICP when it has one,
+    otherwise the industry and description typed on the campaign."""
+    campaign = await db.first(
+        """
+        SELECT c.industry, c.description, c.atlas_icp_json
+        FROM campaign_leads cl JOIN campaigns c ON c.id = cl.campaign_id
+        WHERE cl.business_id = ? ORDER BY cl.added_at DESC LIMIT 1
+        """,
+        business_id,
+    )
+    if not campaign:
+        return {}
+    try:
+        icp = json.loads(campaign.get("atlas_icp_json") or "{}")
+    except (TypeError, ValueError):
+        icp = {}
+    target: dict[str, Any] = {
+        "campaign_industry": campaign.get("industry") or "",
+        "campaign_description": str(campaign.get("description") or "")[:600],
+    }
+    if isinstance(icp, dict):
+        for key in (
+            "target_industries",
+            "geographies",
+            "company_size_signals",
+            "disqualifiers",
+        ):
+            if icp.get(key):
+                target[key] = icp[key]
+    return {k: v for k, v in target.items() if v}
+
 
 
 def _signals_from_research(research: dict[str, Any]) -> dict[str, Any]:
@@ -111,6 +144,15 @@ async def run_business_analysis(
                     "seo": det_scores["seo_score"],
                 },
                 "evidence": _evidence_from_research(research, signals),
+                "target_customer": await _target_customer(db, business_id),
+                "business_profile": {
+                    "city": business.get("city") or "",
+                    "state": business.get("state") or "",
+                    "country": business.get("country") or "",
+                    "google_reviews": business.get("review_count") or 0,
+                    "page_headings": (signals.get("headings") or [])[:15],
+                    "meta_description": signals.get("meta_description") or "",
+                },
             },
         )
 
@@ -135,6 +177,7 @@ async def run_business_analysis(
             scores=det_scores,
             opportunity_count=len(opportunities),
             avg_opportunity_confidence=avg_conf,
+            icp_fit=analysis.get("icp_fit"),
         )
 
         model_version = ""
@@ -155,9 +198,9 @@ async def run_business_analysis(
             model_version=model_version,
         )
 
-        qualified = score["overall"] >= _QUALIFY_THRESHOLD
+        qualified = score["overall"] >= QUALIFY_THRESHOLD
         await businesses.set_lifecycle_status(
-            business_id, "qualified" if qualified else "discovered"
+            business_id, after_analysis(previous_lifecycle, qualified)
         )
 
         await research_repo.upsert(

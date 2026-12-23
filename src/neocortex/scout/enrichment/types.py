@@ -30,6 +30,8 @@ class FindPeopleInput(TypedDict):
     titles: list[str]
     location: NotRequired[str]
     evidence: NotRequired[list[str]]
+    # {kind: "email"|"phone", value, source_path} from website_signals.
+    contact_hits: NotRequired[list[dict]]
     business_phone: NotRequired[str]
 
 
@@ -63,6 +65,20 @@ def is_abort_error(error: object) -> bool:
         name in ("AbortError", "TimeoutError")
         or bool(re.search(r"aborted|timeout", message, re.I))
     )
+
+
+async def error_detail(response: Any, *secrets: str) -> str:
+    """Short provider error body for the usage log, without credentials or
+    addresses. A bare status code hides why a provider refuses us."""
+    try:
+        text = " ".join(str(await response.text()).split())
+    except Exception:  # noqa: BLE001 - diagnostics only
+        return ""
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "***")
+    text = re.sub(r"[\w.+-]+@[\w.-]+", "<email>", text)
+    return f": {text[:300]}" if text else ""
 
 
 def normalize_email(email: str | None) -> str:

@@ -48,6 +48,8 @@ class EnrichmentRouter:
     def __init__(self, env: Any) -> None:
         self._env = env
         self._db = D1(env.DB)
+        # Finders that answered during this run (even with no results).
+        self.succeeded: set[str] = set()
         self.throttle = create_provider_throttle(env)
         self.finders = [
             WebsiteLocalProvider(),
@@ -117,6 +119,7 @@ class EnrichmentRouter:
             )
             try:
                 people = await finder.find_people(input)
+                self.succeeded.add(finder.name)
                 await self._record_usage(
                     business_id,
                     finder.name,
@@ -165,6 +168,12 @@ class EnrichmentRouter:
                     await self.throttle.mark_cooldown(
                         finder.name, error.retry_after_sec
                     )
+                elif (
+                    isinstance(error, ProviderRotateError)
+                    and error.status in (401, 402, 403)
+                ):
+                    # Bad key or plan: every other lead would fail the same way.
+                    await self.throttle.mark_cooldown(finder.name, 3600)
                 await self._record_usage(
                     business_id,
                     finder.name,

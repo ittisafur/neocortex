@@ -36,6 +36,20 @@ def _conn_with_scout_ai():
     return conn
 
 
+@pytest.fixture(autouse=True)
+def _restore_real_modules():
+    """The contract fakes replace entries in `sys.modules`; put the real ones
+    back so later test files don't silently run against the fakes."""
+    names = ("neocortex.scout.enrichment_service", "neocortex.scout.dossier")
+    saved = {name: sys.modules.get(name) for name in names}
+    yield
+    for name, module in saved.items():
+        if module is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = module
+
+
 def _install_contract_fakes(
     *,
     enrich_calls: list[str],
@@ -150,7 +164,7 @@ async def test_run_autopilot_enqueues_discovery_and_counts_enrich_dossier(monkey
             id, business_id, overall_score, fit_score, need_score, timing_score,
             contactability_score, service_fit_score, confidence_score,
             explanation_json, model_version, scored_at
-        ) VALUES ('ls_existing', 'biz_existing', 0.8, 0, 0, 0, 0, 0, 0, '[]', '', ?)
+        ) VALUES ('ls_existing', 'biz_existing', 80, 0, 0, 0, 0, 0, 0, '[]', '', ?)
         """,
         (now,),
     )
@@ -175,7 +189,7 @@ async def test_run_autopilot_enqueues_discovery_and_counts_enrich_dossier(monkey
             id, business_id, overall_score, fit_score, need_score, timing_score,
             contactability_score, service_fit_score, confidence_score,
             explanation_json, model_version, scored_at
-        ) VALUES ('ls_low', 'biz_low', 0.1, 0, 0, 0, 0, 0, 0, '[]', '', ?)
+        ) VALUES ('ls_low', 'biz_low', 10, 0, 0, 0, 0, 0, 0, '[]', '', ?)
         """,
         (now,),
     )
@@ -261,7 +275,7 @@ async def test_run_autopilot_skips_dossier_when_skipped_flag(monkeypatch):
             id, business_id, overall_score, fit_score, need_score, timing_score,
             contactability_score, service_fit_score, confidence_score,
             explanation_json, model_version, scored_at
-        ) VALUES ('ls_a', 'biz_a', 0.9, 0, 0, 0, 0, 0, 0, '[]', '', ?)
+        ) VALUES ('ls_a', 'biz_a', 90, 0, 0, 0, 0, 0, 0, '[]', '', ?)
         """,
         (now,),
     )
@@ -365,3 +379,28 @@ async def test_run_autopilot_empty_when_no_autopilot_campaigns():
     report = await run_autopilot(env)
     assert report["campaigns"] == []
     assert isinstance(report["ran_at"], str)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_autopilot_closes_its_discovery_job(monkeypatch, fails):
+    """An open row would block every later discovery of the campaign."""
+    conn = _conn_with_scout_ai()
+    campaigns = CampaignsRepo(FakeD1(conn))
+    await campaigns.create(
+        name="A",
+        industry="x",
+        geography={"country": "US"},
+        filters={},
+        autopilot_enabled=True,
+    )
+
+    async def discovery(*_args):
+        if fails:
+            raise RuntimeError("Places down")
+        return {}
+
+    monkeypatch.setattr("neocortex.scout.discovery.run_campaign_discovery", discovery)
+    await run_autopilot(_FakeEnv(conn))
+    row = conn.execute("SELECT status, error FROM jobs").fetchone()
+    assert tuple(row) == (("failed", "Places down") if fails else ("completed", ""))

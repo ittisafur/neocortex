@@ -55,3 +55,16 @@ class CampaignLeadsRepo:
             "SELECT * FROM campaign_leads WHERE campaign_id = ? ORDER BY added_at DESC",
             campaign_id,
         )
+
+    async def list_unscored_with_website(self, campaign_id: str) -> list[str]:
+        rows = await self._db.all(
+            """
+            SELECT b.id FROM campaign_leads cl
+            JOIN businesses b ON b.id = cl.business_id
+            LEFT JOIN lead_scores ls ON ls.business_id = b.id
+            WHERE cl.campaign_id = ? AND b.website_url != '' AND ls.id IS NULL
+            ORDER BY cl.added_at
+            """,
+            campaign_id,
+        )
+        return [row["id"] for row in rows]

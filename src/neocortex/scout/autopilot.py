@@ -53,12 +53,14 @@ async def run_autopilot(env: Any) -> dict[str, Any]:
                 int(filters.get("max_results") or 40),
             )
             discovery_enqueued = await _maybe_run_discovery(
-                env, db, jobs_repo, campaign_id, needed
+                env, jobs_repo, campaign_id, needed
             )
 
         enriched = 0
         dossier_count = 0
         min_score = float(campaign.get("autopilot_min_score") or 0.55)
+        if min_score <= 1:  # stored as a fraction; lead scores are 0-100
+            min_score *= 100
         try:
             scored = await db.all(
                 """
@@ -120,7 +122,6 @@ async def run_autopilot(env: Any) -> dict[str, Any]:
 
 async def _maybe_run_discovery(
     env: Any,
-    db: D1,
     jobs_repo: JobsRepo,
     campaign_id: str,
     needed: int,
@@ -128,15 +129,8 @@ async def _maybe_run_discovery(
     """Best-effort discovery trigger. Returns True if discovery was already
     active or the in-process call completed without raising."""
     try:
-        active = await db.first(
-            """
-            SELECT id FROM jobs
-            WHERE entity_type = 'campaign' AND entity_id = ?
-              AND type = 'discover_campaign'
-              AND status IN ('queued', 'running')
-            ORDER BY created_at DESC LIMIT 1
-            """,
-            campaign_id,
+        active = await jobs_repo.find_active(
+            type="discover_campaign", entity_type="campaign", entity_id=campaign_id
         )
     except Exception:  # noqa: BLE001
         active = None
@@ -155,6 +149,7 @@ async def _maybe_run_discovery(
                 "source": "autopilot",
             },
         )
+        await jobs_repo.update_status(job_id, "running")
     except Exception:  # noqa: BLE001 — fall back to a synthetic id
         job_id = f"autopilot_{campaign_id}"
 
@@ -162,6 +157,12 @@ async def _maybe_run_discovery(
         from neocortex.scout.discovery import run_campaign_discovery
 
         await run_campaign_discovery(env, campaign_id, job_id, needed)
-        return True
-    except Exception:  # noqa: BLE001 — best-effort; do not abort the tick
-        return False
+        status, error = "completed", ""
+    except Exception as exc:  # noqa: BLE001 — best-effort; do not abort the tick
+        status, error = "failed", str(exc)[:500]
+    # Close the row, or it would block this campaign's next discovery.
+    try:
+        await jobs_repo.update_status(job_id, status, error=error)
+    except Exception:  # noqa: BLE001
+        pass
+    return status == "completed"

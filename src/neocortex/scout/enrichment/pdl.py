@@ -14,7 +14,12 @@ from typing import Any
 
 from workers import fetch
 
-from neocortex.scout.enrichment.types import ProviderRotateError, enrich_person, normalize_email
+from neocortex.scout.enrichment.types import (
+    ProviderRotateError,
+    enrich_person,
+    error_detail,
+    normalize_email,
+)
 
 
 class PdlProvider:
@@ -39,14 +44,15 @@ class PdlProvider:
 
         titles = list(input.get("titles") or [])
         if titles:
+            # No `minimum_should_match`: PDL's query allowlist omits it, and a
+            # `bool` holding only `should` already requires one match.
             must.append(
                 {
                     "bool": {
                         "should": [
                             {"match_phrase": {"job_title": title}}
                             for title in titles[:8]
-                        ],
-                        "minimum_should_match": 1,
+                        ]
                     }
                 }
             )
@@ -62,7 +68,12 @@ class PdlProvider:
         )
 
         if not (200 <= res.status < 300):
-            raise ProviderRotateError(f"PDL search HTTP {res.status}", res.status)
+            if res.status == 404:  # PDL's "no matching people"
+                return []
+            raise ProviderRotateError(
+                f"PDL search HTTP {res.status}{await error_detail(res, api_key)}",
+                res.status,
+            )
 
         data = await res.json()
         rows = data.get("data") or []

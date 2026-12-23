@@ -23,6 +23,7 @@ from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.db.repos.contacts import ContactsRepo
 from neocortex.scout.normalize import normalize_domain
+from neocortex.scout.lifecycle import after_enrichment
 
 # Port of `ENRICH_TTL_MS` (7 days).
 ENRICH_TTL_SECONDS = 7 * 24 * 60 * 60
@@ -103,6 +104,7 @@ async def run_business_enrichment(
             }
 
     ts = datetime.now(timezone.utc).isoformat()
+    previous_lifecycle = business.get("lifecycle_status") or "discovered"
     await businesses.set_lifecycle_status(business_id, "enriching")
     await enrichment_repo.upsert(
         business_id, enrich_status="running", updated_at=ts
@@ -111,6 +113,15 @@ async def run_business_enrichment(
     try:
         research = await research_repo.get_by_business_id(business_id)
         evidence: list[str] = []
+        contact_hits: list[dict[str, Any]] = []
+        if research and research.get("signals_json"):
+            try:
+                signals = json.loads(research["signals_json"])
+                hits = signals.get("contact_hits") if isinstance(signals, dict) else None
+                if isinstance(hits, list):
+                    contact_hits = [h for h in hits if isinstance(h, dict)]
+            except (TypeError, ValueError):
+                contact_hits = []
         if research and research.get("evidence_json"):
             try:
                 parsed = json.loads(research["evidence_json"])
@@ -142,44 +153,74 @@ async def run_business_enrichment(
                 "titles": titles,
                 "location": location,
                 "evidence": evidence,
+                "contact_hits": contact_hits,
                 "business_phone": business.get("phone") or "",
             },
         )
 
-        await contacts_repo.delete_for_business(business_id)
-
-        primary_set = False
+        # Merge into existing contacts (never wipe): hand-edited rows are left
+        # alone and people this run did not return are flagged stale.
+        seen_ids: list[str] = []
+        first_with_email = ""
         for person in people or []:
             email = normalize_email(person.get("email") or "")
             phone = str(person.get("phone") or "")
             if not email and not phone:
                 continue
 
-            is_primary = (not primary_set) and bool(email)
-            if is_primary:
-                primary_set = True
-
             email_status = str(person.get("email_status") or "unknown").lower()
-            verified_at = ts if email_status and email_status != "unknown" else ""
-
-            await contacts_repo.insert(
+            fields = {
+                "full_name": str(person.get("full_name") or ""),
+                "first_name": str(person.get("first_name") or ""),
+                "last_name": str(person.get("last_name") or ""),
+                "title": str(person.get("title") or ""),
+                "email": email,
+                "email_status": email_status or "unknown",
+                "phone": phone,
+                "linkedin_url": str(person.get("linkedin_url") or ""),
+                "source_provider": str(person.get("source_provider") or ""),
+                "confidence": float(person.get("confidence") or 0),
+                "verified_at": (
+                    ts if email_status and email_status != "unknown" else ""
+                ),
+                "enriched_at": ts,
+            }
+            existing_row = await contacts_repo.find_match(
                 business_id,
-                full_name=str(person.get("full_name") or ""),
-                first_name=str(person.get("first_name") or ""),
-                last_name=str(person.get("last_name") or ""),
-                title=str(person.get("title") or ""),
                 email=email,
-                email_status=email_status or "unknown",
+                linkedin_url=fields["linkedin_url"],
                 phone=phone,
-                linkedin_url=str(person.get("linkedin_url") or ""),
-                source_provider=str(person.get("source_provider") or ""),
-                confidence=float(person.get("confidence") or 0),
-                is_primary=is_primary,
-                verified_at=verified_at,
-                enriched_at=ts,
+                full_name=fields["full_name"],
+                title=fields["title"],
             )
+            if existing_row:
+                row = await contacts_repo.merge_enriched(existing_row, **fields)
+            else:
+                row = await contacts_repo.insert(business_id, **fields)
+            if row["id"] in seen_ids:
+                continue
+            seen_ids.append(row["id"])
+            if email and not first_with_email:
+                first_with_email = row["id"]
 
-        saved = await contacts_repo.list_for_business(business_id)
+        # A provider that errored or was skipped says nothing about the
+        # contacts it found earlier, so only successful ones can retire theirs.
+        await contacts_repo.mark_stale_except(
+            business_id, seen_ids, sources=sorted(router.succeeded)
+        )
+        current = await contacts_repo.list_for_business(business_id)
+        manual_primary = next(
+            (c for c in current if c.get("manual_override") and c.get("is_primary")),
+            None,
+        )
+        if first_with_email and not manual_primary:
+            await contacts_repo.set_primary(business_id, first_with_email)
+
+        saved = [
+            c
+            for c in await contacts_repo.list_for_business(business_id)
+            if not c.get("stale")
+        ]
         verified = sum(1 for c in saved if c.get("email_status") == "valid")
         summary = (
             f"{len(saved)} contacts · {verified} verified"
@@ -208,7 +249,7 @@ async def run_business_enrichment(
         )
 
         await businesses.set_lifecycle_status(
-            business_id, "contact_found" if saved else "discovered"
+            business_id, after_enrichment(previous_lifecycle, bool(saved))
         )
 
         return {
@@ -226,6 +267,7 @@ async def run_business_enrichment(
             summary=message,
             updated_at=datetime.now(timezone.utc).isoformat(),
         )
+        await businesses.set_lifecycle_status(business_id, previous_lifecycle)
         raise
 
 

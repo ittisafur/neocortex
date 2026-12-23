@@ -69,12 +69,9 @@ async def _kickoff_knowledge_index(env: Any, document_id: str) -> str:
         payload={"document_id": document_id},
     )
     if hasattr(env, "KNOWLEDGE_INDEX_WORKFLOW"):
-        instance = await env.KNOWLEDGE_INDEX_WORKFLOW.create(
-            {"params": {"document_id": document_id}}
+        await jobs.start_workflow(
+            job_id, env.KNOWLEDGE_INDEX_WORKFLOW, {"document_id": document_id}
         )
-        instance_id = str(getattr(instance, "id", instance))
-        await jobs.set_workflow_instance(job_id, instance_id)
-        await jobs.update_status(job_id, "running")
     return job_id
 
 

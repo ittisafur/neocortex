@@ -152,6 +152,7 @@ async def test_call_tasks_post_creates_without_dial():
                 "company_profile_id": profile["id"],
                 "lead_name": "Sam",
                 "scout_handoff_id": "ho-1",
+                "consent_ref": "test fixture",
                 "auto_dial": False,
             },
             headers=_bearer(env, "scout"),
@@ -188,6 +189,7 @@ async def test_call_tasks_post_auto_dial():
                 body={
                     "phone": "+15551234567",
                     "company_profile_id": profile["id"],
+                    "consent_ref": "test fixture",
                     "auto_dial": True,
                 },
                 headers=_bearer(env, "scout"),
@@ -511,3 +513,25 @@ async def test_appointments_errors_texts_recordings():
             _FakeRequest(url=f"http://x{path}", headers=headers), env, path, "GET"
         )
         assert res.status == 200, path
+
+
+@pytest.mark.asyncio
+async def test_call_tasks_post_blocked_without_consent_creates_nothing():
+    env = _Env()
+    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
+    res = await handle(
+        _FakeRequest(
+            body={
+                "phone": "+15551234567",
+                "company_profile_id": profile["id"],
+                "auto_dial": False,
+            },
+            headers=_bearer(env, "scout"),
+        ),
+        env,
+        "/api/call-tasks",
+        "POST",
+    )
+    assert res.status == 403
+    assert "main line" in json.loads(res.body)["detail"]
+    assert await D1(env.DB).all("SELECT id FROM call_tasks") == []

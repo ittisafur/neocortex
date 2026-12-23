@@ -22,6 +22,8 @@ from neocortex.db.d1 import D1
 from neocortex.db.repos.appointments import AppointmentsRepo
 from neocortex.db.repos.call_logs import CallLogsRepo
 from neocortex.db.repos.call_tasks import CallTasksRepo
+from neocortex.db.repos.suppressions import SuppressionsRepo
+from neocortex.scout.compliance import is_removal_request
 from neocortex.db.repos.error_logs import ErrorLogsRepo
 from neocortex.db.repos.latency_metrics import LatencyMetricsRepo
 from neocortex.db.repos.profiles import ProfilesRepo
@@ -509,6 +511,17 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
         outcome = str(body.get("outcome") or "")
         reason = str(body.get("reason") or "")
         room = str(body.get("room") or "")
+        if is_removal_request(outcome, reason):
+            # "Stop calling me" must stick: suppress the number so no later
+            # task, redial or handoff can dial it again (checked in the gate).
+            parsed_number = to_e164(phone_number)
+            if parsed_number["ok"]:
+                await SuppressionsRepo(db).add(
+                    "phone",
+                    parsed_number["phone"],
+                    reason="requested removal on call",
+                    source=f"call:{room}",
+                )
         await CallLogsRepo(db).complete_by_room(
             room,
             phone_number=phone_number,
@@ -597,6 +610,7 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
 
     if path == "/internal/redial" and method == "POST":
         try:
+            from neocortex.scout.compliance import CallBlockedError
             from neocortex.voice.dispatch import dispatch_outbound_call
         except ImportError:
             return _fail(
@@ -627,6 +641,8 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
                 env, {**body, "phone": phone, "attempt": attempt}
             )
             return _json(result)
+        except CallBlockedError as err:
+            return _fail(str(err), 403)
         except Exception as err:
             msg = str(err)
             if "company profile" in msg or "company_profile_id" in msg:

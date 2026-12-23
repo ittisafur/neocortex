@@ -29,6 +29,7 @@ _MIGRATION_0001 = _ROOT / "infra" / "migrations" / "0001_init.sql"
 _MIGRATION_0002 = _ROOT / "infra" / "migrations" / "0002_atlas.sql"
 _MIGRATION_0005 = _ROOT / "infra" / "migrations" / "0005_voice.sql"
 _MIGRATION_0013 = _ROOT / "infra" / "migrations" / "0013_profile_kind.sql"
+_MIGRATION_0016 = _ROOT / "infra" / "migrations" / "0016_call_compliance.sql"
 # Voice fixtures lack campaigns; apply users half of 0007 only.
 _RBAC_USERS_SQL = "ALTER TABLE users ADD COLUMN expires_at TEXT NOT NULL DEFAULT '';"
 
@@ -125,6 +126,7 @@ def new_sqlite_conn(*, include_atlas: bool = False) -> sqlite3.Connection:
     if include_atlas:
         paths.extend((_MIGRATION_0002, _MIGRATION_0013))
     paths.append(_MIGRATION_0005)
+    paths.append(_MIGRATION_0016)
     for path in paths:
         conn.executescript(path.read_text())
     conn.executescript(_RBAC_USERS_SQL)

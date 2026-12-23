@@ -425,7 +425,7 @@ async def test_post_business_research_happy_path_creates_job_and_workflow():
     assert body["job"]["status"] == "running"
     assert body["job"]["payload"] == {"business_id": biz["id"], "force": True}
     assert env.RESEARCH_WORKFLOW.last_params == {
-        "params": {"business_id": biz["id"], "force": True}
+        "params": {"business_id": biz["id"], "force": True, "job_id": body["job"]["id"]}
     }
 
 
@@ -444,7 +444,7 @@ async def test_post_business_analyze_creates_job():
     body = json.loads(response.body)
     assert body["job"]["type"] == "analyze_business"
     assert env.ANALYZE_WORKFLOW.last_params == {
-        "params": {"business_id": biz["id"], "force": False}
+        "params": {"business_id": biz["id"], "force": False, "job_id": body["job"]["id"]}
     }
 
 
@@ -527,6 +527,6 @@ async def test_post_dossier_creates_workflow_job():
     body = json.loads(response.body)
     assert body["job"]["type"] == "generate_dossier"
     assert env.DOSSIER_WORKFLOW.last_params == {
-        "params": {"business_id": biz["id"], "force": True, "campaign_id": "camp_x"}
+        "params": {"business_id": biz["id"], "force": True, "campaign_id": "camp_x", "job_id": body["job"]["id"]}
     }
 

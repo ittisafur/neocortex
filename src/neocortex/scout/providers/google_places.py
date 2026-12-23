@@ -48,6 +48,7 @@ SEARCH_FIELD_MASK = ",".join(
         "places.rating",
         "places.userRatingCount",
         "places.photos",
+        "nextPageToken",
     ]
 )
 
@@ -194,37 +195,43 @@ class GooglePlacesProvider:
                     }
                 )
 
-            page_size = min(20, max_results - len(results))
             body: dict[str, Any] = {
                 "textQuery": _build_text_query(industry, geography, city, state),
-                "pageSize": page_size,
+                "pageSize": min(20, max_results - len(results)),
                 "languageCode": "en",
             }
 
-            response = await fetch(
-                TEXT_SEARCH_URL,
-                method="POST",
-                headers={
-                    "Content-Type": "application/json",
-                    "X-Goog-Api-Key": self.api_key,
-                    "X-Goog-FieldMask": SEARCH_FIELD_MASK,
-                },
-                body=json.dumps(body),
-            )
-
-            if not (200 <= response.status < 300):
-                text = await response.text()
-                raise RuntimeError(f"Google Places search failed ({response.status}): {text}")
-
-            data = await response.json()
-            for place in data.get("places") or []:
-                mapped = map_place(place, industry)
-                if mapped:
-                    results.append(mapped)
-                if len(results) >= max_results:
+            # Google serves at most 20 places per page and 60 per query.
+            while True:
+                data = await self._search_page(body)
+                for place in data.get("places") or []:
+                    mapped = map_place(place, industry)
+                    if mapped:
+                        results.append(mapped)
+                    if len(results) >= max_results:
+                        break
+                next_token = data.get("nextPageToken") or ""
+                if not next_token or len(results) >= max_results:
                     break
+                body = {**body, "pageToken": next_token}
 
         return results[:max_results]
+
+    async def _search_page(self, body: dict[str, Any]) -> dict[str, Any]:
+        response = await fetch(
+            TEXT_SEARCH_URL,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": self.api_key,
+                "X-Goog-FieldMask": SEARCH_FIELD_MASK,
+            },
+            body=json.dumps(body),
+        )
+        if not (200 <= response.status < 300):
+            text = await response.text()
+            raise RuntimeError(f"Google Places search failed ({response.status}): {text}")
+        return await response.json()
 
     async def get_business_details(self, provider_record_id: str) -> dict:
         """Port of `getBusinessDetails`. Returns `{}` on a 404 (mirroring

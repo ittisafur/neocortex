@@ -1,0 +1,71 @@
+"""Pure-function tests for the outbound AI-call gate."""
+
+from __future__ import annotations
+
+import pytest
+
+from neocortex.scout.compliance import (
+    classify_market,
+    decide_call,
+    is_business_main_line,
+    national_to_e164,
+)
+
+
+@pytest.mark.parametrize(
+    "number,market",
+    [
+        ("+15125550100", "US"),
+        ("+14165550100", "CA"),  # 416 Toronto
+        ("+442079460958", "UK"),
+        ("+4930123456", "EU"),
+        ("+33142685300", "EU"),
+        ("+8801712345678", "OTHER"),
+    ],
+)
+def test_classify_market(number, market):
+    assert classify_market(number) == market
+
+
+@pytest.mark.parametrize(
+    "raw,country,expected",
+    [
+        ("(512) 555-0100", "US", "+15125550100"),
+        ("1-512-555-0100", "US", "+15125550100"),
+        ("416 555 0100", "CA", "+14165550100"),
+        ("020 7946 0958", "GB", "+442079460958"),
+        ("+49 30 123456", "DE", "+4930123456"),
+        ("0044 20 7946 0958", "", "+442079460958"),
+        ("555-0100", "US", ""),  # too short to be a US number
+        ("(512) 555-0100", "", ""),  # unknown country, no prefix
+        ("", "US", ""),
+    ],
+)
+def test_national_to_e164(raw, country, expected):
+    assert national_to_e164(raw, country) == expected
+
+
+def test_main_line_matches_national_digits_only():
+    assert is_business_main_line("+15125550100", "(512) 555-0100")
+    assert is_business_main_line("+442079460958", "020 7946 0958")
+    assert not is_business_main_line("+15125559999", "(512) 555-0100")
+    assert not is_business_main_line("+15125550100", "0100")  # too short to trust
+    assert not is_business_main_line("+15125550100", "")
+
+
+def test_decision_rules():
+    main = "(512) 555-0100"
+    # Main line passes with no consent.
+    d = decide_call("+15125550100", business_phone=main)
+    assert d.allowed and d.basis == "business_main_line" and d.market == "US"
+    # Any other number needs consent.
+    assert not decide_call("+15125551234", business_phone=main).allowed
+    d = decide_call("+15125551234", business_phone=main, consent_ref="form 12/1")
+    assert d.allowed and d.basis == "consent"
+    # Suppression beats consent and main-line status.
+    assert not decide_call(
+        "+15125550100", business_phone=main, consent_ref="x", suppressed=True
+    ).allowed
+    # EU: even the main line needs consent.
+    assert not decide_call("+4930123456", business_phone="030 123456").allowed
+    assert decide_call("+4930123456", consent_ref="opt-in").allowed

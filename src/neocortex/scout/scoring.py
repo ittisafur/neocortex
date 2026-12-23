@@ -16,6 +16,11 @@ from __future__ import annotations
 
 import math
 
+from neocortex.scout.lifecycle import QUALIFY_THRESHOLD
+
+# Below this ICP match a lead cannot qualify, however weak its website is.
+MIN_ICP_FIT = 50
+
 SCORE_WEIGHTS = {
     "fit": 0.25,
     "need": 0.25,
@@ -48,8 +53,14 @@ def compute_transparent_score(
     scores: dict | None,
     opportunity_count: int,
     avg_opportunity_confidence: float,
+    icp_fit: dict | None = None,
 ) -> dict:
-    """Port of `computeTransparentScore`.
+    """Port of `computeTransparentScore`, plus an ICP gate.
+
+    `icp_fit` is the analysis verdict against the campaign's target customer:
+    `{"score": 0-100, "disqualified": bool, "reason": str}`. It replaces the
+    generic fit score, and a poor match or a hit disqualifier keeps `overall`
+    under the qualify threshold. `None` (no verdict) keeps the old behaviour.
 
     `signals`/`scores` being `None` means "not available yet" — the one
     place in this module where `None` as an *input parameter* is fine
@@ -59,14 +70,23 @@ def compute_transparent_score(
     """
     explanation: list[dict] = []
 
-    fit = 50
-    if industry:
-        fit += 30
-        explanation.append({"label": "ICP industry present", "delta": 18})
-    if has_website:
-        fit += 15
-        explanation.append({"label": "Website exists", "delta": 10})
-    fit = _clamp(fit)
+    rejected = False
+    if icp_fit is not None:
+        fit = _clamp(icp_fit["score"])
+        rejected = bool(icp_fit.get("disqualified")) or fit < MIN_ICP_FIT
+        label = "Does not match ICP" if rejected else "Matches ICP"
+        if icp_fit.get("reason"):
+            label = f"{label}: {icp_fit['reason']}"
+        explanation.append({"label": label, "delta": fit - 50})
+    else:
+        fit = 50
+        if industry:
+            fit += 30
+            explanation.append({"label": "Industry known (ICP fit not assessed)", "delta": 18})
+        if has_website:
+            fit += 15
+            explanation.append({"label": "Website exists", "delta": 10})
+        fit = _clamp(fit)
 
     need = 40
     if scores:
@@ -127,6 +147,8 @@ def compute_transparent_score(
         + SCORE_WEIGHTS["timing"] * timing
         + SCORE_WEIGHTS["confidence"] * confidence
     )
+    if rejected:
+        overall = min(overall, QUALIFY_THRESHOLD - 1)
 
     return {
         "overall": overall,

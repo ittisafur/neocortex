@@ -116,7 +116,7 @@ export function CampaignsPage() {
     <div className="space-y-8">
       <PageHeader
         title="Campaigns"
-        subtitle="Create a geo/industry search, then run discovery."
+        subtitle="Create a geo/industry search, then find leads."
       />
 
       <form
@@ -264,7 +264,7 @@ export function CampaignsPage() {
                           disabled={isDiscovering}
                           onClick={() => discover.mutate(campaign.id)}
                         >
-                          {isDiscovering ? "Starting…" : "Discover"}
+                          {isDiscovering ? "Starting…" : "Find leads"}
                         </Button>
                       </TableCell>
                     </TableRow>

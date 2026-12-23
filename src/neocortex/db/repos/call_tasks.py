@@ -49,6 +49,7 @@ class CallTasksRepo:
         scout_handoff_id: str = "",
         scout_callback_url: str = "",
         scout_callback_secret: str = "",
+        consent_ref: str = "",
     ) -> dict[str, Any]:
         """Insert a queued call task and return the created row via `get()`."""
         task_id = str(uuid.uuid4())
@@ -59,8 +60,9 @@ class CallTasksRepo:
                 id, phone, lead_name, company_name, company_profile_id, business_id,
                 call_opener, messaging_angle, pain_points_json,
                 qualification_questions_json, scout_handoff_id, scout_callback_url,
-                scout_callback_secret, status, room, outcome, error, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', '', '', '', ?, ?)
+                scout_callback_secret, consent_ref, status, room, outcome, error,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', '', '', '', ?, ?)
             """,
             task_id,
             phone,
@@ -75,6 +77,7 @@ class CallTasksRepo:
             scout_handoff_id,
             scout_callback_url,
             scout_callback_secret,
+            consent_ref,
             now,
             now,
         )

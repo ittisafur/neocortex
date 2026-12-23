@@ -45,6 +45,20 @@ _WORKFLOW_BINDINGS = {
 }
 
 
+# Cloudflare instance status -> the job statuses the dashboard understands.
+_JOB_STATUS = {
+    "complete": "completed",
+    "errored": "failed",
+    "terminated": "failed",
+    "queued": "queued",
+    "running": "running",
+    "waiting": "running",
+    "paused": "running",
+    "waitingForPause": "running",
+}
+_TERMINAL = ("completed", "failed")
+
+
 def _json_response(body: dict, status: int = 200) -> Response:
     return Response(json.dumps(body), status=status, headers={"content-type": "application/json"})
 
@@ -98,7 +112,10 @@ async def _live_workflow_status(env, job: dict) -> tuple[str, str]:
     hiccup, unexpected shape, ...) so a transient Workflows API issue never
     turns `GET /api/jobs/{id}` into a 500.
     """
-    fallback = (job.get("status", "queued"), job.get("error", "") or "")
+    stored = str(job.get("status") or "queued")
+    fallback = (_JOB_STATUS.get(stored, stored), job.get("error", "") or "")
+    if fallback[0] in _TERMINAL:
+        return fallback
 
     binding_name = _WORKFLOW_BINDINGS.get(job.get("type", ""))
     workflow_instance_id = job.get("workflow_instance_id") or ""
@@ -119,7 +136,9 @@ async def _live_workflow_status(env, job: dict) -> tuple[str, str]:
         else:
             status = getattr(status_obj, "status", None) or fallback[0]
             error = getattr(status_obj, "error", None) or ""
-        return str(status), str(error) if error else ""
+        if isinstance(error, dict):
+            error = error.get("message") or json.dumps(error)
+        return _JOB_STATUS.get(str(status), fallback[0]), str(error) if error else ""
     except Exception:
         return fallback
 
@@ -136,4 +155,4 @@ async def _handle_get_job(env, job_id: str) -> Response:
         job["status"] = live_status
         job["error"] = live_error
 
-    return _json_response({"ok": True, **job})
+    return _json_response({"ok": True, "job": job})

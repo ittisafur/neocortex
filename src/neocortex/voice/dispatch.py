@@ -39,6 +39,7 @@ from workers import fetch
 
 from neocortex.db.d1 import D1
 from neocortex.db.repos.call_logs import CallLogsRepo
+from neocortex.db.repos.call_tasks import CallTasksRepo
 from neocortex.db.repos.error_logs import ErrorLogsRepo
 from neocortex.db.repos.profiles import ProfilesRepo
 from neocortex.voice.livekit_jwt import room_admin_token
@@ -318,6 +319,25 @@ async def resolve_dispatch_profile(
     }
 
 
+async def _enforce_call_gate(env: Any, body: dict[str, Any], phone: str) -> None:
+    """Every outbound AI call funnels through here (task create, dial, direct
+    dispatch, redial), so the compliance gate lives in one place. Business
+    context and consent come from the body, else from the linked call task."""
+    from neocortex.scout.compliance import assert_can_ai_call
+
+    business_id = str(body.get("business_id") or "")
+    consent_ref = str(body.get("consent_ref") or "")
+    task_id = str(body.get("call_task_id") or "")
+    if task_id and (not business_id or not consent_ref):
+        task = await CallTasksRepo(D1(env.DB)).get(task_id)
+        if task:
+            business_id = business_id or str(task.get("business_id") or "")
+            consent_ref = consent_ref or str(task.get("consent_ref") or "")
+    await assert_can_ai_call(
+        env, phone=phone, business_id=business_id, consent_ref=consent_ref
+    )
+
+
 async def dispatch_outbound_call(env: Any, body: dict[str, Any]) -> dict[str, Any]:
     """Port of sales-agent `dispatchOutboundCall`.
 
@@ -327,8 +347,9 @@ async def dispatch_outbound_call(env: Any, body: dict[str, Any]) -> dict[str, An
     parsed = to_e164(body.get("phone"))
     if not parsed["ok"]:
         raise ValueError(parsed["error"])
-    resolved = await resolve_dispatch_profile(env, body)
     phone = parsed["phone"]
+    resolved = await resolve_dispatch_profile(env, body)
+    await _enforce_call_gate(env, body, phone)
     attempt = max(1, int(body.get("attempt") or 1))
     room_name = f"call-{phone.replace('+', '')}-{random.randint(1000, 9999)}"
     metadata = json.dumps(

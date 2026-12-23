@@ -66,3 +66,29 @@ def test_scores_phone_only_sites_as_opportunity_prone():
     scores = compute_deterministic_scores(signals, True)
     assert scores["lead_capture_score"] < 80
     assert should_analyze_with_ai(scores) is True
+
+
+def _page(html: str, path: str = "/contact") -> dict:
+    return {"url": f"https://example.org{path}", "path": path, "html": html}
+
+
+def test_contact_hits_capture_mailto_visible_and_obfuscated_emails():
+    html = """
+      <a href="mailto:Owner@Smithplumbing.com?subject=Hi">Email us</a>
+      <p>Billing: accounts [at] smithplumbing [dot] com</p>
+      <a href="tel:+1 (512) 555-0100">Call</a>
+      <img src="logo@2x.png"> <span>error@sentry.io</span>
+      <script>var x = "hidden@smithplumbing.com";</script>
+    """
+    hits = extract_signals([_page(html)])["contact_hits"]
+    emails = {h["value"] for h in hits if h["kind"] == "email"}
+    phones = {h["value"] for h in hits if h["kind"] == "phone"}
+    assert emails == {"owner@smithplumbing.com", "accounts@smithplumbing.com"}
+    assert phones == {"+15125550100"}
+    assert all(h["source_path"] == "/contact" for h in hits)
+
+
+def test_contact_hits_dedupe_across_pages():
+    html = '<a href="mailto:info@abc.com">info@abc.com</a>'
+    hits = extract_signals([_page(html, "/"), _page(html, "/about")])["contact_hits"]
+    assert [h["value"] for h in hits] == ["info@abc.com"]

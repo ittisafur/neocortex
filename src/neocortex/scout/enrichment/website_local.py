@@ -2,8 +2,9 @@
 
 Ported from
 `scout-legacy/apps/api/src/providers/enrichment/website-local-provider.ts`.
-Pulls emails (mailto + bare) and optional business phone from research
-`evidence` strings / signals already gathered upstream.
+Pulls emails from the `contact_hits` that `website_signals` extracted
+(mailto + visible text), falls back to scanning `evidence` strings, and adds
+the optional business phone.
 """
 
 from __future__ import annotations
@@ -28,6 +29,15 @@ class WebsiteLocalProvider:
         found: list[dict[str, Any]] = []
         emails: set[str] = set()
 
+        # Real addresses captured by website_signals (mailto + visible text).
+        for hit in input.get("contact_hits") or []:
+            if hit.get("kind") != "email":
+                continue
+            email = normalize_email(str(hit.get("value") or ""))
+            if email:
+                emails.add(email)
+
+        # Legacy path: addresses embedded in free-text evidence lines.
         for line in input.get("evidence") or []:
             for match in MAILTO_RE.finditer(line):
                 email = normalize_email(unquote(match.group(1) or ""))
@@ -38,7 +48,7 @@ class WebsiteLocalProvider:
                 if email:
                     emails.add(email)
 
-        for email in emails:
+        for email in sorted(emails):
             found.append(
                 enrich_person(
                     source_provider=self.name,

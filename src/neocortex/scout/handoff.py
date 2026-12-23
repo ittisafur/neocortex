@@ -18,20 +18,19 @@ from neocortex.db.repos.call_tasks import CallTasksRepo
 from neocortex.db.repos.contacts import ContactsRepo
 from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
 from neocortex.db.repos.profiles import ProfilesRepo
+from neocortex.scout.compliance import can_ai_call, national_to_e164
 
 
-def _contact_phone(contacts: list[dict[str, Any]], dossier: dict[str, Any] | None) -> str:
-    for row in contacts:
-        phone = str(row.get("phone") or "").strip()
-        if phone:
-            return phone
+def _contact_phones(
+    contacts: list[dict[str, Any]], dossier: dict[str, Any] | None
+) -> list[str]:
+    """Every phone we hold for the lead's contacts, primary-first."""
+    phones = [str(row.get("phone") or "").strip() for row in contacts]
     if dossier:
         contact = dossier.get("contact") or {}
         if isinstance(contact, dict):
-            phone = str(contact.get("phone") or "").strip()
-            if phone:
-                return phone
-    return ""
+            phones.append(str(contact.get("phone") or "").strip())
+    return [p for p in phones if p]
 
 
 def _contact_name(contacts: list[dict[str, Any]], dossier: dict[str, Any] | None) -> str:
@@ -81,11 +80,13 @@ async def handoff_to_voice(
     messaging_angle: str = "",
     pain_points: list | None = None,
     qualification_questions: list | None = None,
+    consent_ref: str = "",
 ) -> dict[str, Any]:
     """Create a queued voice `call_task` for `business_id`.
 
-    Resolves phone from ContactsRepo (primary-first) / dossier contact /
-    business.phone when `phone` is empty. Fills opener/angle/pains from
+    Picks the first candidate phone (explicit `phone`, `business.phone`, then
+    contact/dossier phones) that passes `scout.compliance.can_ai_call`; raises
+    `ValueError` when none does. Fills opener/angle/pains from
     LeadDossiersRepo when those kwargs are empty. Leaves
     `scout_callback_url` and `scout_callback_secret` empty (no webhook).
 
@@ -105,12 +106,6 @@ async def handoff_to_voice(
     dossier = await LeadDossiersRepo(db).get_by_business_id(business_id)
     contacts = await ContactsRepo(db).list_for_business(business_id)
 
-    resolved_phone = str(phone or "").strip() or _contact_phone(contacts, dossier)
-    if not resolved_phone:
-        resolved_phone = str(business.get("phone") or "").strip()
-    if not resolved_phone:
-        raise ValueError("No phone number for voice handoff")
-
     profile_id = str(company_profile_id or "").strip() or str(
         getattr(env, "SALES_AGENT_COMPANY_PROFILE_ID", "") or ""
     ).strip()
@@ -123,6 +118,43 @@ async def handoff_to_voice(
         raise ValueError(
             "company_profile_id required — create a knowledge profile or set "
             "SALES_AGENT_COMPANY_PROFILE_ID"
+        )
+
+    # Candidates in order: operator-supplied, the business's listed main line,
+    # then enriched contact phones. The compliance gate decides which (if any)
+    # may be dialled by the AI - enriched contact phones normally cannot,
+    # because their line type (landline vs personal mobile) is unknown.
+    country = str(business.get("country") or "")
+    candidates: list[str] = []
+    for raw in (
+        str(phone or "").strip(),
+        str(business.get("phone") or "").strip(),
+        *_contact_phones(contacts, dossier),
+    ):
+        e164 = national_to_e164(raw, country) if raw else ""
+        if e164 and e164 not in candidates:
+            candidates.append(e164)
+    if not candidates:
+        raise ValueError("No phone number for voice handoff")
+
+    resolved_phone = ""
+    blocked_reasons: list[str] = []
+    for candidate in candidates:
+        decision = await can_ai_call(
+            db,
+            phone=candidate,
+            business_id=business_id,
+            consent_ref=consent_ref,
+        )
+        if decision.allowed:
+            resolved_phone = candidate
+            break
+        blocked_reasons.append(f"{candidate}: {decision.reason}")
+    if not resolved_phone:
+        raise ValueError(
+            "Call blocked by compliance gate - no callable number ("
+            + "; ".join(blocked_reasons)
+            + "). Use email or a manual follow-up, or record consent_ref."
         )
 
     resolved_lead = str(lead_name or "").strip() or _contact_name(contacts, dossier)
@@ -166,5 +198,6 @@ async def handoff_to_voice(
         scout_handoff_id="",
         scout_callback_url="",
         scout_callback_secret="",
+        consent_ref=str(consent_ref or "").strip(),
     )
     return {"ok": True, "call_task": call_task}

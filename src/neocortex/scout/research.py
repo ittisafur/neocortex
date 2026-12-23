@@ -17,12 +17,9 @@ decisions already made for neocortex:
     schema/consumer need for it yet, and keeping this function to exactly
     the steps the spec enumerates keeps its surface easy to verify against
     that spec).
-  - AI analysis / enrichment: after a successful research write, if
-    `should_analyze_with_ai(scores)` is true, best-effort
-    `run_business_analysis` is invoked inline (errors swallowed —
-    matches TS `enqueueAnalyze` fire-and-forget). If the business has a
-    domain/website, best-effort `run_business_enrichment` likewise
-    (matches `enqueueEnrichIfDomain`). Lazy imports avoid cycles.
+  - AI analysis / enrichment run inline after a successful research write
+    (`_analyze_and_enrich`), best effort: failures are logged, not raised.
+    Lazy imports avoid cycles.
   - `content_hash` is computed with stdlib `hashlib.sha256` (no new
     dependency) over the same `f"{path}:{html[:2000]}"`-joined-by-`"|"`
     input the TS's `sha256Hex` call hashes.
@@ -52,7 +49,10 @@ from typing import Any
 from neocortex.db.d1 import D1
 from neocortex.db.repos.business_research import BusinessResearchRepo
 from neocortex.db.repos.businesses import BusinessesRepo
+from neocortex.db.repos.lead_scores import LeadScoresRepo
+from neocortex.obs import log_error
 from neocortex.scout.deterministic_scores import compute_deterministic_scores, should_analyze_with_ai
+from neocortex.scout.lifecycle import after_research
 from neocortex.scout.website_fetcher import fetch_website
 from neocortex.scout.website_signals import extract_signals
 
@@ -94,6 +94,40 @@ def _content_hash(pages: list[dict[str, Any]]) -> str:
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
+async def _needs_scoring(db: D1, business_id: str) -> bool:
+    """True when the lead has no score, or joined a campaign (so possibly a
+    different ICP) after it was last scored."""
+    score = await LeadScoresRepo(db).get_by_business_id(business_id)
+    if score is None:
+        return True
+    lead = await db.first(
+        "SELECT MAX(added_at) AS added_at FROM campaign_leads WHERE business_id = ?",
+        business_id,
+    )
+    added_at = str((lead or {}).get("added_at") or "")
+    return added_at > str(score.get("updated_at") or score.get("created_at") or "")
+
+
+async def _analyze_and_enrich(
+    env: Any, business_id: str, *, analyze: bool, force: bool = False
+) -> None:
+    """Best-effort follow-ups: one failing must not stop the other, nor fail
+    the research that already succeeded."""
+    if analyze:
+        try:
+            from neocortex.scout.analysis import run_business_analysis
+
+            await run_business_analysis(env, business_id, force=force)
+        except Exception as exc:  # noqa: BLE001
+            log_error("lead_analysis_failed", exc, business_id=business_id)
+    try:
+        from neocortex.scout.enrichment_service import run_business_enrichment
+
+        await run_business_enrichment(env, business_id, force=force)
+    except Exception as exc:  # noqa: BLE001
+        log_error("lead_enrichment_failed", exc, business_id=business_id)
+
+
 async def run_business_research(env: Any, business_id: str, force: bool = False) -> dict[str, Any]:
     """Port of `ResearchService.runResearch`'s core logic (minus the
     job-status/progress calls — see this module's docstring).
@@ -118,11 +152,22 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
     if not force:
         existing = await research_repo.get_by_business_id(business_id)
         if _is_fresh(existing):
+            # A run that died after saving research left the lead unscored;
+            # finish it instead of skipping it for the whole cache window.
+            await _analyze_and_enrich(
+                env,
+                business_id,
+                analyze=await _needs_scoring(db, business_id),
+            )
             return {"skipped": True, "reason": "fresh_cache", "research": existing}
 
     try:
         fetched = await fetch_website(business["website_url"])
         pages = fetched.get("pages") or []
+        if not any((p.get("html") or "").strip() for p in pages):
+            home = pages[0] if pages else {}
+            detail = home.get("error") or f"HTTP {home.get('status') or 0}"
+            raise RuntimeError(f"Website returned no readable page ({detail})")
         signals = extract_signals(pages)
         scores = compute_deterministic_scores(signals, bool(fetched.get("ssl_enabled")))
     except Exception as exc:  # noqa: BLE001 - recorded on the research row, not raised
@@ -130,6 +175,9 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
         await research_repo.upsert(
             business_id, research_status="failed", research_summary=error_message
         )
+        # No page means no signals to score, but the domain can still be
+        # looked up by the contact finders.
+        await _analyze_and_enrich(env, business_id, analyze=False, force=force)
         return {"ok": False, "status": "failed", "error": error_message}
 
     homepage = next((p for p in pages if p.get("path") == "/"), pages[0] if pages else None)
@@ -189,27 +237,15 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
         researched_at=now,
     )
 
-    await businesses.set_lifecycle_status(business_id, "discovered")
+    await businesses.set_lifecycle_status(
+        business_id, after_research(business.get("lifecycle_status") or "")
+    )
 
-    should_analyze = should_analyze_with_ai(scores)
+    # Every researched lead is scored: qualification is an ICP decision, so a
+    # good website is no reason to leave the lead unscored.
+    await _analyze_and_enrich(env, business_id, analyze=True, force=force)
 
-    if should_analyze:
-        try:
-            from neocortex.scout.analysis import run_business_analysis
-
-            await run_business_analysis(env, business_id, force=False)
-        except Exception:  # noqa: BLE001 - best-effort, matches TS enqueueAnalyze warn
-            pass
-
-    if business.get("domain") or business.get("website_url"):
-        try:
-            from neocortex.scout.enrichment_service import run_business_enrichment
-
-            await run_business_enrichment(env, business_id, force=False)
-        except Exception:  # noqa: BLE001 - best-effort, matches enqueueEnrichIfDomain
-            pass
-
-    return {"ok": True, "status": "completed", "should_analyze": should_analyze}
+    return {"ok": True, "status": "completed", "should_analyze": should_analyze_with_ai(scores)}
 
 
 async def run_campaign_research(env: Any, campaign_id: str) -> dict[str, Any]:

@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import shutil
+import tempfile
 import time
 import wave
 from pathlib import Path
@@ -15,6 +17,43 @@ logger = logging.getLogger("neocortex-recorder")
 # Per-file POST budget. Uploads run concurrently, so the whole flush is about
 # one upload long; tools.RECORDING_UPLOAD_TIMEOUT_SECONDS bounds the total.
 UPLOAD_REQUEST_TIMEOUT_SECONDS = 25.0
+FFMPEG_TIMEOUT_SECONDS = 45.0
+
+
+def release_audio_stream_subscription(stream: Any) -> None:
+    """Drop an rtc.AudioStream's subscription on the process-wide FFI queue.
+
+    AudioStream._run only unsubscribes when it reads end-of-stream. If its task
+    is cancelled first (the job loop shutting down cancels every task), the
+    subscription stays behind bound to a closed loop, and every later frame
+    for that stream logs "error putting to queue: Event loop is closed".
+    Unsubscribing a queue that is already gone is a no-op.
+    """
+    queue = getattr(stream, "_ffi_queue", None)
+    if queue is None:
+        return
+    try:
+        from livekit.rtc._ffi_client import FfiClient
+
+        FfiClient.instance.queue.unsubscribe(queue)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("ffi unsubscribe failed: %s", exc)
+
+
+async def close_audio_stream(stream: Any) -> None:
+    """aclose() an rtc.AudioStream and always release its FFI subscription.
+
+    aclose() disposes the native handle before it awaits, so the stream stops
+    producing frames even if the await is cancelled.
+    """
+    if stream is None:
+        return
+    try:
+        await stream.aclose()
+    except (asyncio.CancelledError, Exception) as exc:
+        logger.debug("AudioStream close: %r", exc)
+    finally:
+        release_audio_stream_subscription(stream)
 
 
 def _kind_for(identity: str) -> str:
@@ -146,6 +185,9 @@ class CallRecorder:
         self._pcm: dict[str, bytearray] = {}
         self._rate: dict[str, int] = {}
         self._tasks: list[asyncio.Task] = []
+        # Open rtc.AudioStreams; each must be closed before the job loop ends.
+        self._streams: set[Any] = set()
+        self._closed = False
         self._seen: set[str] = set()
         self._stopped = False
         self._uploaded = False
@@ -289,6 +331,8 @@ class CallRecorder:
         self._tasks.append(task)
 
     async def _pump(self, track: Any, identity: str) -> None:
+        if self._stopped:
+            return
         try:
             from livekit import rtc
 
@@ -296,13 +340,44 @@ class CallRecorder:
         except Exception as exc:
             logger.warning("AudioStream failed for %s: %s", identity, exc)
             return
+        self._streams.add(stream)
         try:
             async for event in stream:
                 if self._stopped:
                     break
                 self._append_frame(identity, getattr(event, "frame", event))
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             logger.warning("audio pump ended for %s: %s", identity, exc)
+        finally:
+            # Never leave the stream to the loop shutdown: see close_audio_stream.
+            self._streams.discard(stream)
+            await close_audio_stream(stream)
+
+    async def aclose(self) -> None:
+        """Stop capture and close every AudioStream and the RecorderIO. Idempotent.
+
+        Must run while the job's event loop is alive (flush, entrypoint exit,
+        shutdown callback). Captured PCM is kept for the upload.
+        """
+        self._stopped = True
+        if self._closed:
+            return
+        self._closed = True
+        if self._rio is not None:
+            try:
+                await self._rio.aclose()
+            except Exception as exc:
+                logger.warning("RecorderIO close failed: %r", exc)
+        for task in self._tasks:
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        # Streams whose pump never got to its finally (or never started).
+        for stream in list(self._streams):
+            self._streams.discard(stream)
+            await close_audio_stream(stream)
 
     def _wav_bytes(self, pcm: bytes, rate: int) -> bytes:
         buf = io.BytesIO()
@@ -392,22 +467,47 @@ class CallRecorder:
             struct.pack_into("<h", mixed, i * 2, sample)
         return self._wav_bytes(bytes(mixed), rate)
 
-    def _rio_mono_wav(self) -> Optional[bytes]:
-        if not self._rio_path or not self._rio_path.exists() or self._rio_path.stat().st_size <= 0:
-            return None
-        out = Path("/tmp") / f"{self.room_name}-mono.wav"
-        try:
-            import subprocess
+    async def _rio_mono_wav(self) -> Optional[bytes]:
+        """Downmix RecorderIO's stereo OGG to mono WAV with an async ffmpeg subprocess.
 
-            result = subprocess.run(
-                ["ffmpeg", "-y", "-i", str(self._rio_path), "-ac", "1", "-ar", "48000", str(out)],
-                capture_output=True,
-                timeout=45,
+        Runs outside the event loop (no blocking subprocess.run); temp files are
+        removed afterwards.
+        """
+        path = self._rio_path
+        if not path or not path.exists() or path.stat().st_size <= 0:
+            return None
+        exe = shutil.which("ffmpeg")
+        if not exe:
+            logger.warning("ogg downmix skipped: ffmpeg is not installed")
+            return None
+        out = Path(tempfile.gettempdir()) / f"{self.room_name}-mono.wav"
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(path), "-ac", "1", "-ar", "48000", str(out),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
             )
-            if result.returncode == 0 and out.exists() and out.stat().st_size > 44:
-                return out.read_bytes()
+            try:
+                _, err = await asyncio.wait_for(proc.communicate(), timeout=FFMPEG_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                logger.warning("ogg downmix skipped: ffmpeg timed out after %.0fs", FFMPEG_TIMEOUT_SECONDS)
+                return None
+            if proc.returncode == 0 and out.exists() and out.stat().st_size > 44:
+                return await asyncio.to_thread(out.read_bytes)
+            tail = (err or b"").decode("utf-8", "replace").strip()[-200:]
+            logger.warning("ogg downmix failed (rc=%s): %s", proc.returncode, tail)
         except Exception as exc:
             logger.warning("ogg downmix skipped: %s", exc)
+        finally:
+            for tmp in (out, path):
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return None
 
     async def flush_and_upload(self, *, transcribe: bool = False) -> int:
@@ -427,8 +527,8 @@ class CallRecorder:
             self._flush_task = asyncio.ensure_future(self._flush_and_upload(transcribe))
         return await asyncio.shield(self._flush_task)
 
-    def _build_payloads(self) -> list[tuple[str, bytes, str]]:
-        """CPU/subprocess work (WAV encode, ffmpeg downmix, mix); run off the event loop."""
+    def _build_payloads(self, rio_mix: Optional[bytes] = None) -> list[tuple[str, bytes, str]]:
+        """CPU work (WAV encode, fallback mix); run off the event loop via to_thread."""
         by_kind: dict[str, tuple[bytes, int]] = {}
         for identity, pcm in self._pcm.items():
             if not pcm:
@@ -440,7 +540,7 @@ class CallRecorder:
         payloads: list[tuple[str, bytes, str]] = []
         for kind, (pcm, rate) in by_kind.items():
             payloads.append((kind, self._wav_bytes(pcm, rate), "audio/wav"))
-        mix = self._rio_mono_wav() or self._mix()
+        mix = rio_mix or self._mix()
         if mix:
             payloads.append(("mix", mix, "audio/wav"))
         return payloads
@@ -465,22 +565,14 @@ class CallRecorder:
     async def _flush_and_upload(self, transcribe: bool) -> int:
         if self._uploaded:
             return 0
-        self._stopped = True
         self.upload_errors = []
-        if self._rio is not None:
-            try:
-                await self._rio.aclose()
-            except Exception as exc:
-                logger.warning("RecorderIO close failed: %r", exc)
-        for task in self._tasks:
-            task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+        await self.aclose()
         if transcribe:
             await self._transcribe_captured()
         if not worker_configured():
             return 0
-        payloads = await asyncio.to_thread(self._build_payloads)
+        rio_mix = await self._rio_mono_wav()
+        payloads = await asyncio.to_thread(self._build_payloads, rio_mix)
         if not payloads:
             logger.info("no call audio captured — nothing to upload")
             return 0

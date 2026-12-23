@@ -17,6 +17,7 @@ from workers import fetch
 from neocortex.scout.enrichment.types import (
     ProviderRotateError,
     enrich_person,
+    error_detail,
     is_rotate_status,
     normalize_email,
 )
@@ -81,7 +82,10 @@ class HunterProvider:
         res = await fetch(url, method="GET")
         if not (200 <= res.status < 300):
             if is_rotate_status(res.status):
-                raise ProviderRotateError(f"Hunter search HTTP {res.status}", res.status)
+                raise ProviderRotateError(
+                    f"Hunter search HTTP {res.status}{await error_detail(res, api_key)}",
+                    res.status,
+                )
             raise RuntimeError(f"Hunter search failed: {res.status}")
 
         data = await res.json()

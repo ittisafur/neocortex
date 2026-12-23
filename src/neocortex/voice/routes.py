@@ -26,6 +26,7 @@ from neocortex.db.d1 import D1
 from neocortex.db.repos.appointments import AppointmentsRepo
 from neocortex.db.repos.call_logs import CallLogsRepo
 from neocortex.db.repos.call_tasks import CallTasksRepo
+from neocortex.scout.compliance import CallBlockedError, can_ai_call
 from neocortex.db.repos.error_logs import ErrorLogsRepo
 from neocortex.db.repos.inbound_texts import InboundTextsRepo
 from neocortex.db.repos.latency_metrics import LatencyMetricsRepo
@@ -963,8 +964,19 @@ async def _handle_create_call_task(request: Any, env: Any, db: D1) -> Response:
     if not profile:
         return _fail("unknown company profile")
 
+    consent_ref = str(body.get("consent_ref") or "").strip()
+    decision = await can_ai_call(
+        db,
+        phone=phone_parsed["phone"],
+        business_id=str(body.get("business_id") or ""),
+        consent_ref=consent_ref,
+    )
+    if not decision.allowed:
+        return _fail(f"Call blocked ({decision.market}): {decision.reason}", 403)
+
     task = await CallTasksRepo(db).create(
         phone=phone_parsed["phone"],
+        consent_ref=consent_ref,
         lead_name=str(body.get("lead_name") or ""),
         company_name=str(body.get("company_name") or ""),
         company_profile_id=profile["id"],
@@ -1003,6 +1015,9 @@ async def _handle_create_call_task(request: Any, env: Any, db: D1) -> Response:
                 {"id": task["id"], "task": updated or task, "dispatch": dispatched},
                 201,
             )
+        except CallBlockedError as err:
+            await CallTasksRepo(db).update(task["id"], status="failed", error=str(err))
+            return _fail(str(err), 403)
         except Exception as err:
             msg = str(err)
             await CallTasksRepo(db).update(task["id"], status="failed", error=msg)
@@ -1034,6 +1049,9 @@ async def _handle_dial_call_task(env: Any, db: D1, task_id: str) -> Response:
             task["id"], status="dialing", room=dispatched["room"]
         )
         return _json({"task": updated or task, "dispatch": dispatched})
+    except CallBlockedError as err:
+        await CallTasksRepo(db).update(task["id"], status="failed", error=str(err))
+        return _fail(str(err), 403)
     except Exception as err:
         msg = str(err)
         await CallTasksRepo(db).update(task["id"], status="failed", error=msg)
@@ -1071,6 +1089,8 @@ async def _handle_dispatch_call(request: Any, env: Any) -> Response:
                 env, {**body, "phone": parsed["phone"], "attempt": body.get("attempt") or 1}
             )
         )
+    except CallBlockedError as err:
+        return _fail(str(err), 403)
     except Exception as err:
         msg = str(err)
         if "company profile" in msg or "company_profile_id" in msg:

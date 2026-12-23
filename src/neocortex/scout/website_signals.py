@@ -19,6 +19,7 @@ as `[]` here too.
 from __future__ import annotations
 
 import re
+from urllib.parse import unquote
 
 _SCRIPT_RE = re.compile(r"<script[\s\S]*?</script>", re.IGNORECASE)
 _STYLE_RE = re.compile(r"<style[\s\S]*?</style>", re.IGNORECASE)
@@ -58,6 +59,27 @@ _SOCIAL_RE = re.compile(
 _TEL_HREF_RE = re.compile(r"""href=["']tel:""", re.IGNORECASE)
 _CALL_CTA_RE = re.compile(r"call us|call now", re.IGNORECASE)
 _MAILTO_HREF_RE = re.compile(r"""href=["']mailto:""", re.IGNORECASE)
+_MAILTO_ADDR_RE = re.compile(r"""href=["']mailto:([^"'?>\s]+)""", re.IGNORECASE)
+_TEL_ADDR_RE = re.compile(r"""href=["']tel:([^"'?>]+)""", re.IGNORECASE)
+_EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+# Only bracketed obfuscation ("name [at] site [dot] com") is reversed; bare
+# "at"/"dot" words are far too common in prose to rewrite safely.
+_OBF_AT_RE = re.compile(r"\s*[\[\(\{]\s*at\s*[\]\)\}]\s*", re.IGNORECASE)
+_OBF_DOT_RE = re.compile(r"\s*[\[\(\{]\s*dot\s*[\]\)\}]\s*", re.IGNORECASE)
+_JUNK_EMAIL_DOMAINS = (
+    "sentry.io",
+    "sentry-next.wixpress.com",
+    "wixpress.com",
+    "example.com",
+    "example.org",
+    "domain.com",
+    "yourdomain.com",
+    "email.com",
+)
+_NON_TLDS = frozenset(
+    {"png", "jpg", "jpeg", "gif", "svg", "webp", "css", "js", "woff", "woff2", "ico"}
+)
+_MAX_CONTACT_HITS = 20
 _GOOGLE_PROFILE_RE = re.compile(
     r"google\.com/maps|maps\.app\.goo\.gl|g\.page/", re.IGNORECASE
 )
@@ -77,6 +99,55 @@ def _strip_tags(html: str) -> str:
     matched against the un-stripped raw HTML, since stripping removes the
     whole `<script src="...">` element."""
     return _STYLE_RE.sub(" ", _SCRIPT_RE.sub(" ", html))
+
+
+def _clean_email(raw: str) -> str:
+    """Lower-case a candidate address and reject obvious non-mailboxes
+    (asset filenames like `logo@2x.png`, tracking/placeholder domains)."""
+    email = unquote(raw or "").strip().strip(".,;:<>()[]\"'").lower()
+    if not _EMAIL_RE.fullmatch(email):
+        return ""
+    local, _, domain = email.rpartition("@")
+    if not local or domain.rsplit(".", 1)[-1] in _NON_TLDS:
+        return ""
+    if any(domain == d or domain.endswith("." + d) for d in _JUNK_EMAIL_DOMAINS):
+        return ""
+    return email
+
+
+def _clean_phone(raw: str) -> str:
+    phone = unquote(raw or "").strip()
+    digits = re.sub(r"\D", "", phone)
+    if not 7 <= len(digits) <= 15:
+        return ""
+    return ("+" if phone.startswith("+") else "") + digits
+
+
+def extract_contact_hits(page_html: str, path: str) -> list[dict]:
+    """Real contact points on one page: `mailto:` / `tel:` hrefs plus emails
+    written in visible text (including `name [at] site [dot] com`). Each hit
+    is `{kind: "email"|"phone", value, source_path}`."""
+    hits: list[dict] = []
+    for match in _MAILTO_ADDR_RE.finditer(page_html):
+        # `mailto:a@x.com,b@x.com` is legal; take each address.
+        for part in unquote(match.group(1)).split(","):
+            email = _clean_email(part)
+            if email:
+                hits.append({"kind": "email", "value": email, "source_path": path})
+    for match in _TEL_ADDR_RE.finditer(page_html):
+        phone = _clean_phone(match.group(1))
+        if phone:
+            hits.append({"kind": "phone", "value": phone, "source_path": path})
+
+    visible = _TAG_RE.sub(" ", _strip_tags(page_html))
+    # Collapse first: the obfuscation patterns are quadratic on long blank runs.
+    visible = " ".join(visible.split())
+    visible = _OBF_DOT_RE.sub(".", _OBF_AT_RE.sub("@", visible))
+    for match in _EMAIL_RE.finditer(visible):
+        email = _clean_email(match.group(0))
+        if email:
+            hits.append({"kind": "email", "value": email, "source_path": path})
+    return hits
 
 
 def extract_signals(pages: list[dict]) -> dict:
@@ -100,6 +171,8 @@ def extract_signals(pages: list[dict]) -> dict:
     has_email_cta = False
     has_google_profile = False
     has_viewport_meta = False
+    contact_hits: list[dict] = []
+    seen_hits: set[tuple[str, str]] = set()
 
     for page in pages:
         raw = page.get("html") or ""
@@ -161,6 +234,12 @@ def extract_signals(pages: list[dict]) -> dict:
             has_email_cta = True
             evidence.append(f"mailto CTA on {path}")
 
+        for hit in extract_contact_hits(raw, path):
+            key = (hit["kind"], hit["value"])
+            if key not in seen_hits and len(contact_hits) < _MAX_CONTACT_HITS:
+                seen_hits.add(key)
+                contact_hits.append(hit)
+
         if _GOOGLE_PROFILE_RE.search(lower):
             has_google_profile = True
 
@@ -191,4 +270,5 @@ def extract_signals(pages: list[dict]) -> dict:
         "has_viewport_meta": has_viewport_meta,
         "technology": list(technology.keys()),
         "evidence": evidence[:40],
+        "contact_hits": contact_hits,
     }

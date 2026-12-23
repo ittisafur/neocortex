@@ -20,6 +20,8 @@ from typing import Any
 
 from neocortex.auth.roles import DEMO_CAMPAIGN_DAILY_LIMIT, is_demo, utc_day_start_iso
 from neocortex.db.d1 import D1
+from neocortex.db.repos.jobs import active_job_cutoff
+from neocortex.scout.lifecycle import QUALIFY_THRESHOLD
 
 
 def _safe_json_loads(raw: Any, default: Any) -> Any:
@@ -259,9 +261,10 @@ class CampaignsRepo:
             """
             SELECT COUNT(*) AS c FROM jobs
             WHERE entity_type = 'campaign' AND entity_id = ?
-              AND status IN ('queued', 'running')
+              AND status IN ('queued', 'running') AND created_at >= ?
             """,
             campaign_id,
+            active_job_cutoff(),
         )
         jobs_pending = int(jobs_pending_row["c"]) if jobs_pending_row else 0
 
@@ -278,10 +281,11 @@ class CampaignsRepo:
             """
             SELECT COUNT(*) AS c
             FROM campaign_leads cl
-            JOIN businesses b ON b.id = cl.business_id
-            WHERE cl.campaign_id = ? AND b.lifecycle_status = 'qualified'
+            JOIN lead_scores ls ON ls.business_id = cl.business_id
+            WHERE cl.campaign_id = ? AND ls.overall_score >= ?
             """,
             campaign_id,
+            QUALIFY_THRESHOLD,
         )
         qualified_leads = int(qualified_row["c"]) if qualified_row else 0
 

@@ -185,6 +185,43 @@ class Default(WorkerEntrypoint):
                 )
 
 
+async def _record_job(env, step, job_id: str, status: str, error: str = "") -> None:
+    """Persist a job's final status. Never raises: bookkeeping must not turn
+    a finished run into a failed one."""
+    if not job_id:
+        return
+    try:
+
+        @step.do("record-job-status")
+        async def record():
+            from neocortex.db.d1 import D1
+            from neocortex.db.repos.jobs import JobsRepo
+
+            await JobsRepo(D1(env.DB)).update_status(job_id, status, error=error)
+            return {"ok": True}
+
+        await record()
+    except Exception as exc:
+        log_error("job_status_write_failed", exc, job_id=job_id, status=status)
+
+
+async def _run_job(env, event, step, name: str, work):
+    """Run `work` as one durable step and record the job's outcome."""
+    job_id = event.payload.get("job_id") or ""
+
+    @step.do(name)
+    async def run_step():
+        return await work()
+
+    try:
+        result = await run_step()
+    except Exception as exc:
+        await _record_job(env, step, job_id, "failed", str(exc)[:500])
+        raise
+    await _record_job(env, step, job_id, "completed")
+    return result
+
+
 class SpikeWorkflow(WorkflowEntrypoint):
     async def run(self, event, step):
         @step.do("ping")
@@ -216,20 +253,24 @@ class KnowledgeIndexWorkflow(WorkflowEntrypoint):
     async def run(self, event, step):
         document_id = event.payload["document_id"]
 
-        @step.do("process-document")
-        async def process():
+        async def work():
             from neocortex.knowledge.ingestion import process_document
 
             await process_document(self.env, document_id)
             return {"ok": True, "document_id": document_id}
 
-        return await process()
+        return await _run_job(self.env, event, step, "process-document", work)
 
 
 class DiscoveryWorkflow(WorkflowEntrypoint):
+    """The whole lead pipeline: find businesses in one step, then research,
+    score and enrich each in its own step (so a long campaign neither hits the
+    step timeout nor repeats the paid search), then write the outreach notes
+    for every lead that qualified."""
+
     async def run(self, event, step):
         campaign_id = event.payload["campaign_id"]
-        job_id = event.payload["job_id"]
+        job_id = event.payload.get("job_id") or ""
         max_results = event.payload.get("max_results", 0)
 
         @step.do("run-discovery")
@@ -237,10 +278,66 @@ class DiscoveryWorkflow(WorkflowEntrypoint):
             from neocortex.scout.discovery import run_campaign_discovery
 
             return await run_campaign_discovery(
-                self.env, campaign_id, job_id, max_results
+                self.env, campaign_id, job_id, max_results, research=False
             )
 
-        return await run_discovery()
+        try:
+            result = await run_discovery()
+        except Exception as exc:
+            await _record_job(self.env, step, job_id, "failed", str(exc)[:500])
+            raise
+
+        research_failed = 0
+        dossiers = 0
+        for business_id in result.get("research_targets") or []:
+            try:
+                lead = await self._research_step(step, business_id)()
+            except Exception as exc:
+                research_failed += 1
+                log_error("lead_research_failed", exc, business_id=business_id)
+                continue
+            if not lead["qualified"]:
+                continue
+            try:
+                await self._dossier_step(step, business_id, campaign_id)()
+                dossiers += 1
+            except Exception as exc:
+                log_error("lead_dossier_failed", exc, business_id=business_id)
+
+        await _record_job(self.env, step, job_id, "completed")
+        return {**result, "research_failed": research_failed, "dossiers": dossiers}
+
+    def _research_step(self, step, business_id):
+        @step.do(
+            f"research-{business_id}",
+            config={"retries": {"limit": 1, "delay": "10 seconds"}},
+        )
+        async def research():
+            from neocortex.db.d1 import D1
+            from neocortex.db.repos.businesses import BusinessesRepo
+            from neocortex.scout.research import run_business_research
+
+            await run_business_research(self.env, business_id)
+            business = await BusinessesRepo(D1(self.env.DB)).get(business_id) or {}
+            return {
+                "business_id": business_id,
+                "qualified": business.get("lifecycle_status") == "qualified",
+            }
+
+        return research
+
+    def _dossier_step(self, step, business_id, campaign_id):
+        @step.do(
+            f"dossier-{business_id}",
+            config={"retries": {"limit": 1, "delay": "10 seconds"}},
+        )
+        async def dossier():
+            from neocortex.scout.dossier import run_generate_dossier
+
+            await run_generate_dossier(self.env, business_id, campaign_id)
+            return {"business_id": business_id}
+
+        return dossier
 
 
 class ResearchWorkflow(WorkflowEntrypoint):
@@ -248,13 +345,12 @@ class ResearchWorkflow(WorkflowEntrypoint):
         business_id = event.payload["business_id"]
         force = event.payload.get("force", False)
 
-        @step.do("run-research")
-        async def run_research():
+        async def work():
             from neocortex.scout.research import run_business_research
 
             return await run_business_research(self.env, business_id, force)
 
-        return await run_research()
+        return await _run_job(self.env, event, step, "run-research", work)
 
 
 class AnalyzeWorkflow(WorkflowEntrypoint):
@@ -262,13 +358,12 @@ class AnalyzeWorkflow(WorkflowEntrypoint):
         business_id = event.payload["business_id"]
         force = event.payload.get("force", False)
 
-        @step.do("run-analyze")
-        async def run_analyze():
+        async def work():
             from neocortex.scout.analysis import run_business_analysis
 
             return await run_business_analysis(self.env, business_id, force)
 
-        return await run_analyze()
+        return await _run_job(self.env, event, step, "run-analyze", work)
 
 
 class EnrichWorkflow(WorkflowEntrypoint):
@@ -276,13 +371,12 @@ class EnrichWorkflow(WorkflowEntrypoint):
         business_id = event.payload["business_id"]
         force = event.payload.get("force", False)
 
-        @step.do("run-enrich")
-        async def run_enrich():
+        async def work():
             from neocortex.scout.enrichment_service import run_business_enrichment
 
             return await run_business_enrichment(self.env, business_id, force)
 
-        return await run_enrich()
+        return await _run_job(self.env, event, step, "run-enrich", work)
 
 
 class DossierWorkflow(WorkflowEntrypoint):
@@ -291,12 +385,11 @@ class DossierWorkflow(WorkflowEntrypoint):
         force = event.payload.get("force", False)
         campaign_id = event.payload.get("campaign_id", "")
 
-        @step.do("run-dossier")
-        async def run_dossier():
+        async def work():
             from neocortex.scout.dossier import run_generate_dossier
 
             return await run_generate_dossier(
                 self.env, business_id, campaign_id=campaign_id, force=force
             )
 
-        return await run_dossier()
+        return await _run_job(self.env, event, step, "run-dossier", work)

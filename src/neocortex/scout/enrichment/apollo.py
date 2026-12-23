@@ -11,15 +11,27 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import urlencode
 
 from workers import fetch
 
 from neocortex.scout.enrichment.types import (
     ProviderRotateError,
     enrich_person,
+    error_detail,
     is_rotate_status,
     normalize_email,
 )
+
+
+def build_apollo_search_url(domain: str, titles: list[str]) -> str:
+    """Apollo reads search filters from the query string. The domain filter is
+    `q_organization_domains_list[]`; an unknown name would be ignored and
+    return people from unrelated companies."""
+    params = [("q_organization_domains_list[]", domain)]
+    params += [("person_titles[]", str(t)) for t in titles[:10]]
+    params.append(("per_page", "5"))
+    return f"https://api.apollo.io/api/v1/mixed_people/api_search?{urlencode(params)}"
 
 
 class ApolloProvider:
@@ -38,26 +50,22 @@ class ApolloProvider:
         if not api_key or not domain:
             return []
 
-        body = {
-            "q_organization_domains": domain,
-            "person_titles": list(input.get("titles") or [])[:10],
-            "per_page": 5,
-        }
-
         res = await fetch(
-            "https://api.apollo.io/api/v1/mixed_people/api_search",
+            build_apollo_search_url(domain, list(input.get("titles") or [])),
             method="POST",
             headers={
                 "Content-Type": "application/json",
                 "Cache-Control": "no-cache",
                 "X-Api-Key": api_key,
             },
-            body=json.dumps(body),
         )
 
         if not (200 <= res.status < 300):
             if is_rotate_status(res.status):
-                raise ProviderRotateError(f"Apollo search HTTP {res.status}", res.status)
+                raise ProviderRotateError(
+                    f"Apollo search HTTP {res.status}{await error_detail(res, api_key)}",
+                    res.status,
+                )
             raise RuntimeError(f"Apollo search failed: {res.status}")
 
         data = await res.json()

@@ -10,10 +10,19 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from neocortex.db.d1 import D1
+
+
+# An active row older than this is treated as dead, so a run that never
+# reported back cannot block its campaign forever.
+ACTIVE_JOB_MAX_AGE = timedelta(hours=2)
+
+
+def active_job_cutoff() -> str:
+    return (datetime.now(timezone.utc) - ACTIVE_JOB_MAX_AGE).isoformat()
 
 
 class JobsRepo:
@@ -72,6 +81,38 @@ class JobsRepo:
         payload_json = row.pop("payload_json", "{}")
         row["payload"] = json.loads(payload_json) if payload_json else {}
         return row
+
+    async def find_active(
+        self, *, type: str, entity_type: str, entity_id: str
+    ) -> dict[str, Any] | None:
+        """Newest queued/running job for an entity, ignoring dead rows."""
+        row = await self._db.first(
+            """
+            SELECT id FROM jobs
+            WHERE entity_type = ? AND entity_id = ? AND type = ?
+              AND status IN ('queued', 'running') AND created_at >= ?
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            entity_type,
+            entity_id,
+            type,
+            active_job_cutoff(),
+        )
+        return await self.get(row["id"]) if row else None
+
+    async def start_workflow(self, job_id: str, binding: Any, params: dict) -> None:
+        """Start `binding`'s Workflow for this job. `job_id` is passed along so
+        the Workflow records its own final status. `running` is written first:
+        a fast Workflow may finish before `create()` returns here."""
+        await self.update_status(job_id, "running")
+        try:
+            instance = await binding.create({"params": {**params, "job_id": job_id}})
+        except Exception as exc:
+            await self.update_status(
+                job_id, "failed", error=f"Could not start workflow: {exc}"[:500]
+            )
+            raise
+        await self.set_workflow_instance(job_id, str(getattr(instance, "id", instance)))
 
     async def set_workflow_instance(self, job_id: str, workflow_instance_id: str) -> None:
         now = datetime.now(timezone.utc).isoformat()

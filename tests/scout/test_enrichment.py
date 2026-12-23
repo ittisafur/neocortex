@@ -122,3 +122,20 @@ def test_myaddr_throws_on_disallowed() -> None:
         map_myaddr_response("disallowed")
     with pytest.raises(ProviderRotateError):
         map_myaddr_response("need_email")
+
+
+@pytest.mark.asyncio
+async def test_website_local_uses_contact_hits() -> None:
+    provider = WebsiteLocalProvider()
+    people = await provider.find_people(
+        {
+            "domain": "abc.com",
+            "company_name": "ABC",
+            "titles": [],
+            "contact_hits": [
+                {"kind": "email", "value": "Owner@ABC.com", "source_path": "/"},
+                {"kind": "phone", "value": "+15125550100", "source_path": "/"},
+            ],
+        }
+    )
+    assert [p["email"] for p in people] == ["owner@abc.com"]

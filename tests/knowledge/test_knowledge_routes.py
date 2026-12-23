@@ -805,7 +805,7 @@ async def test_upload_document_happy_path_returns_201_with_job_id():
     assert job_row["entity_id"] == doc["id"]
     assert job_row["status"] == "running"
     assert job_row["workflow_instance_id"] == "wf-knowledge-1"
-    assert workflow.create_calls == [{"params": {"document_id": doc["id"]}}]
+    assert workflow.create_calls == [{"params": {"document_id": doc["id"], "job_id": payload["job_id"]}}]
 
 
 @pytest.mark.asyncio
@@ -961,7 +961,7 @@ async def test_patch_document_replaces_content_and_reindexes():
     assert doc["r2_key"] == new_key
     assert env.KNOWLEDGE.objects[new_key] == new_bytes
     assert payload["job_id"] in db.jobs
-    assert workflow.create_calls[-1] == {"params": {"document_id": "doc_1"}}
+    assert workflow.create_calls[-1] == {"params": {"document_id": "doc_1", "job_id": payload["job_id"]}}
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Link } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -10,14 +10,79 @@ import { errMessage } from "@/features/voice/err";
 import { PageHeader } from "@/features/knowledge/PageHeader";
 import { ProfileSelect } from "@/features/knowledge/ProfileSelect";
 import { api } from "@/lib/api";
-import type { Icp } from "@/lib/types";
+import type { Campaign, Icp, Job } from "@/lib/types";
 
 type IcpRow = Icp & {
   icp?: {
     target_industries?: string[];
     geographies?: unknown[];
+    discovery_hints?: { industries?: string[] };
   };
 };
+
+/** Starts a lead campaign from an approved ICP: one industry per campaign. */
+function FindLeads({ icp, industries }: { icp: IcpRow; industries: string[] }) {
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const [industry, setIndustry] = useState(industries[0] ?? "");
+
+  const create = useMutation({
+    mutationFn: async () => {
+      const { campaign } = await api.post<{ ok: boolean; campaign: Campaign }>(
+        "/api/campaigns/from-icp",
+        { icp_id: icp.id, ...(industry ? { industry } : {}) },
+      );
+      // The campaign exists from here on, so a failed start is shown on its
+      // page (with the button to retry) instead of inviting a duplicate here.
+      try {
+        const { job } = await api.post<{ ok: boolean; job: Job }>(
+          `/api/campaigns/${campaign.id}/discover`,
+          {},
+        );
+        return { campaign, state: { job } };
+      } catch (err) {
+        return { campaign, state: { error: errMessage(err) } };
+      }
+    },
+    onSuccess: ({ campaign, state }) => {
+      void qc.invalidateQueries({ queryKey: ["campaigns"] });
+      navigate(`/leads/campaigns/${campaign.id}`, { state });
+    },
+  });
+
+  return (
+    <div className="flex flex-col items-end gap-1.5">
+      <div className="flex flex-wrap items-center gap-2">
+        {industries.length > 1 ? (
+          <select
+            aria-label="Industry to search"
+            value={industry}
+            onChange={(e) => setIndustry(e.target.value)}
+            className="h-8 max-w-56 border border-line bg-panel px-2 text-sm text-ink outline-none focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20"
+          >
+            {industries.map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+          </select>
+        ) : null}
+        <Button
+          type="button"
+          size="sm"
+          variant="accent"
+          disabled={create.isPending}
+          onClick={() => create.mutate()}
+        >
+          {create.isPending ? "Starting…" : "Find leads"}
+        </Button>
+      </div>
+      {create.isError ? (
+        <p className="text-sm text-danger">{errMessage(create.error)}</p>
+      ) : null}
+    </div>
+  );
+}
 
 export function IcpsPage() {
   const qc = useQueryClient();
@@ -168,9 +233,15 @@ export function IcpsPage() {
                             : "Approve"}
                         </Button>
                       ) : (
-                        <Button type="button" size="sm" variant="outline" asChild>
-                          <Link to="/leads/campaigns">Use in campaigns</Link>
-                        </Button>
+                        <FindLeads
+                          icp={icp}
+                          industries={[
+                            ...new Set([
+                              ...(icp.icp?.discovery_hints?.industries ?? []),
+                              ...(industries ?? []),
+                            ]),
+                          ]}
+                        />
                       )}
                     </div>
                   </div>

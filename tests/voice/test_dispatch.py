@@ -116,6 +116,7 @@ async def test_dispatch_outbound_call_creates_room_and_dispatch():
                 "company_profile_id": profile["id"],
                 "lead_name": "Alex",
                 "attempt": 2,
+                "consent_ref": "test fixture",
             },
         )
 
@@ -181,3 +182,31 @@ async def test_create_room_falls_back_without_egress_on_failure():
     assert len(attempts) == 2
     assert "egress" in attempts[0]
     assert "egress" not in attempts[1]
+
+
+@pytest.mark.asyncio
+async def test_dispatch_blocks_unconsented_and_suppressed_numbers():
+    from neocortex.db.repos.suppressions import SuppressionsRepo
+    from neocortex.scout.compliance import CallBlockedError
+
+    env = _Env()
+    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
+    fetch = AsyncMock(return_value=_FetchResponse(200, {}))
+    with patch.object(dispatch_mod, "fetch", fetch):
+        # No business context and no consent: refused before any LiveKit call.
+        with pytest.raises(CallBlockedError, match="main line"):
+            await dispatch_mod.dispatch_outbound_call(
+                env, {"phone": "+15551234567", "company_profile_id": profile["id"]}
+            )
+        # A suppression beats even documented consent.
+        await SuppressionsRepo(D1(env.DB)).add("phone", "+15551234567", reason="DNC")
+        with pytest.raises(CallBlockedError, match="suppression list"):
+            await dispatch_mod.dispatch_outbound_call(
+                env,
+                {
+                    "phone": "+15551234567",
+                    "company_profile_id": profile["id"],
+                    "consent_ref": "form",
+                },
+            )
+    fetch.assert_not_called()

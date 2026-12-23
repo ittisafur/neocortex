@@ -423,13 +423,6 @@ async def _handle_discover_campaign(request: Any, env: Any, campaign_id: str) ->
     """`POST /api/campaigns/{id}/discover` — port of the TS route's
     find-active-job-or-create-new-job-and-kick-off-discovery flow, minus
     Queues (see module docstring).
-
-    The "already running?" check queries the generic `jobs` table
-    directly via a raw `D1(env.DB).all(...)`-equivalent (`.first`, since
-    we only need to know if ANY matching row exists) rather than adding a
-    new `JobsRepo` method — this is the one call site in the whole repo
-    that needs this exact filter shape, so a trivial inline query is less
-    churn than growing `JobsRepo`'s surface for a single caller.
     """
     user_id, unrestricted = await viewer_scope(request, env)
     campaigns = CampaignsRepo(D1(env.DB))
@@ -458,18 +451,11 @@ async def _handle_discover_campaign(request: Any, env: Any, campaign_id: str) ->
         max_results = 0  # "use campaign's own filters.max_results" downstream
 
     db = D1(env.DB)
-    active_job = await db.first(
-        """
-        SELECT * FROM jobs
-        WHERE entity_type = 'campaign' AND entity_id = ? AND type = 'discover_campaign'
-          AND status IN ('queued', 'running')
-        ORDER BY created_at DESC LIMIT 1
-        """,
-        campaign_id,
+    jobs = JobsRepo(db)
+    active_job = await jobs.find_active(
+        type="discover_campaign", entity_type="campaign", entity_id=campaign_id
     )
     if active_job is not None:
-        payload_json = active_job.pop("payload_json", "{}")
-        active_job["payload"] = json.loads(payload_json) if payload_json else {}
         return _json_response(
             {"ok": True, "job": active_job, "message": "discovery already in progress"},
             status=202,
@@ -478,7 +464,6 @@ async def _handle_discover_campaign(request: Any, env: Any, campaign_id: str) ->
     if not hasattr(env, "DISCOVERY_WORKFLOW"):
         return _json_response({"ok": False, "error": "DISCOVERY_WORKFLOW binding missing"}, status=503)
 
-    jobs = JobsRepo(db)
     job_id = await jobs.create(
         type="discover_campaign",
         entity_type="campaign",
@@ -486,17 +471,11 @@ async def _handle_discover_campaign(request: Any, env: Any, campaign_id: str) ->
         payload={"campaign_id": campaign_id, "max_results": max_results},
     )
 
-    # UNVERIFIED BINDING CALL SHAPE: same category as `KNOWLEDGE_INDEX_WORKFLOW
-    # .create({"params": {...}})` in `neocortex.knowledge.routes` — no
-    # independent in-repo confirmation of this exact `.create()` params
-    # shape beyond that one call site. Flagged for live-deploy
-    # verification.
-    instance = await env.DISCOVERY_WORKFLOW.create(
-        {"params": {"campaign_id": campaign_id, "job_id": job_id, "max_results": max_results}}
+    await jobs.start_workflow(
+        job_id,
+        env.DISCOVERY_WORKFLOW,
+        {"campaign_id": campaign_id, "max_results": max_results},
     )
-    instance_id = str(getattr(instance, "id", instance))
-    await jobs.set_workflow_instance(job_id, instance_id)
-    await jobs.update_status(job_id, "running")
 
     job = await jobs.get(job_id)
     return _json_response({"ok": True, "job": job}, status=202)
@@ -630,12 +609,9 @@ async def _handle_post_business_research(request: Any, env: Any, business_id: st
         payload={"business_id": business_id, "force": force},
     )
 
-    instance = await env.RESEARCH_WORKFLOW.create(
-        {"params": {"business_id": business_id, "force": force}}
+    await jobs.start_workflow(
+        job_id, env.RESEARCH_WORKFLOW, {"business_id": business_id, "force": force}
     )
-    instance_id = str(getattr(instance, "id", instance))
-    await jobs.set_workflow_instance(job_id, instance_id)
-    await jobs.update_status(job_id, "running")
 
     job = await jobs.get(job_id)
     return _json_response({"ok": True, "job": job}, status=202)
@@ -688,11 +664,7 @@ async def _start_business_workflow(
         payload=payload,
     )
 
-    binding = getattr(env, binding_attr)
-    instance = await binding.create({"params": dict(payload)})
-    instance_id = str(getattr(instance, "id", instance))
-    await jobs.set_workflow_instance(job_id, instance_id)
-    await jobs.update_status(job_id, "running")
+    await jobs.start_workflow(job_id, getattr(env, binding_attr), payload)
 
     job = await jobs.get(job_id)
     return _json_response({"ok": True, "job": job}, status=202)
@@ -890,6 +862,7 @@ async def _handle_post_business_handoff(
             messaging_angle=str(body.get("messaging_angle") or ""),
             pain_points=pain_points,
             qualification_questions=qualification_questions,
+            consent_ref=str(body.get("consent_ref") or ""),
         )
     except ValueError as exc:
         return _json_response({"ok": False, "error": str(exc)}, status=400)

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useLocation, useParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import {
   DetailGridSkeleton,
@@ -34,7 +34,9 @@ function errText(err: unknown, fallback: string): string {
 export function CampaignDetailPage() {
   const { id } = useParams<{ id: string }>();
   const qc = useQueryClient();
-  const [trackedJob, setTrackedJob] = useState<Job | null>(null);
+  // "Find leads" on an ICP starts the run before landing here.
+  const started = useLocation().state as { job?: Job; error?: string } | null;
+  const [trackedJob, setTrackedJob] = useState<Job | null>(started?.job ?? null);
 
   const campaignDetail = useQuery({
     queryKey: ["campaign", id],
@@ -47,7 +49,10 @@ export function CampaignDetailPage() {
       }>(`/api/campaigns/${id}`);
       return { campaign: detail.campaign, stats: detail.stats };
     },
+    refetchInterval: (query) =>
+      query.state.data?.stats?.jobs_pending ? 5000 : false,
   });
+  const running = Boolean(campaignDetail.data?.stats?.jobs_pending);
 
   const businesses = useQuery({
     queryKey: ["businesses", { campaignId: id }],
@@ -58,6 +63,7 @@ export function CampaignDetailPage() {
       );
       return list.items ?? [];
     },
+    refetchInterval: running ? 5000 : false,
   });
 
   const trackedStatus = trackedJob?.status;
@@ -117,7 +123,9 @@ export function CampaignDetailPage() {
       ? errText(discover.error, "Discover failed")
       : research.isError
         ? errText(research.error, "Research failed")
-        : null;
+        : discover.isIdle
+          ? (started?.error ?? null)
+          : null;
   const error = actionError ?? loadError;
 
   if (campaignDetail.isPending) {
@@ -153,10 +161,15 @@ export function CampaignDetailPage() {
           <>
             <Button
               type="button"
-              disabled={Boolean(busy)}
+              variant="accent"
+              disabled={Boolean(busy) || running}
               onClick={() => discover.mutate()}
             >
-              {busy === "discover" ? "Starting…" : "Run discovery"}
+              {busy === "discover"
+                ? "Starting…"
+                : running
+                  ? "Finding leads…"
+                  : "Find leads"}
             </Button>
             <Button
               type="button"
@@ -169,6 +182,11 @@ export function CampaignDetailPage() {
           </>
         }
       />
+
+      <p className="text-sm text-ink/60">
+        Find leads searches for businesses, reads their websites, scores them against
+        your ICP, collects contacts and writes outreach notes for the ones that qualify.
+      </p>
 
       {error ? <p className="text-sm text-danger">{error}</p> : null}
 
@@ -185,7 +203,7 @@ export function CampaignDetailPage() {
 
       {job ? (
         <div className="reveal reveal-delay-2">
-          <JobStatusBanner title="Latest discovery job" job={job} />
+          <JobStatusBanner title="Latest run" job={job} />
         </div>
       ) : null}
 
@@ -227,7 +245,7 @@ export function CampaignDetailPage() {
               {businessRows.length === 0 ? (
                 <TableRow>
                   <TableCell colSpan={4} className="py-6 text-ink/50">
-                    No businesses yet. Run discovery.
+                    No businesses yet. Click Find leads.
                   </TableCell>
                 </TableRow>
               ) : null}

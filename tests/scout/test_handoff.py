@@ -19,12 +19,14 @@ from neocortex.scout.routes import handle
 
 _ROOT = Path(__file__).resolve().parents[2]
 _VOICE_MIGRATION = _ROOT / "infra" / "migrations" / "0005_voice.sql"
+_COMPLIANCE_MIGRATION = _ROOT / "infra" / "migrations" / "0016_call_compliance.sql"
 
 
 def _conn_with_voice():
     """Scout migrations (0001–0004) plus Voice `call_tasks` (0005)."""
     conn = _new_sqlite_conn()
     conn.executescript(_VOICE_MIGRATION.read_text())
+    conn.executescript(_COMPLIANCE_MIGRATION.read_text())
     conn.commit()
     return conn
 
@@ -82,12 +84,16 @@ async def test_handoff_creates_call_task_from_contact_and_dossier():
         icp_snapshot={"qualification_questions": ["Decision maker?"]},
     )
 
-    result = await handoff_to_voice(env, business_id=biz["id"])
+    # The contact phone is not the business's main line, so it needs consent.
+    result = await handoff_to_voice(
+        env, business_id=biz["id"], consent_ref="inbound form 2026-12-01"
+    )
 
     assert result["ok"] is True
     task = result["call_task"]
     assert task["status"] == "queued"
     assert task["phone"] == "+15551212"
+    assert task["consent_ref"] == "inbound form 2026-12-01"
     assert task["lead_name"] == "Ada Owner"
     assert task["company_name"] == "Acme Plumbing"
     assert task["business_id"] == biz["id"]
@@ -229,3 +235,45 @@ async def test_post_handoff_route_400_no_phone():
     body = json.loads(response.body)
     assert body["ok"] is False
     assert "phone" in body["error"].lower()
+
+
+@pytest.mark.asyncio
+async def test_handoff_refuses_enriched_contact_phone_without_consent():
+    conn = _conn_with_voice()
+    env = _FakeEnv(conn)
+    db = D1(env.DB)
+    biz = await BusinessesRepo(db).create(
+        name="Acme", phone="(512) 555-0100", country="US"
+    )
+    await ContactsRepo(db).insert(biz["id"], full_name="Ada", phone="+15125559999")
+
+    result = await handoff_to_voice(env, business_id=biz["id"])
+
+    # Falls through to the business main line, not the contact's own number.
+    assert result["call_task"]["phone"] == "+15125550100"
+
+    no_main_line = await BusinessesRepo(db).create(name="Beta", phone="", country="US")
+    await ContactsRepo(db).insert(no_main_line["id"], full_name="Bo", phone="+15125558888")
+    with pytest.raises(ValueError, match="blocked by compliance gate"):
+        await handoff_to_voice(env, business_id=no_main_line["id"])
+    assert len(await CallTasksRepo(FakeD1(conn)).list()) == 1
+
+
+@pytest.mark.asyncio
+async def test_handoff_blocks_suppressed_and_eu_numbers():
+    from neocortex.db.repos.suppressions import SuppressionsRepo
+
+    conn = _conn_with_voice()
+    env = _FakeEnv(conn)
+    db = D1(env.DB)
+
+    us = await BusinessesRepo(db).create(name="US Co", phone="(512) 555-0100", country="US")
+    await SuppressionsRepo(db).add("phone", "+15125550100", reason="asked not to call")
+    with pytest.raises(ValueError, match="suppression list"):
+        await handoff_to_voice(env, business_id=us["id"], consent_ref="form")
+
+    de = await BusinessesRepo(db).create(name="DE GmbH", phone="030 1234567", country="DE")
+    with pytest.raises(ValueError, match="EU numbers need documented consent"):
+        await handoff_to_voice(env, business_id=de["id"])
+    ok = await handoff_to_voice(env, business_id=de["id"], consent_ref="opt-in 2026-11-30")
+    assert ok["call_task"]["phone"] == "+49301234567"

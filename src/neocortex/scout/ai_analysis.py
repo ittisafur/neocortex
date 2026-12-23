@@ -24,7 +24,10 @@ Each observation: statement, evidence, confidence (0-1 number).
 Each pain_point: category, title, description, evidence, confidence (0-1 number).
 Each opportunity: service_category (one of WEBSITE, LEAD_CAPTURE, BOOKING, AI_CHATBOT, AUTOMATION, MARKETING_AUTOMATION, CRM), title, description, evidence, confidence (0-1 number).
 Distinguish observed facts (with evidence) from inferences.
-Do not invent facts that are not supported by the supplied signals."""
+Do not invent facts that are not supported by the supplied signals.
+If the input has a "target_customer", also return icp_fit: {score (0-100 number), disqualified (boolean), reason (string, max 20 words)}.
+icp_fit judges ONLY whether this business is the kind of customer described: industry, location and size signals. Website quality does not affect it.
+Score 80-100 for a clear match, 50-79 for a plausible match, below 50 for a different kind of business. Set disqualified to true only when the supplied data shows that a listed disqualifier applies."""
 
 _SERVICE_CATEGORIES = frozenset(
     {
@@ -119,6 +122,22 @@ def _normalize_opportunity(item: Any) -> dict[str, Any] | None:
     }
 
 
+def _normalize_icp_fit(item: Any) -> dict[str, Any] | None:
+    if not isinstance(item, dict) or isinstance(item.get("score"), bool):
+        return None
+    try:
+        score = float(item["score"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if score != score:  # NaN
+        return None
+    return {
+        "score": max(0.0, min(100.0, score)),
+        "disqualified": item.get("disqualified") is True,
+        "reason": str(item.get("reason") or "").strip()[:200],
+    }
+
+
 def _validate_analysis(raw: Any) -> dict[str, Any] | None:
     shape = _normalize_analysis_shape(raw)
     summary = str(shape.get("summary") or "").strip()
@@ -144,6 +163,7 @@ def _validate_analysis(raw: Any) -> dict[str, Any] | None:
         "observations": observations,
         "pain_points": pain_points,
         "opportunities": opportunities,
+        "icp_fit": _normalize_icp_fit(raw.get("icp_fit")),
     }
 
 
@@ -160,46 +180,57 @@ def _try_parse(text: str) -> tuple[dict[str, Any] | None, str]:
 
 async def analyze_website(env: Any, payload: dict[str, Any]) -> dict[str, Any]:
     """Return an AiWebsiteAnalysis-shaped dict:
-    `{summary, observations, pain_points, opportunities}`.
+    `{summary, observations, pain_points, opportunities, icp_fit}`. `icp_fit`
+    is None unless `payload["target_customer"]` is given and was judged.
     """
-    user = json.dumps(
-        {
-            "task": "Produce sales-relevant website analysis as JSON",
-            "schema": {
-                "summary": "string",
-                "observations": [
-                    {"statement": "string", "evidence": "string", "confidence": 0.0}
-                ],
-                "pain_points": [
-                    {
-                        "category": "string",
-                        "title": "string",
-                        "description": "string",
-                        "evidence": "string",
-                        "confidence": 0.0,
-                    }
-                ],
-                "opportunities": [
-                    {
-                        "service_category": (
-                            "WEBSITE|LEAD_CAPTURE|BOOKING|AI_CHATBOT|"
-                            "AUTOMATION|MARKETING_AUTOMATION|CRM"
-                        ),
-                        "title": "string",
-                        "description": "string",
-                        "evidence": "string",
-                        "confidence": 0.0,
-                    }
-                ],
-            },
-            "business": payload.get("business_name") or payload.get("businessName") or "",
-            "industry": payload.get("industry") or "",
-            "website_signals": payload.get("signals") or {},
-            "deterministic_scores": payload.get("scores") or {},
-            "evidence": (payload.get("evidence") or [])[:20],
+    target = payload.get("target_customer") or None
+    request: dict[str, Any] = {
+        "task": "Produce sales-relevant website analysis as JSON",
+        "schema": {
+            "summary": "string",
+            "observations": [
+                {"statement": "string", "evidence": "string", "confidence": 0.0}
+            ],
+            "pain_points": [
+                {
+                    "category": "string",
+                    "title": "string",
+                    "description": "string",
+                    "evidence": "string",
+                    "confidence": 0.0,
+                }
+            ],
+            "opportunities": [
+                {
+                    "service_category": (
+                        "WEBSITE|LEAD_CAPTURE|BOOKING|AI_CHATBOT|"
+                        "AUTOMATION|MARKETING_AUTOMATION|CRM"
+                    ),
+                    "title": "string",
+                    "description": "string",
+                    "evidence": "string",
+                    "confidence": 0.0,
+                }
+            ],
         },
-        indent=2,
-    )
+        "business": payload.get("business_name") or payload.get("businessName") or "",
+        "industry": payload.get("industry") or "",
+        "website_signals": payload.get("signals") or {},
+        "deterministic_scores": payload.get("scores") or {},
+        "evidence": (payload.get("evidence") or [])[:20],
+    }
+    if target:
+        request["schema"]["icp_fit"] = {
+            "score": 0,
+            "disqualified": False,
+            "reason": "string",
+        }
+        # A lead's stored industry is just the campaign's search term; showing
+        # it here would make every search result look like a match.
+        del request["industry"]
+        request["target_customer"] = target
+        request["business_profile"] = payload.get("business_profile") or {}
+    user = json.dumps(request, indent=2)
 
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -223,7 +254,8 @@ async def analyze_website(env: Any, payload: dict[str, Any]) -> dict[str, Any]:
 
     repair_user = (
         f"Your previous output failed schema validation ({err}).\n"
-        "Return ONLY valid JSON with keys summary, observations, pain_points, opportunities.\n\n"
+        "Return ONLY valid JSON with keys summary, observations, pain_points, opportunities"
+        f"{', icp_fit' if target else ''}.\n\n"
         f"Previous output:\n{first[:3500]}\n\nOriginal task data:\n{user}"
     )
     try:

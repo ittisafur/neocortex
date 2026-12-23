@@ -433,3 +433,33 @@ async def test_redial_requires_company_profile_id():
     )
     assert resp.status == 400
     assert "company_profile_id" in _body(resp)["detail"]
+
+
+@pytest.mark.asyncio
+async def test_calls_removal_request_suppresses_number():
+    from neocortex.db.repos.suppressions import SuppressionsRepo
+
+    env = FakeEnv()
+
+    async def post(outcome: str, reason: str, room: str):
+        return await handle(
+            FakeRequest(
+                body={
+                    "phone_number": "+15551234567",
+                    "outcome": outcome,
+                    "reason": reason,
+                    "room": room,
+                }
+            ),
+            env,
+            "/internal/calls",
+            "POST",
+        )
+
+    # Plain "not interested" is not a do-not-call request.
+    assert (await post("not_interested", "price too high", "call-1-1")).status == 200
+    repo = SuppressionsRepo(D1(env.DB))
+    assert not await repo.is_suppressed("phone", "+15551234567")
+
+    assert (await post("not_interested", "requested removal", "call-1-2")).status == 200
+    assert await repo.is_suppressed("phone", "+15551234567")

@@ -239,14 +239,15 @@ async def test_get_job_happy_path_refreshes_live_status():
     assert response.status == 200
     body = json.loads(response.body)
     assert body["ok"] is True
-    assert body["id"] == job_id
-    assert body["type"] == "spike"
-    assert body["status"] == "complete"
-    assert body["workflow_instance_id"] == workflow_instance_id
-    assert body["payload"] == {}
+    job = body["job"]  # the dashboard reads `res.job`
+    assert job["id"] == job_id
+    assert job["type"] == "spike"
+    assert job["status"] == "completed"
+    assert job["workflow_instance_id"] == workflow_instance_id
+    assert job["payload"] == {}
 
     # The DB row was persisted with the refreshed status too.
-    assert env.DB.rows[job_id]["status"] == "complete"
+    assert env.DB.rows[job_id]["status"] == "completed"
 
 
 @pytest.mark.asyncio
@@ -286,4 +287,4 @@ async def test_get_job_falls_back_to_db_status_when_live_call_raises():
     assert response.status == 200
     body = json.loads(response.body)
     assert body["ok"] is True
-    assert body["status"] == "running"
+    assert body["job"]["status"] == "running"

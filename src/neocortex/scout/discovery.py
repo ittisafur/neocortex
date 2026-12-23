@@ -32,9 +32,9 @@ architecture decisions already made for neocortex:
 On any exception (including "campaign not found"), this function lets it
 propagate — the Workflow step wrapper (`DiscoveryWorkflow`, reported
 separately for `src/entry.py`) does NOT catch it, so a raised exception
-here surfaces as the Workflow instance's own `errored` status, which
-`GET /api/jobs/{id}` already reflects via its live-status polling. Nothing
-in this module calls `JobsRepo.update_status` directly.
+here surfaces as the Workflow instance's own `errored` status and
+`src/entry.py` records the job as failed. Nothing in this module calls
+`JobsRepo.update_status` directly.
 """
 
 from __future__ import annotations
@@ -80,7 +80,12 @@ def _resolve_provider(env: Any) -> Any:
 
 
 async def run_campaign_discovery(
-    env: Any, campaign_id: str, job_id: str, max_results_override: int = 0
+    env: Any,
+    campaign_id: str,
+    job_id: str,
+    max_results_override: int = 0,
+    *,
+    research: bool = True,
 ) -> dict[str, Any]:
     """Port of `DiscoveryService.runCampaignDiscovery`, end to end.
 
@@ -91,7 +96,9 @@ async def run_campaign_discovery(
     as the TS's `campaign.filters.maxResults ?? 40`).
 
     Returns `{"discovered", "created", "linked_existing",
-    "skipped_duplicates_in_batch"}`.
+    "skipped_duplicates_in_batch"}`. With `research=False` the website
+    research is left to the caller and the ids to research (including unscored
+    leads from earlier runs) are added as `"research_targets"` (`DiscoveryWorkflow` runs one step per business).
     """
     db = D1(env.DB)
     campaigns = CampaignsRepo(db)
@@ -255,7 +262,10 @@ async def run_campaign_discovery(
         created += 1
         research_targets.append((business["id"], item.get("website_url") or ""))
 
-    await campaigns.update_status(campaign_id, "active")
+    # Only a draft becomes active: rewriting any other status (paused, or the
+    # imported `ACTIVE`) would switch autopilot's recurring paid searches on.
+    if campaign["status"] == "draft":
+        await campaigns.update_status(campaign_id, "active")
 
     # Direct in-process research call (no Queues in this repo) — best
     # effort per business, matching `enqueueResearchIfWebsite`'s
@@ -264,6 +274,20 @@ async def run_campaign_discovery(
     # but keeping this call site's dependency direction explicit/local
     # costs nothing and matches the "keep one discovery run self-contained"
     # framing of this function).
+    result: dict[str, Any] = {
+        "discovered": len(discovered),
+        "created": created,
+        "linked_existing": linked_existing,
+        "skipped_duplicates_in_batch": skipped_duplicates_in_batch,
+    }
+    if not research:
+        # Leads an earlier run left unscored are finished along with the new ones.
+        unfinished = await leads.list_unscored_with_website(campaign_id)
+        result["research_targets"] = list(
+            dict.fromkeys([bid for bid, url in research_targets if url] + unfinished)
+        )
+        return result
+
     from neocortex.scout.research import run_business_research
 
     for business_id, website_url in research_targets:
@@ -274,9 +298,4 @@ async def run_campaign_discovery(
         except Exception:  # noqa: BLE001 - best-effort, matches TS's console.warn-and-continue
             pass
 
-    return {
-        "discovered": len(discovered),
-        "created": created,
-        "linked_existing": linked_existing,
-        "skipped_duplicates_in_batch": skipped_duplicates_in_batch,
-    }
+    return result

@@ -79,6 +79,14 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
     }
     if name is not None:
         overrides["name"] = name.strip()
+    industry = body.get("industry")
+    if industry is not None:
+        if not isinstance(industry, str) or not 1 <= len(industry.strip()) <= 120:
+            return _json_response(
+                {"ok": False, "error": "industry must be a non-empty string (1-120 chars)"},
+                status=400,
+            )
+        overrides["industry"] = industry.strip()
 
     try:
         campaign = await create_campaign_from_icp(env, icp_id, **overrides)

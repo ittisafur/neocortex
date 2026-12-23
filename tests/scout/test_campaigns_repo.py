@@ -4,6 +4,8 @@ conftest.py`."""
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 
 from scout_fakes import FakeD1
@@ -95,7 +97,7 @@ async def test_get_stats_counts_real_joins_across_tables():
         name="X", industry="plumbing", geography={"country": "US"}, filters={}
     )
 
-    now = "2026-01-01T00:00:00+00:00"
+    now = datetime.now(timezone.utc).isoformat()
 
     # Two businesses attached to the campaign: one with a website, one without.
     db._conn.execute(
@@ -133,6 +135,19 @@ async def test_get_stats_counts_real_joins_across_tables():
         "VALUES ('job_2', 'discover_campaign', 'failed', 'campaign', ?, ?, ?)",
         (campaign["id"], now, now),
     )
+    # A run that never reported back must not count as pending forever.
+    old = "2026-01-01T00:00:00+00:00"
+    db._conn.execute(
+        "INSERT INTO jobs (id, type, status, entity_type, entity_id, created_at, updated_at) "
+        "VALUES ('job_dead', 'discover_campaign', 'running', 'campaign', ?, ?, ?)",
+        (campaign["id"], old, old),
+    )
+    # Qualified comes from the score, not the lifecycle enrichment moves on.
+    db._conn.execute(
+        "INSERT INTO lead_scores (id, business_id, overall_score, scored_at) "
+        "VALUES ('score_1', 'biz_1', 72, ?), ('score_2', 'biz_2', 59, ?)",
+        (now, now),
+    )
     db._conn.commit()
 
     stats = await repo.get_stats(campaign["id"])
@@ -143,7 +158,7 @@ async def test_get_stats_counts_real_joins_across_tables():
     assert stats["qualified_leads"] == 1
     assert stats["jobs_pending"] == 1
     assert stats["jobs_failed"] == 1
-    assert stats["analyzed"] == 0
+    assert stats["analyzed"] == 2
     assert stats["disqualified_leads"] == 0
     assert stats["contacts_found"] == 0
     assert stats["outreach_drafts"] == 0
