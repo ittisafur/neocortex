@@ -120,3 +120,19 @@ def test_contact_extraction_is_fast_on_long_blank_runs():
     hits = extract_contact_hits("<p>" + " " * 200_000 + "a [at] b [dot] com</p>", "/")
     assert time.perf_counter() - started < 1
     assert hits[0]["value"] == "a@b.com"
+
+
+def test_email_matching_is_fast_on_long_address_runs():
+    started = time.perf_counter()
+    extract_contact_hits("<p>" + "a" * 200_000 + "</p>", "/")
+    extract_contact_hits("<p>x@" + "a." * 100_000 + "</p>", "/")
+    assert time.perf_counter() - started < 1
+
+
+@pytest.mark.asyncio
+async def test_pdl_hidden_details_are_blank_not_a_crash(monkeypatch):
+    row = {"full_name": "ada owner", "work_email": True, "mobile_phone": True}
+    monkeypatch.setattr(pdl, "fetch", _Fetch(_Res({"data": [row]})))
+    [person] = await pdl.PdlProvider(_Env()).find_people(_INPUT)
+    assert person["full_name"] == "ada owner"
+    assert person["email"] == "" and person["phone"] == ""

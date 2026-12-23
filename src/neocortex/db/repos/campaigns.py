@@ -282,7 +282,10 @@ class CampaignsRepo:
             SELECT COUNT(*) AS c
             FROM campaign_leads cl
             JOIN lead_scores ls ON ls.business_id = cl.business_id
+            LEFT JOIN business_research r ON r.business_id = cl.business_id
             WHERE cl.campaign_id = ? AND ls.overall_score >= ?
+              -- a score from before the site became unreadable is not current
+              AND COALESCE(r.research_status, '') <> 'failed'
             """,
             campaign_id,
             QUALIFY_THRESHOLD,

@@ -15,7 +15,7 @@ import type { Campaign, Icp, Job } from "@/lib/types";
 type IcpRow = Icp & {
   icp?: {
     target_industries?: string[];
-    geographies?: unknown[];
+    geographies?: { country?: string; state?: string; city?: string }[];
     discovery_hints?: { industries?: string[] };
   };
 };
@@ -218,6 +218,13 @@ export function IcpsPage() {
                       <p className="mt-1 text-sm text-ink/60">{icp.prompt}</p>
                       <p className="mt-2 font-mono text-[0.7rem] text-ink/40">
                         {industries?.join(", ") || "—"}
+                      </p>
+                      <p className="mt-1 text-sm text-ink/70">
+                        Searches in:{" "}
+                        {(icp.icp?.geographies ?? [])
+                          .map((g) => [g.city, g.state, g.country].filter(Boolean).join(", "))
+                          .filter(Boolean)
+                          .join("; ") || "no location set"}
                       </p>
                     </div>
                     <div className="flex flex-wrap gap-2">

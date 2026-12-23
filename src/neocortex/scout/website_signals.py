@@ -61,7 +61,11 @@ _CALL_CTA_RE = re.compile(r"call us|call now", re.IGNORECASE)
 _MAILTO_HREF_RE = re.compile(r"""href=["']mailto:""", re.IGNORECASE)
 _MAILTO_ADDR_RE = re.compile(r"""href=["']mailto:([^"'?>\s]+)""", re.IGNORECASE)
 _TEL_ADDR_RE = re.compile(r"""href=["']tel:([^"'?>]+)""", re.IGNORECASE)
-_EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+# Bounded and anchored: page text is untrusted, and the open-ended form is
+# quadratic on long runs of address characters.
+_EMAIL_RE = re.compile(
+    r"(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]{1,64}@[a-zA-Z0-9.-]{1,253}\.[a-zA-Z]{2,24}"
+)
 # Only bracketed obfuscation ("name [at] site [dot] com") is reversed; bare
 # "at"/"dot" words are far too common in prose to rewrite safely.
 _OBF_AT_RE = re.compile(r"\s*[\[\(\{]\s*at\s*[\]\)\}]\s*", re.IGNORECASE)

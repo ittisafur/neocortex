@@ -22,6 +22,12 @@ from neocortex.scout.enrichment.types import (
 )
 
 
+def _text(value: Any) -> str:
+    """On the free plan PDL sends `true` in place of a contact detail it has
+    but won't show; only real text is a value."""
+    return value if isinstance(value, str) else ""
+
+
 class PdlProvider:
     name = "pdl"
 
@@ -80,13 +86,13 @@ class PdlProvider:
         return [
             enrich_person(
                 source_provider=self.name,
-                full_name=row.get("full_name") or "",
-                first_name=row.get("first_name") or "",
-                last_name=row.get("last_name") or "",
-                title=row.get("job_title") or "",
-                email=normalize_email(row.get("work_email") or ""),
-                phone=row.get("mobile_phone") or "",
-                linkedin_url=row.get("linkedin_url") or "",
+                full_name=_text(row.get("full_name")),
+                first_name=_text(row.get("first_name")),
+                last_name=_text(row.get("last_name")),
+                title=_text(row.get("job_title")),
+                email=normalize_email(_text(row.get("work_email"))),
+                phone=_text(row.get("mobile_phone")),
+                linkedin_url=_text(row.get("linkedin_url")),
                 confidence=0.65,
             )
             for row in rows

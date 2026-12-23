@@ -359,3 +359,12 @@ def test_status_migration_leaves_campaigns_alone(world):
     assert _lead(world, "Old")["lifecycle_status"] == "outreach_ready"
     status = world.conn.execute("SELECT status FROM campaigns").fetchone()[0]
     assert status == "ACTIVE"  # lowercasing would restart paid autopilot runs
+
+
+@pytest.mark.asyncio
+async def test_old_score_of_a_now_unreadable_site_is_not_qualified(world):
+    campaign_id, _, _, _ = await _discover(world)
+    repo = CampaignsRepo(world.db)
+    assert (await repo.get_stats(campaign_id))["qualified_leads"] == 1
+    world.conn.execute("UPDATE business_research SET research_status = 'failed'")
+    assert (await repo.get_stats(campaign_id))["qualified_leads"] == 0

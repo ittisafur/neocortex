@@ -111,6 +111,7 @@ class CallTasksRepo:
         messaging_angle: str | None = None,
         pain_points: list | None = None,
         qualification_questions: list | None = None,
+        consent_ref: str | None = None,
     ) -> dict[str, Any] | None:
         """Partial update (mirrors `updateCallTask`). Returns the refreshed
         row, or None if missing. Keyword absences keep the existing DB value
@@ -151,6 +152,9 @@ class CallTasksRepo:
                 if qualification_questions is not None
                 else existing["qualification_questions"]
             ),
+            "consent_ref": (
+                consent_ref if consent_ref is not None else existing["consent_ref"]
+            ),
         }
         now = datetime.now(timezone.utc).isoformat()
         await self._db.run(
@@ -160,7 +164,7 @@ class CallTasksRepo:
                 phone = ?, lead_name = ?, company_name = ?,
                 company_profile_id = ?, call_opener = ?, messaging_angle = ?,
                 pain_points_json = ?, qualification_questions_json = ?,
-                updated_at = ?
+                consent_ref = ?, updated_at = ?
             WHERE id = ?
             """,
             patch["status"],
@@ -175,6 +179,7 @@ class CallTasksRepo:
             patch["messaging_angle"],
             json.dumps(patch["pain_points"]),
             json.dumps(patch["qualification_questions"]),
+            patch["consent_ref"],
             now,
             task_id,
         )

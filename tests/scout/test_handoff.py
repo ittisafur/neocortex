@@ -277,3 +277,30 @@ async def test_handoff_blocks_suppressed_and_eu_numbers():
         await handoff_to_voice(env, business_id=de["id"])
     ok = await handoff_to_voice(env, business_id=de["id"], consent_ref="opt-in 2026-11-30")
     assert ok["call_task"]["phone"] == "+49301234567"
+
+
+@pytest.mark.asyncio
+async def test_consent_for_one_number_never_covers_another():
+    from neocortex.db.repos.suppressions import SuppressionsRepo
+
+    conn = _conn_with_voice()
+    env = _FakeEnv(conn)
+    db = D1(env.DB)
+    biz = await BusinessesRepo(db).create(name="Co", phone="", country="US")
+    await ContactsRepo(db).insert(biz["id"], full_name="Bo", phone="+15125558888")
+    await SuppressionsRepo(db).add("phone", "+15125550100", reason="asked not to call")
+    with pytest.raises(ValueError, match="blocked by compliance gate"):
+        await handoff_to_voice(
+            env, business_id=biz["id"], phone="+15125550100", consent_ref="form"
+        )
+
+
+@pytest.mark.asyncio
+async def test_changing_a_task_phone_drops_its_consent():
+    repo = CallTasksRepo(FakeD1(_conn_with_voice()))
+    task = await repo.create(
+        phone="+15125550100", company_profile_id="p", consent_ref="form"
+    )
+    assert (await repo.update(task["id"], lead_name="A"))["consent_ref"] == "form"
+    changed = await repo.update(task["id"], phone="+15125559999", consent_ref="")
+    assert changed["consent_ref"] == ""

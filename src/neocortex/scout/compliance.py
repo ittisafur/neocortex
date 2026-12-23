@@ -84,13 +84,12 @@ def national_to_e164(raw: str, country_iso2: str = "") -> str:
     return rebuilt["phone"] if rebuilt["ok"] else ""
 
 
-def is_business_main_line(e164: str, business_phone: str) -> bool:
-    """Google Places stores `nationalPhoneNumber` (no country code), so match
-    the national digits against the tail of the dialled E.164 number."""
-    national = re.sub(r"\D", "", business_phone or "").lstrip("0")
-    if len(national) < 7:
-        return False
-    return e164.lstrip("+").endswith(national)
+def is_business_main_line(e164: str, business_phone: str, country: str = "") -> bool:
+    """Google Places stores `nationalPhoneNumber` (no country code), so resolve
+    it with the business's country and require the very same number. A tail
+    match would accept a same-digits number in another country."""
+    listed = national_to_e164(business_phone, country)
+    return bool(listed) and listed == e164
 
 
 @dataclass(frozen=True)
@@ -105,6 +104,7 @@ def decide_call(
     e164: str,
     *,
     business_phone: str = "",
+    business_country: str = "",
     consent_ref: str = "",
     suppressed: bool = False,
 ) -> CallDecision:
@@ -121,7 +121,9 @@ def decide_call(
             "EU numbers need documented consent (consent_ref); no "
             "legitimate-interest assessment is recorded",
         )
-    if business_phone and is_business_main_line(e164, business_phone):
+    if business_phone and is_business_main_line(
+        e164, business_phone, business_country
+    ):
         return CallDecision(True, market, "business_main_line")
     return CallDecision(
         False,
@@ -154,33 +156,39 @@ async def can_ai_call(
             business_id = business_id or str(prior.get("business_id") or "")
             consent_ref = consent_ref or str(prior.get("consent_ref") or "")
 
-    business_phone = ""
+    business_phone = business_country = ""
     if business_id:
         business = await BusinessesRepo(db).get(business_id)
         business_phone = str((business or {}).get("phone") or "")
+        business_country = str((business or {}).get("country") or "")
 
     suppressed = await SuppressionsRepo(db).is_suppressed("phone", e164)
     return decide_call(
         e164,
         business_phone=business_phone,
+        business_country=business_country,
         consent_ref=consent_ref,
         suppressed=suppressed,
     )
 
 
+# Unmistakable whatever outcome the agent picked.
 _REMOVAL_PHRASES = (
-    "removal", "remove me", "do not call", "don't call", "dont call",
-    "stop calling", "dnc", "take me off",
+    "remove me", "requested removal", "do not call", "don't call", "dont call",
+    "stop calling", "take me off",
 )
+# Ambiguous alone ("junk removal"), so only trusted on a refusal.
+_REFUSAL_PHRASES = ("removal", "dnc")
 
 
 def is_removal_request(outcome: str, reason: str) -> bool:
     """Whether a finished call ended with the lead asking not to be called
     again (Jake ends such calls with `not_interested` / `requested removal`)."""
-    if (outcome or "").strip().lower() != "not_interested":
-        return False
-    text = (reason or "").lower()
-    return any(phrase in text for phrase in _REMOVAL_PHRASES)
+    text = (reason or "").lower().replace("\u2019", "'")
+    phrases = _REMOVAL_PHRASES
+    if (outcome or "").strip().lower() == "not_interested":
+        phrases += _REFUSAL_PHRASES
+    return any(phrase in text for phrase in phrases)
 
 
 class CallBlockedError(ValueError):

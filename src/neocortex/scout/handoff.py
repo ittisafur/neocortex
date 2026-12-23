@@ -136,6 +136,10 @@ async def handoff_to_voice(
             candidates.append(e164)
     if not candidates:
         raise ValueError("No phone number for voice handoff")
+    # Consent covers one number: the one supplied, else the lead's first. It
+    # must never carry over to another number picked as a fallback.
+    supplied = str(phone or "").strip()
+    consented = national_to_e164(supplied, country) if supplied else candidates[0]
 
     resolved_phone = ""
     blocked_reasons: list[str] = []
@@ -144,10 +148,12 @@ async def handoff_to_voice(
             db,
             phone=candidate,
             business_id=business_id,
-            consent_ref=consent_ref,
+            consent_ref=consent_ref if candidate == consented else "",
         )
         if decision.allowed:
             resolved_phone = candidate
+            if candidate != consented:
+                consent_ref = ""
             break
         blocked_reasons.append(f"{candidate}: {decision.reason}")
     if not resolved_phone:

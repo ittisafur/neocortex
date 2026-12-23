@@ -911,6 +911,10 @@ async def _handle_patch_call_task(request: Any, db: D1, task_id: str) -> Respons
         if not phone_parsed["ok"]:
             return _fail(phone_parsed["error"])
         patch["phone"] = phone_parsed["phone"]
+        if patch["phone"] != task["phone"]:
+            # Consent was given for the old number; the dial gate then
+            # re-checks the new one on its own merits.
+            patch["consent_ref"] = str(body.get("consent_ref") or "").strip()
     if "lead_name" in body:
         patch["lead_name"] = str(body.get("lead_name") or "")
     if "company_name" in body:

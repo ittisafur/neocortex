@@ -26,6 +26,7 @@ SYSTEM = """You are Neocortex's ICP architect: you design Ideal Customer Profile
 Given a company knowledge base and a short operator prompt, produce a structured ICP JSON.
 Be specific and actionable for local/B2B outbound (discovery campaigns + voice/email outreach).
 Write call_opener, email_opener, messaging_angles and objection_handlers in the seller's own voice, following the "Seller:" line in the company context (independent freelancer: "I"; agency: "we" / "our team").
+target_industries, geographies and discovery_hints describe the CUSTOMERS to find, as named in the operator's title and prompt. Those always win over the seller's own location, service areas and industries, which only apply when the operator names none.
 Return ONLY valid JSON matching this shape:
 {
   "target_industries": string[],
@@ -140,8 +141,10 @@ async def generate_icp(env: Any, *, profile_id: str, prompt: str, title: str = "
         context += f"\n\nKnowledge snippets:\n{kb['snippets']}"
 
     user_message = (
-        f"Company context:\n{context}\n\nOperator prompt:\n{prompt}\n\n"
-        "Generate the ICP JSON now."
+        f"Company context:\n{context}\n\n"
+        + (f"Operator title:\n{title.strip()}\n\n" if title.strip() else "")
+        + f"Operator prompt:\n{prompt}\n\n"
+        + "Generate the ICP JSON now."
     )
     messages = [
         {"role": "system", "content": SYSTEM},

@@ -18,6 +18,10 @@ def to_e164(raw: Any) -> dict[str, Any]:
 
     text = re.sub(r"^tel:", "", text, flags=re.IGNORECASE).strip()
     has_plus = bool(_HAS_PLUS.match(text))
+    # "+44 (0)20 ..." and "+44 20 ..." are the same line; keep one spelling so
+    # a suppressed number cannot be dialled through the other.
+    if has_plus:
+        text = text.replace("(0)", "")
     digits = re.sub(r"\D", "", text)
     if not has_plus:
         if digits.startswith("00"):
@@ -36,6 +40,10 @@ def to_e164_loose(raw: Any) -> dict[str, Any]:
         return {"ok": False, "error": "Phone is required"}
     text = re.sub(r"^tel:", "", text, flags=re.IGNORECASE).strip()
     has_plus = bool(_HAS_PLUS.match(text))
+    # "+44 (0)20 ..." and "+44 20 ..." are the same line; keep one spelling so
+    # a suppressed number cannot be dialled through the other.
+    if has_plus:
+        text = text.replace("(0)", "")
     digits = re.sub(r"\D", "", text)
     if not digits:
         return {"ok": False, "error": _E164_ERROR}

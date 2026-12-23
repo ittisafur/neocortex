@@ -390,3 +390,29 @@ async def test_generate_icp_raises_when_first_response_has_wrong_shape():
 
     with pytest.raises(ValueError, match="ICP generation failed after repair"):
         await generate_icp(env, profile_id=profile_id, prompt="x")
+
+
+@pytest.mark.asyncio
+async def test_title_reaches_the_model(monkeypatch):
+    """A title like "Texas Home Services" names the customer; without it the
+    model fell back to the seller's own country and industries."""
+    from types import SimpleNamespace
+
+    import neocortex.knowledge.icp_generation as mod
+
+    sent: list[str] = []
+
+    async def chat(_env, *, messages, **_kw):
+        sent.append(messages[-1]["content"])
+        return json.dumps(_VALID_ICP_JSON), {}
+
+    async def no_snippets(*_a, **_kw):
+        return {"snippets": mod.NO_COMPANY_INFO}
+
+    monkeypatch.setattr(mod, "chat_complete", chat)
+    monkeypatch.setattr(mod, "search_knowledge", no_snippets)
+    env = SimpleNamespace(DB=_FakeDB({"p1": _profile_row("p1")}))
+    await mod.generate_icp(
+        env, profile_id="p1", prompt="Help with turnover", title="Texas Home Services"
+    )
+    assert "Operator title:\nTexas Home Services" in sent[0]
