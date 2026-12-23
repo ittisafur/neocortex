@@ -405,6 +405,12 @@ async def test_treg_ignores_an_address_at_another_company(monkeypatch):
         ({"status": "catch-all"}, "catch_all"),
         ({"status": "spamtrap"}, "invalid"),
         ({"status": "do_not_mail"}, "invalid"),
+        ({"status": "do_not_mail", "sub_status": "role_based"}, "unknown"),
+        (
+            {"status": "do_not_mail", "sub_status": "role_based_catch_all"},
+            "catch_all",
+        ),
+        ({"status": "do_not_mail", "sub_status": "toxic"}, "invalid"),
         ({"status": "unknown"}, "unknown"),
         ({"status": None}, "unknown_provider"),
         ({"status": 5}, "unknown_provider"),
@@ -507,3 +513,60 @@ async def test_verifalia_gives_up_on_a_slow_job(monkeypatch, no_sleep):
 async def test_verifalia_malformed_answer_is_unknown(monkeypatch, body):
     provider, _, _ = _setup(monkeypatch, "verifalia", _Res(body))
     assert await provider.verify_email("jane@acme.test") == "unknown"
+
+
+# --- Treg verifier --------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ({"output": {"valid": True, "status": "valid"}}, "valid"),
+        ({"output": {"valid": False, "status": "invalid"}}, "invalid"),
+        ({"output": {"valid": False, "status": "catch_all"}}, "catch_all"),
+        ({"output": {"valid": False, "status": "unknown"}}, "unknown"),
+        ({"output": {"valid": True}}, "valid"),
+        ({"output": {}}, "unknown"),
+        ({}, "unknown"),
+    ],
+)
+async def test_treg_verify_mapping_and_cost(monkeypatch, body, expected):
+    fetch = _Fetch(_Res(body))
+    monkeypatch.setattr(treg, "fetch", fetch)
+    env = SimpleNamespace(DB=FakeRawD1Binding(), **_SECRETS)
+    assert await treg.TregVerifier(env).verify_email("jane@acme.test") == expected
+    url, call = fetch.calls[0]
+    assert url == "https://treg.to/call/treg.people.email.verify"
+    assert json.loads(call["body"]) == {"email": "jane@acme.test"}
+    assert call["headers"]["X-Treg-Token"] == "treg-secret"
+    assert call["headers"]["X-Treg-Route-Max-Cost"] == "0.002"
+    assert await _booked(env, "treg") == [0.002]
+
+
+@pytest.mark.asyncio
+async def test_treg_verify_http_error_rotates_without_the_key(monkeypatch):
+    fetch = _Fetch(_Res({"message": "nope treg-secret"}, 402))
+    monkeypatch.setattr(treg, "fetch", fetch)
+    env = SimpleNamespace(DB=FakeRawD1Binding(), **_SECRETS)
+    with pytest.raises(ProviderRotateError) as err:
+        await treg.TregVerifier(env).verify_email("jane@acme.test")
+    assert err.value.status == 402
+    assert "treg-secret" not in str(err.value)
+
+
+# --- MillionVerifier ------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_millionverifier_error_in_200_is_refused_without_the_key(monkeypatch):
+    import neocortex.scout.enrichment.millionverifier as millionverifier
+
+    fetch = _Fetch(_Res({"error": "Invalid API Key mv-secret", "result": ""}))
+    monkeypatch.setattr(millionverifier, "fetch", fetch)
+    env = SimpleNamespace(MILLIONVERIFIER_API_KEY="mv-secret")
+    with pytest.raises(ProviderRotateError) as err:
+        await millionverifier.MillionVerifierProvider(env).verify_email("a@acme.test")
+    assert err.value.status == 402
+    assert "mv-secret" not in str(err.value)
+    assert "Invalid API Key" not in str(err.value)

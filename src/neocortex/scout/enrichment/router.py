@@ -14,6 +14,7 @@ Deviations from the TS source:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
@@ -34,7 +35,7 @@ from neocortex.scout.enrichment.provider_throttle import (
 )
 from neocortex.scout.enrichment.snov import SnovProvider
 from neocortex.scout.enrichment.tomba import TombaProvider
-from neocortex.scout.enrichment.treg import TregProvider
+from neocortex.scout.enrichment.treg import TregProvider, TregVerifier
 from neocortex.scout.enrichment.types import (
     ProviderRotateError,
     dedupe_people,
@@ -47,6 +48,22 @@ from neocortex.scout.enrichment.zerobounce import ZeroBounceProvider
 from neocortex.scout.free_tier import FREE_TIERS, REFUSED, void_rejected
 
 EnrichmentProgressFn = Callable[[dict[str, Any]], Awaitable[None] | None]
+
+_VERIFY_TIMEOUT_SEC = 15
+_DECIDED = frozenset({"valid", "invalid", "catch_all"})
+_REUSE_SEC = 30 * 24 * 60 * 60
+
+
+def _age_seconds(iso_timestamp: str) -> float | None:
+    if not iso_timestamp:
+        return None
+    try:
+        parsed = datetime.fromisoformat(iso_timestamp)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - parsed).total_seconds()
 
 
 def _listed_company(
@@ -80,10 +97,11 @@ class EnrichmentRouter:
             TregProvider(env),
         ]
         self.verifiers = [
-            MyAddrProvider(env),
-            MillionVerifierProvider(env),
             VerifaliaProvider(env),
+            MillionVerifierProvider(env),
             ZeroBounceProvider(env),
+            TregVerifier(env),
+            MyAddrProvider(env),
         ]
 
     async def enrich_business(
@@ -273,6 +291,10 @@ class EnrichmentRouter:
         counts: dict[str, int] | None = None,
         on_progress: EnrichmentProgressFn | None = None,
     ) -> str:
+        reused = await self._reuse_verified(email)
+        if reused:
+            return reused
+
         for verifier in self.verifiers:
             if not verifier.is_configured():
                 continue
@@ -309,7 +331,10 @@ class EnrichmentRouter:
                 },
             )
             try:
-                status = await verifier.verify_email(email)
+                # A hung checker must not stall the rest of the rotation.
+                status = await asyncio.wait_for(
+                    verifier.verify_email(email), _VERIFY_TIMEOUT_SEC
+                )
                 domain_part = email.split("@")[1] if "@" in email else ""
                 await self._record_usage(
                     business_id,
@@ -318,8 +343,10 @@ class EnrichmentRouter:
                     1,
                     {"email_domain": domain_part, "status": status},
                 )
-                return status
-            except Exception as error:  # noqa: BLE001
+                if status in _DECIDED:
+                    return status
+                continue
+            except Exception as error:  # noqa: BLE001 - try the next checker
                 rotate = isinstance(error, ProviderRotateError) or is_abort_error(error)
                 if (
                     isinstance(error, ProviderRotateError)
@@ -334,17 +361,43 @@ class EnrichmentRouter:
                 ):
                     await self.throttle.mark_cooldown(verifier.name, 3600)
                     await self._void_rejected(verifier.name)
+                # TimeoutError's str is empty, so name the wait instead.
+                detail = (
+                    f"verify timed out after {_VERIFY_TIMEOUT_SEC}s"
+                    if isinstance(error, (TimeoutError, asyncio.TimeoutError))
+                    else (str(error) or type(error).__name__)
+                )
                 await self._record_usage(
                     business_id,
                     verifier.name,
                     "verifyEmail",
                     0,
-                    {"error": str(error), "rotated": rotate},
+                    {"error": detail, "rotated": True},
                 )
-                if rotate:
-                    continue
-                return "unknown_provider"
+                continue
         return "unknown"
+
+    async def _reuse_verified(self, email: str) -> str:
+        """A recent valid/catch_all for this address is still good. Invalid
+        is not reused: one checker has returned false invalids."""
+        try:
+            row = await self._db.first(
+                """
+                SELECT email_status, verified_at FROM contacts
+                WHERE email = ? AND email_status IN ('valid', 'catch_all')
+                ORDER BY verified_at DESC LIMIT 1
+                """,
+                email,
+            )
+        except Exception:  # noqa: BLE001 - verify rather than fail the lead
+            return ""
+        if not row:
+            return ""
+        age = _age_seconds(str(row.get("verified_at") or ""))
+        if age is None or age >= _REUSE_SEC:
+            return ""
+        status = str(row.get("email_status") or "")
+        return status if status in ("valid", "catch_all") else ""
 
     async def _void_rejected(self, provider: str) -> None:
         if provider in FREE_TIERS:

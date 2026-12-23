@@ -31,6 +31,44 @@ async def test_plain_text_robots_is_read_and_obeyed(monkeypatch):
     paths = [p["path"] for p in fetched["pages"]]
     assert "/about" not in paths
     assert {"/", "/contact"} <= set(paths)
+    assert fetched["ssl_enabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_ssl_follows_homepage_final_url_when_it_answers(monkeypatch):
+    class _Redirect:
+        def __init__(self):
+            self.status = 301
+            self.headers = {"location": "https://acme.example.com/", "content-type": "text/html"}
+
+        async def text(self):
+            return ""
+
+    async def fetch(url, **_kw):
+        if url.endswith("/robots.txt"):
+            return _Res("", "text/plain")
+        if url.startswith("http://"):
+            return _Redirect()
+        return _Res("<p>Hi</p>", "text/html")
+
+    monkeypatch.setattr(website_fetcher, "fetch", fetch)
+    fetched = await website_fetcher.fetch_website("http://acme.example.com")
+    assert fetched["pages"][0]["final_url"].startswith("https://")
+    assert fetched["ssl_enabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_ssl_falls_back_to_listed_url_when_homepage_fails(monkeypatch):
+    async def fetch(url, **_kw):
+        if url.endswith("/robots.txt"):
+            return _Res("", "text/plain")
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(website_fetcher, "fetch", fetch)
+    fetched = await website_fetcher.fetch_website("https://acme.example.com")
+    assert fetched["ssl_enabled"] is True
+    fetched = await website_fetcher.fetch_website("http://acme.example.com")
+    assert fetched["ssl_enabled"] is False
 
 
 @pytest.mark.parametrize(

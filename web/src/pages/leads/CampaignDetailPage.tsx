@@ -37,6 +37,7 @@ export function CampaignDetailPage() {
   // "Find leads" on an ICP starts the run before landing here.
   const started = useLocation().state as { job?: Job; error?: string } | null;
   const [trackedJob, setTrackedJob] = useState<Job | null>(started?.job ?? null);
+  const [reviewOnly, setReviewOnly] = useState(false);
 
   const campaignDetail = useQuery({
     queryKey: ["campaign", id],
@@ -149,6 +150,12 @@ export function CampaignDetailPage() {
 
   const geo = campaign.geography || {};
   const businessRows = businesses.data ?? [];
+  const needsReview =
+    stats?.needs_review ??
+    businessRows.filter((biz) => (biz.research_status || "") === "failed").length;
+  const visibleRows = reviewOnly
+    ? businessRows.filter((biz) => (biz.research_status || "") === "failed")
+    : businessRows;
 
   return (
     <div className="space-y-6">
@@ -199,7 +206,22 @@ export function CampaignDetailPage() {
         <StatTile label="Contacts" value={stats?.contacts_found ?? 0} />
         <StatTile label="Jobs pending" value={stats?.jobs_pending ?? 0} />
         <StatTile label="Jobs failed" value={stats?.jobs_failed ?? 0} />
+        <StatTile label="Needs a look" value={needsReview} />
       </div>
+
+      {needsReview > 0 ? (
+        <p className="text-sm text-ink/60">
+          {needsReview} lead{needsReview === 1 ? "" : "s"} need a manual look
+          because the website was blocked or unreadable.{" "}
+          <button
+            type="button"
+            className="font-semibold text-accent hover:underline"
+            onClick={() => setReviewOnly((on) => !on)}
+          >
+            {reviewOnly ? "Show all leads" : "Show only those leads"}
+          </button>
+        </p>
+      ) : null}
 
       {job ? (
         <div className="reveal reveal-delay-2">
@@ -221,31 +243,38 @@ export function CampaignDetailPage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {businessRows.map((biz) => (
-                <TableRow key={biz.id}>
-                  <TableCell>
-                    <Link
-                      className="font-semibold text-accent hover:underline"
-                      to={`/leads/businesses/${biz.id}`}
-                    >
-                      {biz.name}
-                    </Link>
-                  </TableCell>
-                  <TableCell>
-                    {[biz.city, biz.state, biz.country].filter(Boolean).join(", ") || "—"}
-                  </TableCell>
-                  <TableCell className="text-ink/70">
-                    {biz.website_url || "—"}
-                  </TableCell>
-                  <TableCell className="font-mono text-xs">
-                    {biz.lifecycle_status || "—"}
-                  </TableCell>
-                </TableRow>
-              ))}
-              {businessRows.length === 0 ? (
+              {visibleRows.map((biz) => {
+                const blocked = (biz.research_status || "") === "failed";
+                return (
+                  <TableRow key={biz.id}>
+                    <TableCell>
+                      <Link
+                        className="font-semibold text-accent hover:underline"
+                        to={`/leads/businesses/${biz.id}`}
+                      >
+                        {biz.name}
+                      </Link>
+                    </TableCell>
+                    <TableCell>
+                      {[biz.city, biz.state, biz.country].filter(Boolean).join(", ") || "—"}
+                    </TableCell>
+                    <TableCell className="text-ink/70">
+                      {biz.website_url || "—"}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">
+                      {blocked
+                        ? "review by hand"
+                        : biz.lifecycle_status || "—"}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+              {visibleRows.length === 0 ? (
                 <TableRow>
                   <TableCell colSpan={4} className="py-6 text-ink/50">
-                    No businesses yet. Click Find leads.
+                    {reviewOnly
+                      ? "No leads waiting for a manual look."
+                      : "No businesses yet. Click Find leads."}
                   </TableCell>
                 </TableRow>
               ) : null}

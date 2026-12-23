@@ -292,6 +292,17 @@ class CampaignsRepo:
         )
         qualified_leads = int(qualified_row["c"]) if qualified_row else 0
 
+        needs_review_row = await self._db.first(
+            """
+            SELECT COUNT(*) AS c
+            FROM campaign_leads cl
+            JOIN business_research r ON r.business_id = cl.business_id
+            WHERE cl.campaign_id = ? AND r.research_status = 'failed'
+            """,
+            campaign_id,
+        )
+        needs_review = int(needs_review_row["c"]) if needs_review_row else 0
+
         return {
             "businesses_discovered": businesses_discovered,
             "websites_found": websites_found,
@@ -303,4 +314,5 @@ class CampaignsRepo:
             "outreach_drafts": 0,  # Phase 3: outreach handoffs / drafts
             "jobs_pending": jobs_pending,
             "jobs_failed": jobs_failed,
+            "needs_review": needs_review,
         }

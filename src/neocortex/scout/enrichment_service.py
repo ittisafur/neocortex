@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from neocortex.db.d1 import D1
@@ -30,6 +30,10 @@ from neocortex.scout.lifecycle import QUALIFY_THRESHOLD, after_enrichment
 ENRICH_TTL_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_TITLES = ["Owner", "Founder", "CEO"]
 WEBSITE_ONLY_NOTE = "lead not qualified, so only its website was read"
+BLOCKED_SITE_NOTE = "Website blocked or unreadable · review by hand"
+_RECHECK_MIN_AGE = 20 * 60 * 60
+_RECHECK_MAX_AGE = 7 * 24 * 60 * 60
+_DECIDED = frozenset({"valid", "invalid", "catch_all"})
 
 
 def _age_seconds(iso_timestamp: str) -> float | None:
@@ -95,16 +99,26 @@ async def run_business_enrichment(
     if not business.get("domain") and not business.get("website_url"):
         raise ValueError("Business has no domain/website for enrichment")
 
+    research = await research_repo.get_by_business_id(business_id)
+    research_failed = bool(research) and research.get("research_status") == "failed"
+
     # Finder allowances are small, so automatic runs keep them for leads worth
-    # contacting. An unscored lead still gets the full lookup.
+    # contacting. An unscored lead still gets the full lookup. A blocked site
+    # is treated like a rejected lead until someone looks by hand.
     score = await LeadScoresRepo(db).get_by_business_id(business_id)
     rejected = score is not None and float(score.get("overall_score") or 0) < QUALIFY_THRESHOLD
-    website_only = rejected and not force
+    website_only = (rejected or research_failed) and not force
 
     if not force:
         existing = await enrichment_repo.get_by_business_id(business_id)
-        now_qualified = not rejected and WEBSITE_ONLY_NOTE in str(
-            (existing or {}).get("summary") or ""
+        summary_so_far = str((existing or {}).get("summary") or "")
+        now_qualified = (
+            not rejected
+            and not research_failed
+            and (
+                WEBSITE_ONLY_NOTE in summary_so_far
+                or BLOCKED_SITE_NOTE in summary_so_far
+            )
         )
         if _is_fresh(existing) and not now_qualified:
             return {
@@ -122,7 +136,6 @@ async def run_business_enrichment(
     )
 
     try:
-        research = await research_repo.get_by_business_id(business_id)
         evidence: list[str] = []
         contact_hits: list[dict[str, Any]] = []
         if research and research.get("signals_json"):
@@ -243,7 +256,9 @@ async def run_business_enrichment(
             if saved
             else "No contacts found from available providers"
         )
-        if website_only:
+        if research_failed and not force:
+            summary += f" · {BLOCKED_SITE_NOTE}"
+        elif website_only:
             summary += f" · {WEBSITE_ONLY_NOTE}"
         reachable = any(c.get("email") or c.get("phone") for c in saved)
         content_hash = hashlib.sha256(
@@ -288,6 +303,78 @@ async def run_business_enrichment(
         )
         await businesses.set_lifecycle_status(business_id, previous_lifecycle)
         raise
+
+
+async def recheck_unknown_emails(env: Any, limit: int = 10) -> dict[str, Any]:
+    """Retry emails left unknown after allowances ran out.
+
+    Contacts must be 20 hours to 7 days old, on a qualifying lead, and not
+    already retried in the last 20 hours (`updated_at`, no extra column).
+    """
+    from neocortex.scout.enrichment.router import create_enrichment_router
+    from neocortex.scout.enrichment.types import normalize_email
+
+    db = D1(env.DB)
+    now = datetime.now(timezone.utc)
+    oldest = (now - timedelta(seconds=_RECHECK_MAX_AGE)).isoformat()
+    newest = (now - timedelta(seconds=_RECHECK_MIN_AGE)).isoformat()
+    rows = await db.all(
+        """
+        SELECT c.id AS id, c.business_id AS business_id, c.email AS email
+        FROM contacts c
+        INNER JOIN lead_scores ls ON ls.business_id = c.business_id
+        WHERE c.email != ''
+          AND c.email_status IN ('unknown', 'unknown_provider')
+          AND c.stale = 0
+          AND c.manual_override = 0
+          AND ls.overall_score >= ?
+          AND c.enriched_at >= ?
+          AND c.enriched_at <= ?
+          AND c.updated_at <= ?
+        ORDER BY c.enriched_at ASC
+        LIMIT ?
+        """,
+        QUALIFY_THRESHOLD,
+        oldest,
+        newest,
+        newest,
+        int(limit),
+    )
+    router = create_enrichment_router(env)
+    checked = 0
+    decided = 0
+    for row in rows:
+        email = normalize_email(row.get("email") or "")
+        contact_id = str(row.get("id") or "")
+        business_id = str(row.get("business_id") or "")
+        if not email or not contact_id:
+            continue
+        checked += 1
+        try:
+            status = await router.verify_with_rotation(business_id, email)
+        except Exception:  # noqa: BLE001 - one address must not stop the rest
+            status = "unknown"
+        ts = datetime.now(timezone.utc).isoformat()
+        if status in _DECIDED:
+            await db.run(
+                """
+                UPDATE contacts
+                SET email_status = ?, verified_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                status,
+                ts,
+                ts,
+                contact_id,
+            )
+            decided += 1
+        else:
+            await db.run(
+                "UPDATE contacts SET updated_at = ? WHERE id = ?",
+                ts,
+                contact_id,
+            )
+    return {"checked": checked, "decided": decided}
 
 
 async def enqueue_enrich_if_domain(

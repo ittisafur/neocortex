@@ -34,18 +34,34 @@ _VIEWPORT_RE = re.compile(r"""name=["']viewport["']""", re.IGNORECASE)
 _HEADING_RE = re.compile(r"<h[1-3][^>]*>([\s\S]*?)</h[1-3]>", re.IGNORECASE)
 _FORM_RE = re.compile(r"<form[\s>]", re.IGNORECASE)
 
-_BOOKING_RE = re.compile(
-    r"calendly|acuityscheduling|booksy|setmore|squareup\.com/appointments"
-    r"|/book\b|book.?now|schedule.?online|appointment",
+# Vendors live in script src / widget URLs, so they are matched on raw HTML.
+_BOOKING_VENDOR_RE = re.compile(
+    r"scheduler\.servicetitan\.com|scheduleengine\.net"
+    r"|book\.housecallpro\.com|client\.housecallpro\.com"
+    r"|clienthub\.getjobber\.com|calendly\.com|acuityscheduling"
+    r"|booksy\.com|setmore|squareup\.com/appointments|square\.site/book"
+    r"|vagaro\.com|fresha\.com|schedulicity\.com|zocdoc\.com"
+    r"|nexhealth|localmed",
+    re.IGNORECASE,
+)
+# Visible copy and /book links; separators may be space, hyphen, underscore
+# or nothing so `/book-now` counts. Bounded so a hostile page stays linear.
+_BOOKING_TEXT_RE = re.compile(
+    r"book[\s_-]*now|book[\s_-]*online|schedule[\s_-]*online"
+    r"""|href=["'][^"']{0,500}/book(?:ing)?(?:["'/?#]|$)""",
     re.IGNORECASE,
 )
 _CHAT_RE = re.compile(
     r"tawk\.to|intercom|drift\.com|crisp\.chat|zendesk|livechat|tidio"
-    r"|hubspot.?conversations|chatgpt",
+    r"|hubspot.?conversations|chatgpt"
+    r"|webchat\.scheduleengine\.net|connect\.podium\.com",
     re.IGNORECASE,
 )
 _PAYMENT_RE = re.compile(
     r"stripe|paypal|square\.js|shopify|woocommerce|clover", re.IGNORECASE
+)
+_PAYMENT_TEXT_RE = re.compile(
+    r"pay online|pay my bill|pay your bill", re.IGNORECASE
 )
 _ANALYTICS_RE = re.compile(
     r"google-analytics|gtag\(|googletagmanager|ga\(|facebook\.net/en_us/fbevents"
@@ -211,7 +227,7 @@ def extract_signals(pages: list[dict]) -> dict:
             has_contact_form = True
             evidence.append(f"form detected on {path}")
 
-        if _BOOKING_RE.search(lower):
+        if _BOOKING_VENDOR_RE.search(raw_lower) or _BOOKING_TEXT_RE.search(lower):
             has_booking = True
             evidence.append(f"booking signal on {path}")
 
@@ -219,7 +235,7 @@ def extract_signals(pages: list[dict]) -> dict:
             has_chat = True
             evidence.append(f"chat widget signal on {path}")
 
-        if _PAYMENT_RE.search(raw_lower):
+        if _PAYMENT_RE.search(raw_lower) or _PAYMENT_TEXT_RE.search(lower):
             has_online_payment = True
             evidence.append(f"payment signal on {path}")
 

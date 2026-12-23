@@ -215,8 +215,8 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
         await research_repo.upsert(
             business_id, research_status="failed", research_summary=error_message
         )
-        # No page means no signals to score, but the domain can still be
-        # looked up by the contact finders.
+        # No page means no signals to score. Automatic enrichment stays
+        # website-only until a later successful read.
         await _analyze_and_enrich(env, business_id, analyze=False, force=force)
         return {"ok": False, "status": "failed", "error": error_message}
 

@@ -96,8 +96,13 @@ class BusinessesRepo:
         total = int(total_row["c"]) if total_row else 0
 
         rows = await self._db.all(
-            f"SELECT * FROM businesses WHERE {where_sql} "
-            "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            "SELECT businesses.*, "
+            "COALESCE(business_research.research_status, '') AS research_status "
+            "FROM businesses "
+            "LEFT JOIN business_research "
+            "ON business_research.business_id = businesses.id "
+            f"WHERE {where_sql} "
+            "ORDER BY businesses.created_at DESC LIMIT ? OFFSET ?",
             *params,
             limit,
             offset,

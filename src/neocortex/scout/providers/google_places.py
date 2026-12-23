@@ -20,6 +20,7 @@ empty-string sentinel. String fields (`address`, `phone`, `website_url`,
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -70,6 +71,12 @@ DETAILS_FIELD_MASK = ",".join(
         "photos",
     ]
 )
+
+# Google ranks the biggest firms first; above this a listing is a chain,
+# not a local shop we can sell to.
+_SMALL_REVIEW_MAX = 1000
+_PAGE_SIZE = 20
+_MAX_PAGES = 3
 
 
 def _component(place: dict, type_: str, prefer_short: bool = False) -> str:
@@ -178,13 +185,15 @@ class GooglePlacesProvider:
         if not self.api_key:
             raise RuntimeError("GOOGLE_MAPS_API_KEY is not configured")
 
-        results: list[dict] = []
-        pairs = _city_pairs(geography) or [("", "")]
+        if max_results <= 0:
+            return []
+
+        pairs = (_city_pairs(geography) or [("", "")])[:max_results]
+        share = math.ceil(max_results / len(pairs))
+        by_city: list[list[dict]] = []
+        seen: set[str] = set()
 
         for city, state in pairs:
-            if len(results) >= max_results:
-                break
-
             if on_progress:
                 detail = (
                     f"Searching Google Places · {city}" if city else "Searching Google Places"
@@ -199,33 +208,47 @@ class GooglePlacesProvider:
 
             body: dict[str, Any] = {
                 "textQuery": _build_text_query(industry, geography, city, state),
-                "pageSize": min(20, max_results - len(results)),
+                # A page costs the same whatever its size.
+                "pageSize": _PAGE_SIZE,
                 "languageCode": "en",
             }
+            city_rows: list[dict] = []
+            small = 0
 
-            # Google serves at most 20 places per page and 60 per query.
-            while True:
+            # Another page only while this city is short of small shops.
+            for _page in range(_MAX_PAGES):
                 try:
                     if self._env is not None:
                         await spend(self._env, self.name)
                 except FreeTierExhausted:
                     # Keep what this run already paid for.
-                    if results:
-                        return results[:max_results]
+                    if any(by_city) or city_rows:
+                        if city_rows:
+                            by_city.append(city_rows)
+                        return _pick_businesses(by_city, max_results)
                     raise
                 data = await self._search_page(body)
                 for place in data.get("places") or []:
                     mapped = map_place(place, industry)
-                    if mapped:
-                        results.append(mapped)
-                    if len(results) >= max_results:
-                        break
+                    if not mapped:
+                        continue
+                    place_id = mapped["provider_record_id"]
+                    if place_id in seen:
+                        continue
+                    if mapped.get("business_status") == "CLOSED_PERMANENTLY":
+                        continue
+                    seen.add(place_id)
+                    city_rows.append(mapped)
+                    if int(mapped.get("review_count") or 0) <= _SMALL_REVIEW_MAX:
+                        small += 1
                 next_token = data.get("nextPageToken") or ""
-                if not next_token or len(results) >= max_results:
+                if not next_token or small >= share:
                     break
                 body = {**body, "pageToken": next_token}
 
-        return results[:max_results]
+            by_city.append(city_rows)
+
+        return _pick_businesses(by_city, max_results)
 
     async def _search_page(self, body: dict[str, Any]) -> dict[str, Any]:
         response = await fetch(
@@ -266,6 +289,49 @@ class GooglePlacesProvider:
 
         place = await response.json()
         return map_place(place, "")
+
+
+def _pick_businesses(by_city: list[list[dict]], max_results: int) -> list[dict]:
+    """Round-robin small shops, then fill with the least-reviewed bigger ones."""
+    picked: list[dict] = []
+    taken: set[str] = set()
+    indexes = [0] * len(by_city)
+    progressed = True
+    while len(picked) < max_results and progressed:
+        progressed = False
+        for i, rows in enumerate(by_city):
+            while indexes[i] < len(rows):
+                row = rows[indexes[i]]
+                indexes[i] += 1
+                place_id = row.get("provider_record_id") or ""
+                if place_id in taken:
+                    continue
+                if int(row.get("review_count") or 0) > _SMALL_REVIEW_MAX:
+                    continue
+                taken.add(place_id)
+                picked.append(row)
+                progressed = True
+                break
+            if len(picked) >= max_results:
+                return picked
+
+    bigger = [
+        row
+        for rows in by_city
+        for row in rows
+        if (row.get("provider_record_id") or "") not in taken
+        and int(row.get("review_count") or 0) > _SMALL_REVIEW_MAX
+    ]
+    bigger.sort(key=lambda row: int(row.get("review_count") or 0))
+    for row in bigger:
+        place_id = row.get("provider_record_id") or ""
+        if place_id in taken:
+            continue
+        taken.add(place_id)
+        picked.append(row)
+        if len(picked) >= max_results:
+            break
+    return picked
 
 
 class MockDiscoveryProvider:

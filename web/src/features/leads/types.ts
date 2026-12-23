@@ -9,6 +9,7 @@ export type CampaignStatsDto = {
   contacts_found: number;
   jobs_pending: number;
   jobs_failed: number;
+  needs_review?: number;
 };
 
 export type ResearchDto = {

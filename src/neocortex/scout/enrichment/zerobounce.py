@@ -54,7 +54,15 @@ class ZeroBounceProvider:
             return "valid"
         if status in ("catch-all", "catch_all"):
             return "catch_all"
-        if status in ("invalid", "spamtrap", "abuse", "do_not_mail"):
+        if status == "do_not_mail":
+            sub = str(data.get("sub_status") or "").lower()
+            # Role mailboxes are reachable; catch-all ones cannot be probed.
+            if sub == "role_based":
+                return "unknown"
+            if sub == "role_based_catch_all":
+                return "catch_all"
+            return "invalid"
+        if status in ("invalid", "spamtrap", "abuse"):
             return "invalid"
         if status == "unknown":
             return "unknown"

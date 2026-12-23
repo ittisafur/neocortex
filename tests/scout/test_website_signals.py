@@ -92,3 +92,45 @@ def test_contact_hits_dedupe_across_pages():
     html = '<a href="mailto:info@abc.com">info@abc.com</a>'
     hits = extract_signals([_page(html, "/"), _page(html, "/about")])["contact_hits"]
     assert [h["value"] for h in hits] == ["info@abc.com"]
+
+
+def test_bare_appointment_is_not_booking():
+    signals = extract_signals([_page("<p>Call to make an appointment</p>")])
+    assert signals["has_booking"] is False
+
+
+def test_booking_vendors_match_raw_html_including_scripts():
+    html = '<script src="https://scheduler.servicetitan.com/widget.js"></script>'
+    assert extract_signals([_page(html)])["has_booking"] is True
+    html = '<script src="https://clienthub.getjobber.com/booking"></script>'
+    assert extract_signals([_page(html)])["has_booking"] is True
+
+
+def test_booking_phrases_and_book_links_in_stripped_html():
+    assert extract_signals([_page('<a href="/book-now">Go</a>')])["has_booking"] is True
+    assert extract_signals([_page("<p>Book_Online today</p>")])["has_booking"] is True
+    assert extract_signals([_page('<a href="/booking">Schedule</a>')])["has_booking"] is True
+    # Script bodies are stripped, so a phrase that only appears there is ignored.
+    html = "<script>var cta = 'book now';</script><p>Hello</p>"
+    assert extract_signals([_page(html)])["has_booking"] is False
+
+
+def test_chat_and_payment_extra_signals():
+    html = '<script src="https://webchat.scheduleengine.net/x.js"></script>'
+    assert extract_signals([_page(html)])["has_chat"] is True
+    html = '<script src="https://connect.podium.com/widget.js"></script>'
+    assert extract_signals([_page(html)])["has_chat"] is True
+    assert extract_signals([_page("<p>Pay online or pay my bill</p>")])[
+        "has_online_payment"
+    ] is True
+    html = "<script>pay your bill</script><p>Hello</p>"
+    assert extract_signals([_page(html)])["has_online_payment"] is False
+
+
+def test_booking_patterns_stay_fast_on_long_text():
+    import time
+
+    started = time.perf_counter()
+    extract_signals([_page("<p>" + ("book" * 50_000) + "</p>")])
+    extract_signals([_page('<a href="/' + ("a" * 50_000) + '">x</a>')])
+    assert time.perf_counter() - started < 1

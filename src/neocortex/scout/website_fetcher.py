@@ -198,4 +198,9 @@ async def fetch_website(website_url: str) -> dict:
             continue
         pages.append(await _fetch_with_redirects(target))
 
+    homepage = pages[0] if pages else None
+    # After redirects the listed URL's scheme can be wrong.
+    if homepage and 200 <= int(homepage.get("status") or 0) < 300:
+        ssl_enabled = urlsplit(homepage.get("final_url") or "").scheme == "https"
+
     return {"origin": origin, "ssl_enabled": ssl_enabled, "pages": pages, "robots_txt": robots_txt}

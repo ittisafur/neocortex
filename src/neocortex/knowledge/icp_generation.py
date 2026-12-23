@@ -26,6 +26,7 @@ SYSTEM = """You are Neocortex's ICP architect: you design Ideal Customer Profile
 Given a company knowledge base and a short operator prompt, produce a structured ICP JSON.
 Be specific and actionable for local/B2B outbound (discovery campaigns + voice/email outreach).
 Write call_opener, email_opener, messaging_angles and objection_handlers in the seller's own voice, following the "Seller:" line in the company context (independent freelancer: "I"; agency: "we" / "our team").
+Openers are written before any website is read: never say 'I noticed' or claim a fault. company_size_signals must be checkable, e.g. 'under 300 Google reviews', not 'small business'.
 target_industries, geographies and discovery_hints describe the CUSTOMERS to find, as named in the operator's title and prompt. Those always win over the seller's own location, service areas and industries, which only apply when the operator names none.
 Return ONLY valid JSON matching this shape:
 {

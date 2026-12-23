@@ -29,6 +29,8 @@ _CALL = "https://treg.to/call"
 # US dollars. Sent as Treg's own per-call ceiling (it refuses a dearer call
 # without charging) and booked in full before each call.
 _MAX_COST_USD = 0.005
+# A verify is $0.00075; book a little more so a price bump still fits.
+_VERIFY_MAX_COST_USD = 0.002
 # At $0.00095 per person this stays under the ceiling.
 _SEARCH_LIMIT = 5
 
@@ -122,17 +124,22 @@ class TregProvider:
         )
 
     async def _call(
-        self, tool: str, payload: dict[str, Any], headers: dict[str, str] | None = None
+        self,
+        tool: str,
+        payload: dict[str, Any],
+        headers: dict[str, str] | None = None,
+        *,
+        max_cost: float = _MAX_COST_USD,
     ) -> dict[str, Any]:
         token = secret(self._env, "TREG_API_KEY")
-        await spend(self._env, "treg", _MAX_COST_USD)
+        await spend(self._env, "treg", max_cost)
         res = await fetch(
             f"{_CALL}/{tool}",
             method="POST",
             headers={
                 "X-Treg-Token": token,
                 "Content-Type": "application/json",
-                "X-Treg-Route-Max-Cost": str(_MAX_COST_USD),
+                "X-Treg-Route-Max-Cost": str(max_cost),
                 **(headers or {}),
             },
             body=json.dumps(payload),
@@ -146,3 +153,40 @@ class TregProvider:
             )
         body = await res.json()
         return body if isinstance(body, dict) else {}
+
+
+def map_treg_verify(body: dict[str, Any]) -> str:
+    """Map Treg's verify payload onto the shared email statuses."""
+    output = body.get("output")
+    if not isinstance(output, dict):
+        return "unknown"
+    status = str(output.get("status") or "").strip().lower().replace("-", "_")
+    if status in ("valid", "invalid", "catch_all"):
+        return status
+    if status in ("unknown", "unknown_provider"):
+        return "unknown"
+    if output.get("valid") is True:
+        return "valid"
+    if output.get("valid") is False:
+        return "invalid"
+    return "unknown"
+
+
+class TregVerifier:
+    """Email check on the same Treg key, cap and throttle as the finder."""
+
+    name = "treg"
+
+    def __init__(self, env: Any) -> None:
+        self._finder = TregProvider(env)
+
+    def is_configured(self) -> bool:
+        return self._finder.is_configured()
+
+    async def verify_email(self, email: str) -> str:
+        body = await self._finder._call(
+            "treg.people.email.verify",
+            {"email": email},
+            max_cost=_VERIFY_MAX_COST_USD,
+        )
+        return map_treg_verify(body)

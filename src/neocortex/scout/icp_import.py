@@ -98,11 +98,6 @@ def _description_from_icp(icp_row: dict[str, Any]) -> str:
     if not isinstance(body, dict):
         body = {}
     parts = [icp_row.get("prompt") or ""]
-    pains = body.get("pain_hypotheses") or []
-    if isinstance(pains, list) and pains:
-        sliced = [str(p) for p in pains[:3] if p]
-        if sliced:
-            parts.append(f"Pains: {'; '.join(sliced)}")
     return "\n".join(p for p in parts if p)[:2000]
 
 

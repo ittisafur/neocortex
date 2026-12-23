@@ -141,8 +141,9 @@ async def test_create_campaign_from_approved_icp_maps_fields():
     assert campaign["atlas_icp_id"] == "icp_approved_1"
     assert campaign["atlas_profile_id"] == "prof_1"
     assert campaign["atlas_icp_json"]["target_industries"] == ["hvac", "plumbing"]
-    assert "No online booking" in campaign["description"]
     assert "Find HVAC shops" in campaign["description"]
+    assert "Pains:" not in campaign["description"]
+    assert "No online booking" not in campaign["description"]
 
 
 @pytest.mark.asyncio

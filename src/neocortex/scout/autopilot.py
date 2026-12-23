@@ -27,6 +27,12 @@ async def run_autopilot(env: Any) -> dict[str, Any]:
     """Run one autopilot tick. Returns an `AutopilotReport` dict (snake_case)."""
     db = D1(env.DB)
     await purge_expired_demo_users(db)
+    try:
+        from neocortex.scout.enrichment_service import recheck_unknown_emails
+
+        await recheck_unknown_emails(env)
+    except Exception:  # noqa: BLE001 — a retry miss must not abort the tick
+        pass
     campaigns_repo = CampaignsRepo(db)
     jobs_repo = JobsRepo(db)
 

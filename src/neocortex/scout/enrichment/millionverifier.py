@@ -41,7 +41,12 @@ class MillionVerifierProvider:
             return "unknown_provider"
 
         data = await res.json()
-        result = (data.get("result") or "").lower()
+        # A 200 with an error body is a bad key or an empty balance.
+        if isinstance(data, dict) and str(data.get("error") or "").strip():
+            raise ProviderRotateError(
+                "MillionVerifier: invalid API key or no credits", 402
+            )
+        result = (data.get("result") or "").lower() if isinstance(data, dict) else ""
         if result in ("ok", "valid"):
             return "valid"
         if result in ("catch_all", "catch-all"):

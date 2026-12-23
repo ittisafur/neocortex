@@ -24,10 +24,10 @@ Each observation: statement, evidence, confidence (0-1 number).
 Each pain_point: category, title, description, evidence, confidence (0-1 number).
 Each opportunity: service_category (one of WEBSITE, LEAD_CAPTURE, BOOKING, AI_CHATBOT, AUTOMATION, MARKETING_AUTOMATION, CRM), title, description, evidence, confidence (0-1 number).
 Distinguish observed facts (with evidence) from inferences.
-Do not invent facts that are not supported by the supplied signals.
+Report a pain point only if a signal shows it. campaign_description is what the seller hopes to find, not evidence. Phone links do not show missed calls. A false signal means not detected, so write "I didn't see", never "lacks".
 If the input has a "target_customer", also return icp_fit: {score (0-100 number), disqualified (boolean), reason (string, max 20 words)}.
-icp_fit judges ONLY whether this business is the kind of customer described: industry, location and size signals. Website quality does not affect it.
-Score 80-100 for a clear match, 50-79 for a plausible match, below 50 for a different kind of business. Set disqualified to true only when the supplied data shows that a listed disqualifier applies."""
+icp_fit judges ONLY whether this business is the kind of customer described: industry, location and size signals.
+Score 80-100 for a clear match, 50-79 for a plausible match, below 50 for a different kind of business. Check each listed disqualifier against website_signals and business_profile. If any applies, set disqualified to true whatever the score, and name it in reason. has_booking true means the business already has online booking. google_reviews is a size signal: when the target is small or owner-run, more than 1,000 reviews means score below 50. Apart from the disqualifiers, website quality does not affect the score."""
 
 _SERVICE_CATEGORIES = frozenset(
     {

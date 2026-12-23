@@ -101,10 +101,11 @@ def test_orders_finders() -> None:
 def test_orders_verifiers() -> None:
     router = EnrichmentRouter(_mock_env())
     assert [v.name for v in router.verifiers] == [
-        "myaddr",
-        "millionverifier",
         "verifalia",
+        "millionverifier",
         "zerobounce",
+        "treg",
+        "myaddr",
     ]
 
 

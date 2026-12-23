@@ -13,9 +13,11 @@ Live calls: OpenRouter → Workers AI (`neocortex.llm.complete.chat_complete`).
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from neocortex.db.d1 import D1
+from neocortex.db.repos.business_research import BusinessResearchRepo
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.db.repos.contacts import ContactsRepo
@@ -31,10 +33,26 @@ from neocortex.llm.prompts import seller_framing
 
 _MAX_TOKENS = 800
 _DOSSIER_SYSTEM = (
-    "You write short outbound sales personalization for local B2B. Return ONLY JSON: "
+    "You write short, plain outreach notes to one local business. Open with one specific fact from the supplied data about this business. Never state a problem the data does not show, never offer something it already has, and never invent products, integrations, results or timelines. If there is no first name, write 'Hi there'; never output brackets. Write a new angle for this business; do not copy messaging_angles. "
+    "Return ONLY JSON: "
     "{ angle, call_opener, email_snippet, talk_track: string[] }. "
     "Keep call_opener under 40 words. email_snippet under 80 words. talk_track 3-5 bullets."
 )
+_PLACEHOLDER_RE = re.compile(r"\[[^\[\]]+\]")
+_GREETING_PLACEHOLDER_RE = re.compile(
+    r"^(?:(?:hi|hello|hey|dear)\s+)?\[[^\[\]]+\]", re.IGNORECASE
+)
+
+
+def _without_placeholders(text: str, fallback: str) -> str:
+    """Drop leftover `[Placeholder]` tokens: a leading greeting becomes
+    'Hi there'; anything else falls back to a claim-free line."""
+    if not _PLACEHOLDER_RE.search(text):
+        return text
+    replaced = _GREETING_PLACEHOLDER_RE.sub("Hi there", text, count=1)
+    if _PLACEHOLDER_RE.search(replaced):
+        return fallback
+    return replaced
 
 
 def dossier_system(seller: dict[str, Any] | None) -> str:
@@ -65,14 +83,14 @@ async def _resolve_seller(
 
 async def _resolve_icp(
     db: D1, campaign_id: str
-) -> tuple[str, dict[str, Any], list[str], str, str]:
-    """Returns `(icp_id, icp_snapshot, messaging_angles, call_opener_hint, email_opener_hint)`."""
+) -> tuple[str, dict[str, Any], list[str]]:
+    """Returns `(icp_id, icp_snapshot, messaging_angles)`."""
     if not campaign_id:
-        return "", {}, [], "", ""
+        return "", {}, []
 
     campaign = await CampaignsRepo(db).get(campaign_id)
     if not campaign:
-        return "", {}, [], "", ""
+        return "", {}, []
 
     icp_id = str(campaign.get("atlas_icp_id") or "")
     icp_snapshot: dict[str, Any] = {}
@@ -99,9 +117,7 @@ async def _resolve_icp(
         if isinstance(icp_snapshot.get("messaging_angles"), list)
         else []
     )
-    call_opener_hint = str(icp_snapshot.get("call_opener") or "")
-    email_opener_hint = str(icp_snapshot.get("email_opener") or "")
-    return icp_id, icp_snapshot, messaging_angles, call_opener_hint, email_opener_hint
+    return icp_id, icp_snapshot, messaging_angles
 
 
 async def run_generate_dossier(
@@ -133,13 +149,9 @@ async def run_generate_dossier(
         if lead:
             resolved_campaign_id = str(lead.get("campaign_id") or "")
 
-    (
-        icp_id,
-        icp_snapshot,
-        messaging_angles,
-        call_opener_hint,
-        email_opener_hint,
-    ) = await _resolve_icp(db, resolved_campaign_id)
+    icp_id, icp_snapshot, messaging_angles = await _resolve_icp(
+        db, resolved_campaign_id
+    )
 
     seller = await _resolve_seller(db, resolved_campaign_id, icp_id)
 
@@ -159,6 +171,30 @@ async def run_generate_dossier(
         gbp_gaps.append(f"Rating below 4.0 ({rating})")
     if not business.get("website_url"):
         gbp_gaps.append("No website URL on listing")
+
+    research = await BusinessResearchRepo(db).get_by_business_id(business_id)
+    headings: list[str] = []
+    if research and research.get("signals_json"):
+        try:
+            parsed_signals = json.loads(research["signals_json"])
+            raw_headings = (
+                parsed_signals.get("headings")
+                if isinstance(parsed_signals, dict)
+                else None
+            )
+            if isinstance(raw_headings, list):
+                headings = [str(h) for h in raw_headings[:15] if h]
+        except (TypeError, ValueError):
+            headings = []
+    website_signals = {
+        "has_booking": bool((research or {}).get("has_booking")),
+        "has_contact_form": bool((research or {}).get("has_contact_form")),
+        "has_chat": bool((research or {}).get("has_chat")),
+        "has_online_payment": bool((research or {}).get("has_online_payment")),
+        "ssl_enabled": bool((research or {}).get("ssl_enabled")),
+        "title": str((research or {}).get("website_title") or ""),
+        "headings": headings,
+    }
 
     primary = contact_rows[0] if contact_rows else None
     contact_json = (
@@ -195,8 +231,7 @@ async def run_generate_dossier(
             ],
             "gbp_gaps": gbp_gaps,
             "messaging_angles": messaging_angles,
-            "call_opener_hint": call_opener_hint,
-            "email_opener_hint": email_opener_hint,
+            "website_signals": website_signals,
             "contact": contact_json,
         }
     )
@@ -227,21 +262,30 @@ async def run_generate_dossier(
         talk_track = [str(t) for t in talk_track]
 
     biz_name = business.get("name") or "this business"
+    angle_fallback = "a short note for this business"
+    call_fallback = f"Hi there — a quick note about {biz_name}."
+    email_fallback = f"Hi there — a short note for {biz_name}."
+    talk_fallback = gbp_gaps[:3]
+    angle = _without_placeholders(
+        str(parsed.get("angle") or angle_fallback), angle_fallback
+    )
+    call_opener = _without_placeholders(
+        str(parsed.get("call_opener") or call_fallback), call_fallback
+    )
+    email_snippet = _without_placeholders(
+        str(parsed.get("email_snippet") or email_fallback), email_fallback
+    )
+    talk_track = [
+        _without_placeholders(str(t), "") for t in talk_track
+    ]
+    talk_track = [t for t in talk_track if t] or talk_fallback
     dossier = await dossiers.upsert(
         business_id,
         campaign_id=resolved_campaign_id,
         status="ready",
-        angle=str(parsed.get("angle") or (messaging_angles[0] if messaging_angles else "online visibility")),
-        call_opener=str(
-            parsed.get("call_opener")
-            or call_opener_hint
-            or f"Hi — quick question about {biz_name}."
-        ),
-        email_snippet=str(
-            parsed.get("email_snippet")
-            or email_opener_hint
-            or f"Noticed a few gaps in how {biz_name} shows up online."
-        ),
+        angle=angle,
+        call_opener=call_opener,
+        email_snippet=email_snippet,
         talk_track=talk_track,
         gbp_gaps=gbp_gaps,
         pain_summary=[str(p.get("title") or "") for p in pains][:5],

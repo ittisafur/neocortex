@@ -20,7 +20,7 @@ Allowances were checked on the providers' own pages in December 2026, unless a n
 | [Firecrawl](https://docs.firecrawl.dev/billing) | Read websites that need JavaScript | 1,000 pages | Monthly | `FIRECRAWL_API_KEY` |
 | [Hunter](https://hunter.io/pricing) | Find the owner's email | 50 credits | Monthly | `HUNTER_API_KEY` |
 | [Tomba](https://tomba.io/pricing) | Find the owner's email | 25 searches | Every 30 days | `TOMBA_API_KEY`, `TOMBA_API_SECRET` |
-| [Treg](https://treg.to/llms.txt) | Find the owner's email | $1, at least 200 lookups | Never (one-time) | `TREG_API_KEY` |
+| [Treg](https://treg.to/llms.txt) | Find and check the owner's email | $1, at least 200 lookups | Never (one-time) | `TREG_API_KEY` |
 | [Verifalia](https://verifalia.com/pricing) | Check an email | 25 checks | Daily | `VERIFALIA_USERNAME`, `VERIFALIA_PASSWORD` |
 | [ZeroBounce](https://www.zerobounce.net/email-validation-pricing) | Check an email | 100 checks | Monthly | `ZEROBOUNCE_API_KEY` |
 
@@ -41,14 +41,14 @@ Never commit a key. For local development, put keys in `.dev.vars`, which git ig
 
 ## What happens in a run
 
-1. **Find businesses:** Google Places, then Geoapify, then Foursquare, until the campaign's maximum is reached. Businesses already found are not added twice. Apify runs only if Google Places could not answer, because it reads the same listings.
+1. **Find businesses:** Google Places, then Geoapify, then Foursquare, until the campaign's maximum is reached. Google results are shared out across the campaign's cities, and companies with over 1,000 reviews are used only when there aren't enough smaller ones. Businesses already found are not added twice. Apify runs only if Google Places could not answer, because it reads the same listings.
 2. **Read the website:** our own reader goes first. Firecrawl runs only when a page is broken or needs JavaScript, never when a site blocks bots or its `robots.txt` says no.
 3. **Qualify:** the lead is scored against the ICP.
 4. **Find the owner:** one web search per lead, using the first search service with allowance left. A person is kept only when the result names both this company and an owner-level title.
 5. **Find the email:** the owner's name goes to PDL, Hunter, Tomba, Apollo, Snov and Treg in that order, stopping at the first email found.
-6. **Check the email:** My-Addr, MillionVerifier, Verifalia, then ZeroBounce.
+6. **Check the email:** Verifalia, MillionVerifier, ZeroBounce, Treg, then My-Addr. When one is out of credits, too slow (15 seconds) or can't decide, the next one is asked. A "valid" or "accepts all mail" result is reused for 30 days. Emails nobody could decide are tried again the next day.
 
-Steps 4 to 6 skip leads that scored below the qualifying mark, so allowances go to leads worth contacting. Running enrichment by hand on a lead always does the full lookup.
+Steps 4 to 6 skip leads that scored below the qualifying mark or whose website could not be read (the campaign page lists those for a manual look), so allowances go to leads worth contacting. Running enrichment by hand on a lead always does the full lookup.
 
 ## Change a cap
 
@@ -75,7 +75,7 @@ npx wrangler d1 execute neocortex-db --remote --command "SELECT provider, SUM(cr
 - **Foursquare:** its [usage guidelines](https://docs.foursquare.com/fsq-developers-places/reference/usage-guidelines) say "no caching permitted" for pay-as-you-go and sandbox customers, except place and photo IDs. This app saves the leads it finds, which breaks that rule, so leave the key unset unless Foursquare agrees in writing. Its pricing page also says both "500" and "up to 10,000" free calls; the cap uses the lower number.
 - **Apify:** it scrapes Google Maps, which Google's terms don't allow.
 - **Geoapify:** free use requires a visible credit, which the lead page shows. It has no category for some trades, such as HVAC and roofing, and finds those by business name only.
-- **ZeroBounce:** the free checks need a signup with a business-domain email.
+- **ZeroBounce:** the free checks need a signup with a business-domain email. A new account may start with fewer than 100.
 - **Verifalia:** one free account per organisation.
 - **Brave:** a card is required, even for free use.
 - **Firecrawl, Exa, Tavily, Apify:** no card needed.

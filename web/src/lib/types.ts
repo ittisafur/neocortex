@@ -81,6 +81,7 @@ export type Business = {
   lifecycle_status: string;
   created_at: string;
   updated_at: string;
+  research_status?: string;
 };
 
 /** company_profiles row (Atlas knowledge profile). */
