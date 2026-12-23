@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 import neocortex.scout.website_fetcher as website_fetcher
@@ -39,8 +41,19 @@ async def test_plain_text_robots_is_read_and_obeyed(monkeypatch):
         ("User-agent: *\nDisallow: /contact-form-private", True),
         ("User-agent: *\nDisallow: /", False),
         ("User-agent: *\nDisallow: /*", False),
+        ("User-agent: *\r\nDisallow: /*\r\n", False),
         ("User-agent: NeocortexScoutBot\nDisallow: /contact", False),
     ],
 )
 def test_robots_allow(robots, allowed):
     assert robots_allow(robots, "NeocortexScoutBot", "/contact") is allowed
+
+
+@pytest.mark.parametrize(
+    "filler",
+    ["\n" * 20_000, "disallow:" + " " * 19_990 + "x", "disallow: " + "*" * 19_980 + "x"],
+)
+def test_hostile_robots_is_read_quickly(filler):
+    started = time.perf_counter()
+    robots_allow("User-agent: *\n" + filler, "NeocortexScoutBot", "/contact")
+    assert time.perf_counter() - started < 1

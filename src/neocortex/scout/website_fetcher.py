@@ -46,7 +46,11 @@ RESEARCH_PATHS = ["/", "/about", "/contact", "/services", "/book", "/booking", "
 
 
 _BOT_NAME = "NeocortexScoutBot"
-_DISALLOW_ALL_RE = re.compile(r"^(\s*disallow\s*:)\s*/?\*+\s*$", re.IGNORECASE | re.MULTILINE)
+# Never matches across lines: `\s` would take seconds of CPU on a hostile file
+# of blank lines.
+_DISALLOW_ALL_RE = re.compile(
+    r"^([ \t]*disallow[ \t]*:)[ \t]*/?\*+[ \t]*\r?$", re.IGNORECASE | re.MULTILINE
+)
 
 
 def robots_allow(robots_txt: str, agent: str, path: str) -> bool:
