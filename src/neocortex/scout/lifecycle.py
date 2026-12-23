@@ -10,10 +10,13 @@ from __future__ import annotations
 # `overall_score` at or above this counts as a qualified lead.
 QUALIFY_THRESHOLD = 60
 
-# Stages the scoring pipeline itself owns; anything else (outreach_ready,
-# contacted, replied, won, ...) was set by a later step and is preserved.
+# A person already acted; never undo those.
+ACTED = frozenset({"contacted", "replied", "meeting_booked", "won"})
+
+# Stages the scoring pipeline itself owns. outreach_ready is a note, not a
+# person's action, so a later score can take it back. contacted/replied/won stay.
 _EARLY = frozenset({"", "discovered", "researching", "analyzing", "enriching"})
-_PIPELINE = _EARLY | {"contact_found", "qualified"}
+_PIPELINE = _EARLY | {"contact_found", "qualified", "outreach_ready"}
 
 
 def after_research(current: str) -> str:
@@ -23,10 +26,10 @@ def after_research(current: str) -> str:
 
 def after_analysis(previous: str, qualified: bool) -> str:
     previous = (previous or "").lower()
-    if previous not in _PIPELINE:
+    if previous in ACTED or previous not in _PIPELINE:
         return previous
     if qualified:
-        return "qualified"
+        return "outreach_ready" if previous == "outreach_ready" else "qualified"
     return "contact_found" if previous == "contact_found" else "discovered"
 
 

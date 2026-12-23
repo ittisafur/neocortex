@@ -85,8 +85,23 @@ async def test_different_providers_with_same_record_id_are_distinct_rows():
     biz = await businesses.create(name="Acme")
 
     await sources.upsert(business_id=biz["id"], provider="google_places", provider_record_id="123")
-    await sources.upsert(business_id=biz["id"], provider="apollo", provider_record_id="123")
+    await sources.upsert(business_id=biz["id"], provider="hunter", provider_record_id="123")
 
     rows = await sources.list_for_business(biz["id"])
     assert len(rows) == 2
-    assert {r["provider"] for r in rows} == {"google_places", "apollo"}
+    assert {r["provider"] for r in rows} == {"google_places", "hunter"}
+
+
+@pytest.mark.asyncio
+async def test_old_apollo_and_snov_source_names_still_list():
+    # Dropped finders may still be named on rows saved before they were removed.
+    db = FakeD1()
+    businesses = BusinessesRepo(db)
+    sources = BusinessSourcesRepo(db)
+    biz = await businesses.create(name="Acme")
+
+    await sources.upsert(business_id=biz["id"], provider="apollo", provider_record_id="org_1")
+    await sources.upsert(business_id=biz["id"], provider="snov", provider_record_id="sn_1")
+
+    rows = await sources.list_for_business(biz["id"])
+    assert {r["provider"] for r in rows} == {"apollo", "snov"}

@@ -86,14 +86,17 @@ async def _find_businesses(
     env: Any, *, industry: str, geography: dict, max_results: int
 ) -> list[dict[str, Any]]:
     """Ask each source in turn until `max_results` distinct businesses are
-    found. Raises when nothing was found and a source failed."""
+    found, keeping up to that many extras as spares. Search still asks for
+    `max_results` so Google paging stays on today's rule. Raises when
+    nothing was found and a source failed."""
+    keep = max_results * 2
     found: list[dict[str, Any]] = []
     known: list[dict[str, Any]] = []
     answered: set[str] = set()
     failures: list[str] = []
 
     for source in _sources(env):
-        if len(found) >= max_results:
+        if len(found) >= keep:
             break
         # Apify reads the same Google Maps listings, at a higher price.
         if source.name == "apify" and "google_places" in answered:
@@ -111,7 +114,7 @@ async def _find_businesses(
         # Duplicates within one source are left for the caller to count.
         fresh = [i for i in items if not find_duplicate_business_id(i, known)]
         answered.add(source.name)
-        for item in fresh[: max_results - len(found)]:
+        for item in fresh[: keep - len(found)]:
             found.append(item)
             known.append(
                 {
@@ -138,6 +141,224 @@ def _google_place_id(item: dict[str, Any]) -> str:
     return ""
 
 
+# Fields needed later to create a spare; drop the rest so the workflow
+# result stays small and JSON-safe (no None).
+_CANDIDATE_KEYS = (
+    "provider",
+    "provider_record_id",
+    "name",
+    "address",
+    "city",
+    "state",
+    "country",
+    "postal_code",
+    "latitude",
+    "longitude",
+    "phone",
+    "website_url",
+    "domain",
+    "industry",
+    "business_status",
+    "google_maps_uri",
+    "rating",
+    "review_count",
+    "photo_count",
+    "raw_reference",
+)
+_CANDIDATE_NUMS = frozenset(
+    {"latitude", "longitude", "rating", "review_count", "photo_count"}
+)
+
+
+def compact_candidate(item: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in _CANDIDATE_KEYS:
+        value = item.get(key)
+        out[key] = (value or 0) if key in _CANDIDATE_NUMS else (value or "")
+    return out
+
+
+def candidate_key(item: dict[str, Any]) -> str:
+    return (
+        item.get("provider_record_id")
+        or normalize_domain(item.get("domain") or item.get("website_url") or "")
+        or normalize_phone(item.get("phone") or "")
+        or f"{item.get('name', '')}|{item.get('address', '')}"
+    )
+
+
+def pick_spare(spares: list[dict[str, Any]], city: str) -> dict[str, Any] | None:
+    """Next spare for an unreadable site: one with a website, same city if left."""
+    with_site = [row for row in spares if row.get("website_url")]
+    if not with_site:
+        return None
+    want = (city or "").strip().lower()
+    if want:
+        same = [row for row in with_site if (row.get("city") or "").strip().lower() == want]
+        if same:
+            return same[0]
+    return with_site[0]
+
+
+def _dedupe_row(business_id: str, item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": business_id,
+        "google_place_id": _google_place_id(item),
+        "domain": item.get("domain") or "",
+        "phone": item.get("phone") or "",
+        "name": item.get("name") or "",
+        "address": item.get("address") or "",
+    }
+
+
+async def _refresh_gbp_claim(
+    businesses: BusinessesRepo,
+    business_id: str,
+    item: dict[str, Any],
+    gbp_state: dict[str, bool],
+) -> None:
+    provider_record_id = item.get("provider_record_id") or ""
+    claim_status = "unknown"
+    snippet = ""
+
+    if provider_record_id.startswith(_MOCK_PROVIDER_RECORD_PREFIX):
+        claim_status = "unknown"
+        snippet = "mock_skip"
+    elif gbp_state.get("rate_limited"):
+        heuristic = infer_claim_from_places_signals(
+            review_count=item.get("review_count") or 0,
+            photo_count=item.get("photo_count") or 0,
+            has_website=bool(item.get("website_url")),
+            rating=item.get("rating") or 0,
+        )
+        if heuristic:
+            claim_status = heuristic.get("status", "unknown")
+            snippet = heuristic.get("snippet", "")
+        else:
+            snippet = "skipped_rate_limit"
+    else:
+        try:
+            await asyncio.sleep(_GBP_CLAIM_PACE_SECONDS)
+            claim = await scrape_gbp_claim_status(
+                provider_record_id, item.get("google_maps_uri") or ""
+            )
+            claim_snippet = claim.get("snippet", "") or ""
+            if claim_snippet in ("http_429", "http_503"):
+                gbp_state["rate_limited"] = True
+                heuristic = infer_claim_from_places_signals(
+                    review_count=item.get("review_count") or 0,
+                    photo_count=item.get("photo_count") or 0,
+                    has_website=bool(item.get("website_url")),
+                    rating=item.get("rating") or 0,
+                )
+                if heuristic:
+                    claim_status = heuristic.get("status", "unknown")
+                    snippet = f"{heuristic.get('snippet', '')}|{claim_snippet}"
+                else:
+                    claim_status = claim.get("status", "unknown")
+                    snippet = claim_snippet
+            else:
+                claim_status = claim.get("status", "unknown")
+                snippet = claim_snippet
+        except Exception:  # noqa: BLE001 - best-effort, matches TS's console.warn-and-continue
+            pass
+
+    await businesses.update_gbp_claim(
+        business_id,
+        claim_status=claim_status,
+        snippet=snippet,
+        business_status=item.get("business_status") or "",
+        google_maps_uri=item.get("google_maps_uri") or "",
+        rating=item.get("rating") or 0,
+        review_count=item.get("review_count") or 0,
+        photo_count=item.get("photo_count") or 0,
+    )
+
+
+async def ingest_candidate(
+    env: Any,
+    campaign_id: str,
+    item: dict[str, Any],
+    *,
+    industry: str,
+    existing_rows: list[dict[str, Any]] | None = None,
+    gbp_state: dict[str, bool] | None = None,
+) -> dict[str, Any]:
+    """Create or link one candidate and attach it. A retry reuses the duplicate."""
+    db = D1(env.DB)
+    businesses = BusinessesRepo(db)
+    sources = BusinessSourcesRepo(db)
+    leads = CampaignLeadsRepo(db)
+    rows = existing_rows if existing_rows is not None else await businesses.list_existing_for_dedupe()
+    state = gbp_state if gbp_state is not None else {"rate_limited": False}
+
+    duplicate_id = find_duplicate_business_id(item, rows)
+    if duplicate_id:
+        await sources.upsert(
+            business_id=duplicate_id,
+            provider=item.get("provider") or "",
+            provider_record_id=item.get("provider_record_id") or "",
+            raw_reference=item.get("raw_reference") or item.get("provider_record_id") or "",
+        )
+        await leads.attach(campaign_id=campaign_id, business_id=duplicate_id)
+        if _google_place_id(item):
+            await _refresh_gbp_claim(businesses, duplicate_id, item, state)
+        return {
+            "business_id": duplicate_id,
+            "created": False,
+            "linked_existing": True,
+            "website_url": item.get("website_url") or "",
+        }
+
+    business = await businesses.create(
+        name=item.get("name") or "",
+        domain=item.get("domain") or "",
+        website_url=item.get("website_url") or "",
+        industry=item.get("industry") or industry,
+        country=item.get("country") or "",
+        state=item.get("state") or "",
+        city=item.get("city") or "",
+        postal_code=item.get("postal_code") or "",
+        address=item.get("address") or "",
+        latitude=item.get("latitude") or 0,
+        longitude=item.get("longitude") or 0,
+        phone=item.get("phone") or "",
+        google_place_id=_google_place_id(item),
+        business_status=item.get("business_status") or "",
+        google_maps_uri=item.get("google_maps_uri") or "",
+        rating=item.get("rating") or 0,
+        review_count=item.get("review_count") or 0,
+        photo_count=item.get("photo_count") or 0,
+        source=item.get("provider") or "manual",
+        lifecycle_status="discovered",
+    )
+    rows.append(_dedupe_row(business["id"], item))
+    await sources.upsert(
+        business_id=business["id"],
+        provider=item.get("provider") or "",
+        provider_record_id=item.get("provider_record_id") or "",
+        raw_reference=item.get("raw_reference") or item.get("provider_record_id") or "",
+    )
+    await leads.attach(campaign_id=campaign_id, business_id=business["id"])
+    if _google_place_id(item):
+        await _refresh_gbp_claim(businesses, business["id"], item, state)
+    return {
+        "business_id": business["id"],
+        "created": True,
+        "linked_existing": False,
+        "website_url": item.get("website_url") or "",
+    }
+
+
+async def attach_spare_candidate(
+    env: Any, campaign_id: str, item: dict[str, Any]
+) -> dict[str, Any]:
+    """Create, link and attach one spare. Safe if the workflow step retries."""
+    campaign = await CampaignsRepo(D1(env.DB)).get(campaign_id)
+    industry = (campaign or {}).get("industry") or ""
+    return await ingest_candidate(env, campaign_id, item, industry=industry)
+
+
 async def run_campaign_discovery(
     env: Any,
     campaign_id: str,
@@ -156,13 +377,14 @@ async def run_campaign_discovery(
 
     Returns `{"discovered", "created", "linked_existing",
     "skipped_duplicates_in_batch"}`. With `research=False` the website
-    research is left to the caller and the ids to research (including unscored
-    leads from earlier runs) are added as `"research_targets"` (`DiscoveryWorkflow` runs one step per business).
+    research is left to the caller: `"research_targets"` are this run's N
+    leads with a website, `"unfinished_targets"` are unscored leads from
+    earlier runs, and `"spare_candidates"` are compact dicts used only to
+    replace an unreadable site (`DiscoveryWorkflow` runs one step per business).
     """
     db = D1(env.DB)
     campaigns = CampaignsRepo(db)
     businesses = BusinessesRepo(db)
-    sources = BusinessSourcesRepo(db)
     leads = CampaignLeadsRepo(db)
 
     campaign = await campaigns.get(campaign_id)
@@ -179,149 +401,48 @@ async def run_campaign_discovery(
     )
 
     existing_rows = await businesses.list_existing_for_dedupe()
-
-    # Per-run GBP rate-limit flag — mirrors `DiscoveryService.gbpRateLimited`,
-    # an instance field that lives for exactly one `runCampaignDiscovery`
-    # call (a new `DiscoveryService` is constructed per request/run in the
-    # TS too). Threaded via `nonlocal` into the closure below instead.
-    gbp_rate_limited = False
-
-    async def _refresh_gbp_claim(business_id: str, item: dict[str, Any]) -> None:
-        nonlocal gbp_rate_limited
-        provider_record_id = item.get("provider_record_id") or ""
-        claim_status = "unknown"
-        snippet = ""
-
-        if provider_record_id.startswith(_MOCK_PROVIDER_RECORD_PREFIX):
-            claim_status = "unknown"
-            snippet = "mock_skip"
-        elif gbp_rate_limited:
-            heuristic = infer_claim_from_places_signals(
-                review_count=item.get("review_count") or 0,
-                photo_count=item.get("photo_count") or 0,
-                has_website=bool(item.get("website_url")),
-                rating=item.get("rating") or 0,
-            )
-            if heuristic:
-                claim_status = heuristic.get("status", "unknown")
-                snippet = heuristic.get("snippet", "")
-            else:
-                snippet = "skipped_rate_limit"
-        else:
-            try:
-                await asyncio.sleep(_GBP_CLAIM_PACE_SECONDS)
-                claim = await scrape_gbp_claim_status(
-                    provider_record_id, item.get("google_maps_uri") or ""
-                )
-                claim_snippet = claim.get("snippet", "") or ""
-                if claim_snippet in ("http_429", "http_503"):
-                    gbp_rate_limited = True
-                    heuristic = infer_claim_from_places_signals(
-                        review_count=item.get("review_count") or 0,
-                        photo_count=item.get("photo_count") or 0,
-                        has_website=bool(item.get("website_url")),
-                        rating=item.get("rating") or 0,
-                    )
-                    if heuristic:
-                        claim_status = heuristic.get("status", "unknown")
-                        snippet = f"{heuristic.get('snippet', '')}|{claim_snippet}"
-                    else:
-                        claim_status = claim.get("status", "unknown")
-                        snippet = claim_snippet
-                else:
-                    claim_status = claim.get("status", "unknown")
-                    snippet = claim_snippet
-            except Exception:  # noqa: BLE001 - best-effort, matches TS's console.warn-and-continue
-                pass
-
-        await businesses.update_gbp_claim(
-            business_id,
-            claim_status=claim_status,
-            snippet=snippet,
-            business_status=item.get("business_status") or "",
-            google_maps_uri=item.get("google_maps_uri") or "",
-            rating=item.get("rating") or 0,
-            review_count=item.get("review_count") or 0,
-            photo_count=item.get("photo_count") or 0,
-        )
+    gbp_state = {"rate_limited": False}
 
     seen_in_batch: set[str] = set()
     created = 0
     linked_existing = 0
     skipped_duplicates_in_batch = 0
-    # (business_id, website_url) pairs to best-effort research afterwards.
-    research_targets: list[tuple[str, str]] = []
+    unique: list[dict[str, Any]] = []
 
     for item in discovered:
-        batch_key = (
-            item.get("provider_record_id")
-            or normalize_domain(item.get("domain") or item.get("website_url") or "")
-            or normalize_phone(item.get("phone") or "")
-            or f"{item.get('name', '')}|{item.get('address', '')}"
-        )
+        batch_key = candidate_key(item)
         if batch_key in seen_in_batch:
             skipped_duplicates_in_batch += 1
             continue
         seen_in_batch.add(batch_key)
+        unique.append(item)
 
-        duplicate_id = find_duplicate_business_id(item, existing_rows)
-        if duplicate_id:
-            await sources.upsert(
-                business_id=duplicate_id,
-                provider=item.get("provider") or "",
-                provider_record_id=item.get("provider_record_id") or "",
-                raw_reference=item.get("raw_reference") or item.get("provider_record_id") or "",
-            )
-            await leads.attach(campaign_id=campaign_id, business_id=duplicate_id)
-            if _google_place_id(item):
-                await _refresh_gbp_claim(duplicate_id, item)
+    # Asking for N attaches N. Leftovers stay as spare candidates until a
+    # researched site turns out unreadable.
+    primaries = unique[:max_results]
+    spare_items = unique[max_results:]
+    research_targets: list[tuple[str, str, str]] = []
+
+    for item in primaries:
+        attached = await ingest_candidate(
+            env,
+            campaign_id,
+            item,
+            industry=campaign["industry"],
+            existing_rows=existing_rows,
+            gbp_state=gbp_state,
+        )
+        if attached["created"]:
+            created += 1
+        if attached["linked_existing"]:
             linked_existing += 1
-            research_targets.append((duplicate_id, item.get("website_url") or ""))
-            continue
-
-        business = await businesses.create(
-            name=item.get("name") or "",
-            domain=item.get("domain") or "",
-            website_url=item.get("website_url") or "",
-            industry=item.get("industry") or campaign["industry"],
-            country=item.get("country") or "",
-            state=item.get("state") or "",
-            city=item.get("city") or "",
-            postal_code=item.get("postal_code") or "",
-            address=item.get("address") or "",
-            latitude=item.get("latitude") or 0,
-            longitude=item.get("longitude") or 0,
-            phone=item.get("phone") or "",
-            google_place_id=_google_place_id(item),
-            business_status=item.get("business_status") or "",
-            google_maps_uri=item.get("google_maps_uri") or "",
-            rating=item.get("rating") or 0,
-            review_count=item.get("review_count") or 0,
-            photo_count=item.get("photo_count") or 0,
-            source=item.get("provider") or "manual",
-            lifecycle_status="discovered",
+        research_targets.append(
+            (
+                attached["business_id"],
+                attached["website_url"],
+                item.get("city") or "",
+            )
         )
-        existing_rows.append(
-            {
-                "id": business["id"],
-                "google_place_id": _google_place_id(item),
-                "domain": item.get("domain") or "",
-                "phone": item.get("phone") or "",
-                "name": item.get("name") or "",
-                "address": item.get("address") or "",
-            }
-        )
-        await sources.upsert(
-            business_id=business["id"],
-            provider=item.get("provider") or "",
-            provider_record_id=item.get("provider_record_id") or "",
-            raw_reference=item.get("raw_reference") or item.get("provider_record_id") or "",
-        )
-        await leads.attach(campaign_id=campaign_id, business_id=business["id"])
-        if _google_place_id(item):
-            await _refresh_gbp_claim(business["id"], item)
-        created += 1
-        research_targets.append((business["id"], item.get("website_url") or ""))
 
     # Only a draft becomes active: rewriting any other status (paused, or the
     # imported `ACTIVE`) would switch autopilot's recurring paid searches on.
@@ -341,22 +462,64 @@ async def run_campaign_discovery(
         "linked_existing": linked_existing,
         "skipped_duplicates_in_batch": skipped_duplicates_in_batch,
     }
+    primary_sites = [bid for bid, url, _city in research_targets if url]
+    spare_candidates = [compact_candidate(item) for item in spare_items]
     if not research:
         # Leads an earlier run left unscored are finished along with the new ones.
         unfinished = await leads.list_unscored_with_website(campaign_id)
-        result["research_targets"] = list(
-            dict.fromkeys([bid for bid, url in research_targets if url] + unfinished)
-        )
+        taken = set(primary_sites)
+        result["research_targets"] = primary_sites
+        result["unfinished_targets"] = [bid for bid in unfinished if bid not in taken]
+        result["spare_candidates"] = spare_candidates
+        result["wanted"] = max_results
         return result
 
+    from neocortex.db.repos.business_research import BusinessResearchRepo
     from neocortex.scout.research import run_business_research
 
-    for business_id, website_url in research_targets:
-        if not website_url:
-            continue
+    research_repo = BusinessResearchRepo(db)
+    readable = 0
+    unreadable: list[tuple[str, str]] = []
+
+    async def _research(business_id: str) -> bool:
         try:
             await run_business_research(env, business_id)
         except Exception:  # noqa: BLE001 - best-effort, matches TS's console.warn-and-continue
-            pass
+            return False
+        row = await research_repo.get_by_business_id(business_id)
+        return bool(row) and row.get("research_status") == "completed"
 
+    city_of = {bid: city for bid, _url, city in research_targets}
+    for business_id in primary_sites:
+        if await _research(business_id):
+            readable += 1
+        else:
+            unreadable.append((business_id, city_of.get(business_id) or ""))
+
+    remaining = list(spare_candidates)
+    for _blocked_id, city in unreadable:
+        while readable < max_results and remaining:
+            spare = pick_spare(remaining, city)
+            if spare is None:
+                break
+            remaining.remove(spare)
+            attached = await ingest_candidate(
+                env,
+                campaign_id,
+                spare,
+                industry=campaign["industry"],
+                existing_rows=existing_rows,
+                gbp_state=gbp_state,
+            )
+            if attached["created"]:
+                created += 1
+            if attached["linked_existing"]:
+                linked_existing += 1
+            if attached["website_url"] and await _research(attached["business_id"]):
+                readable += 1
+                break
+            # Spare also unreadable: it stays for manual review; try another.
+
+    result["created"] = created
+    result["linked_existing"] = linked_existing
     return result

@@ -225,7 +225,7 @@ class GooglePlacesProvider:
                     if any(by_city) or city_rows:
                         if city_rows:
                             by_city.append(city_rows)
-                        return _pick_businesses(by_city, max_results)
+                        return _pick_businesses(by_city, max_results * 2)
                     raise
                 data = await self._search_page(body)
                 for place in data.get("places") or []:
@@ -248,7 +248,8 @@ class GooglePlacesProvider:
 
             by_city.append(city_rows)
 
-        return _pick_businesses(by_city, max_results)
+        # Same pages as a run of `max_results`; extras are spares for blocked sites.
+        return _pick_businesses(by_city, max_results * 2)
 
     async def _search_page(self, body: dict[str, Any]) -> dict[str, Any]:
         response = await fetch(

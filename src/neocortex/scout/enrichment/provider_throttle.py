@@ -15,7 +15,7 @@ ThrottleDenyReason = Literal["rpm", "daily_cap", "cooldown"]
 ProviderKind = Literal["finder", "verifier", "ai", "free"]
 
 FINDER_PROVIDERS = frozenset(
-    {"pdl", "hunter", "apollo", "snov", "web_search", "tomba", "treg"}
+    {"pdl", "hunter", "web_search", "tomba", "treg"}
 )
 VERIFIER_PROVIDERS = frozenset(
     {"myaddr", "millionverifier", "zerobounce", "verifalia"}

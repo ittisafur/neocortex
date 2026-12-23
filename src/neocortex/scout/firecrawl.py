@@ -21,7 +21,7 @@ from neocortex.obs import log_error
 from neocortex.scout.enrichment.types import ProviderRotateError, error_detail
 from neocortex.scout.free_tier import secret, spend
 from neocortex.scout.ssrf import assert_safe_url, is_safe_url
-from neocortex.scout.website_fetcher import MAX_BYTES, robots_allow
+from neocortex.scout.website_fetcher import MAX_BYTES, looks_like_html, robots_allow
 
 _SCRAPE_URL = "https://api.firecrawl.dev/v2/scrape"
 _TIMEOUT_MS = 30_000
@@ -190,6 +190,8 @@ def _to_page(url: str, data: dict[str, Any]) -> dict[str, Any]:
         error = f"Unsupported content-type: {content_type[:100]}"
     elif _is_challenge(html):
         error = "Site shows a bot challenge"
+    elif html.strip() and not looks_like_html(html):
+        error = "Not HTML"
     elif not readable:
         error = "No readable content"
     if not error:

@@ -64,9 +64,10 @@ async def _find(monkeypatch, env, sources, max_results=3):
 
 @pytest.mark.asyncio
 async def test_enough_google_results_spend_no_backup(monkeypatch):
-    google = _Source("google_places", [_biz("google_places", n) for n in range(3)])
+    google = _Source("google_places", [_biz("google_places", n) for n in range(6)])
     backup = _Source("geoapify", [_biz("geoapify", 1)])
-    assert len(await _find(monkeypatch, _env(), [google, backup])) == 3
+    # N=3 plus up to 3 spares from the same search; Google already filled that.
+    assert len(await _find(monkeypatch, _env(), [google, backup])) == 6
     assert backup.calls == 0
 
 
@@ -78,7 +79,12 @@ async def test_backup_tops_up_without_repeating_a_business(monkeypatch):
         [_biz("geoapify", 1, phone="+1 512 555 0100"), _biz("geoapify", 2), _biz("geoapify", 3)],
     )
     found = await _find(monkeypatch, _env(), [google, backup], max_results=2)
-    assert [b["provider_record_id"] for b in found] == ["google_places-1", "geoapify-2"]
+    # Duplicate phone is dropped; extras fill the spare slots.
+    assert [b["provider_record_id"] for b in found] == [
+        "google_places-1",
+        "geoapify-2",
+        "geoapify-3",
+    ]
 
 
 @pytest.mark.asyncio

@@ -45,7 +45,7 @@ Never commit a key. For local development, put keys in `.dev.vars`, which git ig
 2. **Read the website:** our own reader goes first. Firecrawl runs only when a page is broken or needs JavaScript, never when a site blocks bots or its `robots.txt` says no.
 3. **Qualify:** the lead is scored against the ICP.
 4. **Find the owner:** one web search per lead, using the first search service with allowance left. A person is kept only when the result names both this company and an owner-level title.
-5. **Find the email:** the owner's name goes to PDL, Hunter, Tomba, Apollo, Snov and Treg in that order, stopping at the first email found.
+5. **Find the email:** the owner's name goes to PDL, Hunter, Tomba and Treg in that order, stopping at the first email found.
 6. **Check the email:** Verifalia, MillionVerifier, ZeroBounce, Treg, then My-Addr. When one is out of credits, too slow (15 seconds) or can't decide, the next one is asked. A "valid" or "accepts all mail" result is reused for 30 days. Emails nobody could decide are tried again the next day.
 
 Steps 4 to 6 skip leads that scored below the qualifying mark or whose website could not be read (the campaign page lists those for a manual look), so allowances go to leads worth contacting. Running enrichment by hand on a lead always does the full lookup.

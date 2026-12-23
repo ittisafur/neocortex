@@ -30,6 +30,7 @@ from neocortex.db.repos.profiles import ProfilesRepo
 from neocortex.knowledge.icp_generation import extract_json
 from neocortex.llm.complete import chat_complete
 from neocortex.llm.prompts import seller_framing
+from neocortex.scout.lifecycle import ACTED, QUALIFY_THRESHOLD
 
 _MAX_TOKENS = 800
 _DOSSIER_SYSTEM = (
@@ -132,9 +133,24 @@ async def run_generate_dossier(
     if business is None:
         raise ValueError("Business not found")
 
-    if not force:
-        existing = await dossiers.get_by_business_id(business_id)
+    score_row = await LeadScoresRepo(db).get_by_business_id(business_id)
+    existing = await dossiers.get_by_business_id(business_id)
+    rejected = (
+        score_row is not None
+        and float(score_row.get("overall_score") or 0) < QUALIFY_THRESHOLD
+    )
+    # Automatic runs refuse a rejected lead; a person pressing the button still gets a note.
+    if rejected and not force:
         if existing and existing.get("status") == "ready":
+            await dossiers.set_status(business_id, "stale")
+            existing = await dossiers.get_by_business_id(business_id)
+        return {"skipped": True, "reason": "not_qualified", "dossier": existing}
+
+    if not force and existing and existing.get("status") == "ready":
+        scored_at = str((score_row or {}).get("scored_at") or "")
+        note_at = str(existing.get("updated_at") or "")
+        # A later re-score needs a new note; an older note is not current.
+        if not scored_at or note_at >= scored_at:
             return {"skipped": True, "dossier": existing}
 
     resolved_campaign_id = campaign_id or ""
@@ -157,7 +173,6 @@ async def run_generate_dossier(
 
     pains = await PainPointsRepo(db).list_for_business(business_id)
     opps = await OpportunitiesRepo(db).list_for_business(business_id)
-    score_row = await LeadScoresRepo(db).get_by_business_id(business_id)
     contact_rows = await ContactsRepo(db).list_for_business(business_id)
 
     gbp_gaps: list[str] = []
@@ -296,6 +311,8 @@ async def run_generate_dossier(
         raw_json=raw,
     )
 
-    await businesses.set_lifecycle_status(business_id, "outreach_ready")
+    current = (business.get("lifecycle_status") or "").lower()
+    if current not in ACTED:
+        await businesses.set_lifecycle_status(business_id, "outreach_ready")
 
     return {"ok": True, "skipped": False, "dossier": dossier}

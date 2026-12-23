@@ -23,7 +23,6 @@ from datetime import datetime, timezone
 from typing import Any
 
 from neocortex.db.d1 import D1
-from neocortex.scout.enrichment.apollo import ApolloProvider
 from neocortex.scout.enrichment.decision_makers import DecisionMakerFinder
 from neocortex.scout.enrichment.hunter import HunterProvider
 from neocortex.scout.enrichment.millionverifier import MillionVerifierProvider
@@ -33,7 +32,6 @@ from neocortex.scout.enrichment.provider_throttle import (
     create_provider_throttle,
     provider_kind,
 )
-from neocortex.scout.enrichment.snov import SnovProvider
 from neocortex.scout.enrichment.tomba import TombaProvider
 from neocortex.scout.enrichment.treg import TregProvider, TregVerifier
 from neocortex.scout.enrichment.types import (
@@ -92,8 +90,6 @@ class EnrichmentRouter:
             PdlProvider(env),
             HunterProvider(env),
             TombaProvider(env),
-            ApolloProvider(env),
-            SnovProvider(env),
             TregProvider(env),
         ]
         self.verifiers = [

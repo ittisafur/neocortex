@@ -58,6 +58,15 @@ class LeadDossiersRepo:
         )
         return _map_row(row) if row else None
 
+    async def set_status(self, business_id: str, status: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        await self._db.run(
+            "UPDATE lead_dossiers SET status = ?, updated_at = ? WHERE business_id = ?",
+            status or "draft",
+            now,
+            business_id,
+        )
+
     async def upsert(
         self,
         business_id: str,

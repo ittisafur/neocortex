@@ -32,7 +32,7 @@ def test_dedupes_by_email_preferring_higher_confidence() -> None:
             },
             {
                 "email": "A@X.com",
-                "source_provider": "apollo",
+                "source_provider": "tomba",
                 "confidence": 0.9,
                 "full_name": "A Better",
                 "title": "",

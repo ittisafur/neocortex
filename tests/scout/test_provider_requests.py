@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 
 import pytest
 
 import neocortex.scout.enrichment.pdl as pdl
-import neocortex.scout.enrichment.snov as snov
 import neocortex.scout.providers.google_places as google_places
-from neocortex.scout.enrichment.apollo import build_apollo_search_url
 from neocortex.scout.enrichment.types import ProviderRotateError
 from neocortex.scout.website_signals import extract_contact_hits
 
@@ -40,8 +37,6 @@ class _Fetch:
 
 class _Env:
     PDL_API_KEY = "pdl-secret"
-    SNOV_CLIENT_ID = "id"
-    SNOV_CLIENT_SECRET = "secret"
 
 
 _INPUT = {"domain": "acme.test", "titles": ["Owner"]}
@@ -73,29 +68,6 @@ async def test_provider_error_keeps_reason_but_not_secrets(monkeypatch):
     assert "me@corp.test" not in str(err.value)
 
 
-def test_apollo_filters_by_company_domain():
-    url = build_apollo_search_url("acme.test", ["Owner"])
-    assert "q_organization_domains_list%5B%5D=acme.test" in url
-    assert "person_titles%5B%5D=Owner" in url
-
-
-@pytest.mark.asyncio
-async def test_snov_starts_then_polls(monkeypatch):
-    real_sleep = asyncio.sleep
-    monkeypatch.setattr(asyncio, "sleep", lambda *_a: real_sleep(0))
-    fetch = _Fetch(
-        _Res({"access_token": "t"}),
-        _Res({"meta": {"task_hash": "h1"}}),
-        _Res({"status": "in progress"}),
-        _Res({"status": "completed", "data": [{"email": "A@acme.test"}]}),
-    )
-    monkeypatch.setattr(snov, "fetch", fetch)
-    people = await snov.SnovProvider(_Env()).find_people(_INPUT)
-    assert [p["email"] for p in people] == ["a@acme.test"]
-    assert fetch.calls[1][0].endswith("/domain-emails/start?domain=acme.test")
-    assert fetch.calls[2][0].endswith("/domain-emails/result/h1")
-
-
 @pytest.mark.asyncio
 async def test_places_follows_next_page(monkeypatch):
     def page(start, token=""):
@@ -110,7 +82,7 @@ async def test_places_follows_next_page(monkeypatch):
     found = await google_places.GooglePlacesProvider("k").search_businesses(
         industry="HVAC", geography={"country": "US"}, max_results=30
     )
-    assert len(found) == 30
+    assert len(found) == 40  # same two pages; extras are replacement spares
     assert json.loads(fetch.calls[1][1]["body"])["pageToken"] == "p2"
     assert "nextPageToken" in fetch.calls[0][1]["headers"]["X-Goog-FieldMask"]
 

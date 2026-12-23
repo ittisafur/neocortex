@@ -18,11 +18,8 @@ def _mock_env(**overrides: Any) -> SimpleNamespace:
     attrs: dict[str, Any] = {
         "DB": FakeRawD1Binding(),
         "CACHE": create_memory_kv(),
-        "APOLLO_API_KEY": "",
         "PDL_API_KEY": "",
         "HUNTER_API_KEY": "",
-        "SNOV_CLIENT_ID": "",
-        "SNOV_CLIENT_SECRET": "",
         "MY_ADDR_API_SECRET": "",
         "MILLIONVERIFIER_API_KEY": "",
         "ZEROBOUNCE_API_KEY": "",
@@ -92,8 +89,6 @@ def test_orders_finders() -> None:
         "pdl",
         "hunter",
         "tomba",
-        "apollo",
-        "snov",
         "treg",
     ]
 

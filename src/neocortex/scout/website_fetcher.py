@@ -51,6 +51,17 @@ _BOT_NAME = "NeocortexScoutBot"
 _DISALLOW_ALL_RE = re.compile(
     r"^([ \t]*disallow[ \t]*:)[ \t]*/?\*+[ \t]*\r?$", re.IGNORECASE | re.MULTILINE
 )
+# A real page has a tag. `?` is omitted so `<?php` is not treated as HTML.
+_HTML_MARK_RE = re.compile(r"<[A-Za-z!/]")
+
+
+def looks_like_html(text: str) -> bool:
+    """True for sloppy but real HTML. PHP source and other non-HTML text are not."""
+    raw = text or ""
+    # `<?php` pages often embed tags later; the opening still means source, not a page.
+    if raw.lstrip().lower().startswith("<?php"):
+        return False
+    return bool(_HTML_MARK_RE.search(raw))
 
 
 def robots_allow(robots_txt: str, agent: str, path: str) -> bool:
@@ -141,6 +152,10 @@ async def _fetch_with_redirects(start_url: str, *, allow_text: bool = False) -> 
                 }
 
             html = await _read_limited(response) if 200 <= status < 300 else ""
+            error = ""
+            # 200 with PHP source or plain text is not a readable page.
+            if html and not allow_text and not looks_like_html(html):
+                html, error = "", "Not HTML"
             return {
                 "url": start_url,
                 "path": path,
@@ -148,7 +163,7 @@ async def _fetch_with_redirects(start_url: str, *, allow_text: bool = False) -> 
                 "final_url": current,
                 "content_type": content_type,
                 "html": html,
-                "error": "",
+                "error": error,
             }
         except Exception as exc:  # noqa: BLE001 - surfaced into the page's `error` field
             return {

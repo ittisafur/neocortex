@@ -495,8 +495,13 @@ export function BusinessDetailPage() {
           {dossier ? (
             <div className="mt-3 space-y-2 text-sm">
               <p>
-                <Badge variant="outline">{dossier.status}</Badge>
+                <Badge variant={dossier.status === "stale" ? "warn" : "outline"}>
+                  {dossier.status === "stale" ? "outdated" : dossier.status}
+                </Badge>
               </p>
+              {dossier.status === "stale" ? (
+                <p className="text-sm text-warn">This note is outdated.</p>
+              ) : null}
               <p className="text-ink/80">
                 <span className="text-ink/45">Angle:</span> {dossier.angle || "—"}
               </p>

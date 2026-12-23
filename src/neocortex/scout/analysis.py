@@ -18,6 +18,7 @@ from typing import Any
 from neocortex.db.d1 import D1
 from neocortex.db.repos.business_research import BusinessResearchRepo
 from neocortex.db.repos.businesses import BusinessesRepo
+from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
 from neocortex.db.repos.lead_scores import LeadScoresRepo
 from neocortex.db.repos.opportunities import OpportunitiesRepo
 from neocortex.db.repos.pain_points import PainPointsRepo
@@ -202,6 +203,11 @@ async def run_business_analysis(
         await businesses.set_lifecycle_status(
             business_id, after_analysis(previous_lifecycle, qualified)
         )
+        if not qualified:
+            # An old note must not stay ready after the lead is rejected.
+            dossier = await LeadDossiersRepo(db).get_by_business_id(business_id)
+            if dossier and dossier.get("status") == "ready":
+                await LeadDossiersRepo(db).set_status(business_id, "stale")
 
         await research_repo.upsert(
             business_id, research_summary=str(analysis.get("summary") or "")

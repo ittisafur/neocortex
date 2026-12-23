@@ -50,9 +50,9 @@ async def test_enforces_rpm_for_paid_finders() -> None:
 @pytest.mark.asyncio
 async def test_enforces_daily_credit_cap() -> None:
     t = _throttle(ENRICH_FINDER_RPM="100", ENRICH_FINDER_DAY_CREDITS="2")
-    assert (await t.try_acquire("apollo"))["allowed"] is True
-    assert (await t.try_acquire("apollo"))["allowed"] is True
-    denied = await t.try_acquire("apollo")
+    assert (await t.try_acquire("tomba"))["allowed"] is True
+    assert (await t.try_acquire("tomba"))["allowed"] is True
+    denied = await t.try_acquire("tomba")
     assert denied["allowed"] is False
     assert denied["reason"] == "daily_cap"  # type: ignore[typeddict-item]
 
@@ -60,8 +60,8 @@ async def test_enforces_daily_credit_cap() -> None:
 @pytest.mark.asyncio
 async def test_blocks_during_cooldown_after_429() -> None:
     t = _throttle(ENRICH_FINDER_RPM="100", ENRICH_FINDER_DAY_CREDITS="100")
-    await t.mark_cooldown("snov", 60)
-    denied = await t.try_acquire("snov")
+    await t.mark_cooldown("pdl", 60)
+    denied = await t.try_acquire("pdl")
     assert denied["allowed"] is False
     assert denied["reason"] == "cooldown"  # type: ignore[typeddict-item]
 

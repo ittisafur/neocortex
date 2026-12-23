@@ -26,7 +26,9 @@ SYSTEM = """You are Neocortex's ICP architect: you design Ideal Customer Profile
 Given a company knowledge base and a short operator prompt, produce a structured ICP JSON.
 Be specific and actionable for local/B2B outbound (discovery campaigns + voice/email outreach).
 Write call_opener, email_opener, messaging_angles and objection_handlers in the seller's own voice, following the "Seller:" line in the company context (independent freelancer: "I"; agency: "we" / "our team").
-Openers are written before any website is read: never say 'I noticed' or claim a fault. company_size_signals must be checkable, e.g. 'under 300 Google reviews', not 'small business'.
+company_size_signals use facts we have: Google review count and number of locations. For small local businesses say "under 500 Google reviews" unless the operator gives a number, and never below 100.
+disqualifiers are only those the operator named, plus ones checkable from a website or Google listing (franchise, existing online booking, wrong trade, outside the area). Never judge design or age.
+Openers have no brackets or placeholders, and make no claim about the reader.
 target_industries, geographies and discovery_hints describe the CUSTOMERS to find, as named in the operator's title and prompt. Those always win over the seller's own location, service areas and industries, which only apply when the operator names none.
 Return ONLY valid JSON matching this shape:
 {
@@ -45,7 +47,23 @@ Return ONLY valid JSON matching this shape:
 
 _REQUIRED_KEYS = ("target_industries", "geographies", "pain_hypotheses")
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```")
+_PLACEHOLDER_RE = re.compile(r"\[[^\[\]]+\]")
+_GREETING_PLACEHOLDER_RE = re.compile(
+    r"^(?:(?:hi|hello|hey|dear)\s+)?\[[^\[\]]+\]", re.IGNORECASE
+)
 _MAX_TOKENS = 2048
+
+
+def _strip_opener_placeholders(text: str) -> str:
+    """Drop `[...]` tokens from an opener: a leading greeting becomes 'Hi there'."""
+    raw = str(text or "")
+    if not _PLACEHOLDER_RE.search(raw):
+        return raw
+    replaced = _GREETING_PLACEHOLDER_RE.sub("Hi there", raw, count=1)
+    cleaned = _PLACEHOLDER_RE.sub("", replaced)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    return cleaned.strip()
 
 
 def extract_json(raw: str) -> dict:
@@ -199,6 +217,9 @@ async def generate_icp(env: Any, *, profile_id: str, prompt: str, title: str = "
             parsed = candidate
         except (ValueError, TypeError) as exc:
             raise ValueError(f"ICP generation failed after repair: {exc}") from exc
+
+    parsed["call_opener"] = _strip_opener_placeholders(parsed.get("call_opener") or "")
+    parsed["email_opener"] = _strip_opener_placeholders(parsed.get("email_opener") or "")
 
     title = title.strip()
     if not title:

@@ -289,23 +289,75 @@ class DiscoveryWorkflow(WorkflowEntrypoint):
 
         research_failed = 0
         dossiers = 0
-        for business_id in result.get("research_targets") or []:
+        readable = 0
+        created = int(result.get("created") or 0)
+        linked_existing = int(result.get("linked_existing") or 0)
+        wanted = int(result.get("wanted") or 0)
+
+        async def _after_lead(lead: dict) -> None:
+            nonlocal dossiers
+            if lead.get("qualified"):
+                try:
+                    await self._dossier_step(step, lead["business_id"], campaign_id)()
+                    dossiers += 1
+                except Exception as exc:
+                    log_error("lead_dossier_failed", exc, business_id=lead["business_id"])
+
+        async def _research_one(business_id: str, *, count_readable: bool) -> dict:
+            nonlocal research_failed, readable
             try:
                 lead = await self._research_step(step, business_id)()
             except Exception as exc:
                 research_failed += 1
                 log_error("lead_research_failed", exc, business_id=business_id)
-                continue
-            if not lead["qualified"]:
-                continue
-            try:
-                await self._dossier_step(step, business_id, campaign_id)()
-                dossiers += 1
-            except Exception as exc:
-                log_error("lead_dossier_failed", exc, business_id=business_id)
+                return {"business_id": business_id, "readable": False, "qualified": False, "city": ""}
+            if count_readable and lead.get("readable"):
+                readable += 1
+            await _after_lead(lead)
+            return lead
+
+        unreadable: list[dict] = []
+        for business_id in result.get("research_targets") or []:
+            lead = await _research_one(business_id, count_readable=True)
+            if not lead.get("readable"):
+                unreadable.append(lead)
+        # Earlier unscored leads are finished, but they do not count toward N.
+        for business_id in result.get("unfinished_targets") or []:
+            await _research_one(business_id, count_readable=False)
+
+        from neocortex.scout.discovery import pick_spare
+
+        remaining = list(result.get("spare_candidates") or [])
+        for blocked in unreadable:
+            while wanted and readable < wanted and remaining:
+                spare = pick_spare(remaining, blocked.get("city") or "")
+                if spare is None:
+                    break
+                remaining.remove(spare)
+                try:
+                    lead = await self._spare_step(step, campaign_id, spare)()
+                except Exception as exc:
+                    research_failed += 1
+                    log_error("lead_spare_failed", exc, campaign_id=campaign_id)
+                    continue
+                if lead.get("created"):
+                    created += 1
+                if lead.get("linked_existing"):
+                    linked_existing += 1
+                if lead.get("readable"):
+                    readable += 1
+                    await _after_lead(lead)
+                    break
+                # Spare also unreadable: it stays for review; try another.
 
         await _record_job(self.env, step, job_id, "completed")
-        return {**result, "research_failed": research_failed, "dossiers": dossiers}
+        return {
+            **result,
+            "created": created,
+            "linked_existing": linked_existing,
+            "research_failed": research_failed,
+            "dossiers": dossiers,
+        }
 
     def _research_step(self, step, business_id):
         @step.do(
@@ -314,17 +366,61 @@ class DiscoveryWorkflow(WorkflowEntrypoint):
         )
         async def research():
             from neocortex.db.d1 import D1
+            from neocortex.db.repos.business_research import BusinessResearchRepo
             from neocortex.db.repos.businesses import BusinessesRepo
             from neocortex.scout.research import run_business_research
 
             await run_business_research(self.env, business_id)
-            business = await BusinessesRepo(D1(self.env.DB)).get(business_id) or {}
+            db = D1(self.env.DB)
+            business = await BusinessesRepo(db).get(business_id) or {}
+            row = await BusinessResearchRepo(db).get_by_business_id(business_id) or {}
+            status = business.get("lifecycle_status") or ""
             return {
                 "business_id": business_id,
-                "qualified": business.get("lifecycle_status") == "qualified",
+                "qualified": status in ("qualified", "outreach_ready"),
+                "readable": row.get("research_status") == "completed",
+                "city": business.get("city") or "",
             }
 
         return research
+
+    def _spare_step(self, step, campaign_id, candidate):
+        from neocortex.scout.discovery import candidate_key
+
+        key = "".join(
+            ch if ch.isalnum() or ch in "-_" else "_"
+            for ch in (candidate_key(candidate) or "spare")
+        )[:80]
+
+        @step.do(
+            f"spare-{key}",
+            config={"retries": {"limit": 1, "delay": "10 seconds"}},
+        )
+        async def use_spare():
+            from neocortex.db.d1 import D1
+            from neocortex.db.repos.business_research import BusinessResearchRepo
+            from neocortex.db.repos.businesses import BusinessesRepo
+            from neocortex.scout.discovery import attach_spare_candidate
+            from neocortex.scout.research import run_business_research
+
+            attached = await attach_spare_candidate(self.env, campaign_id, candidate)
+            business_id = attached["business_id"]
+            if attached.get("website_url"):
+                await run_business_research(self.env, business_id)
+            db = D1(self.env.DB)
+            business = await BusinessesRepo(db).get(business_id) or {}
+            row = await BusinessResearchRepo(db).get_by_business_id(business_id) or {}
+            status = business.get("lifecycle_status") or ""
+            return {
+                "business_id": business_id,
+                "qualified": status in ("qualified", "outreach_ready"),
+                "readable": row.get("research_status") == "completed",
+                "city": business.get("city") or "",
+                "created": bool(attached.get("created")),
+                "linked_existing": bool(attached.get("linked_existing")),
+            }
+
+        return use_spare
 
     def _dossier_step(self, step, business_id, campaign_id):
         @step.do(

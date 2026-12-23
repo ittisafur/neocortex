@@ -17,10 +17,8 @@ import pytest
 from scout_fakes import FakeRawD1Binding
 import neocortex.scout.ai_analysis as ai_analysis
 import neocortex.scout.dossier as dossier
-import neocortex.scout.enrichment.apollo as apollo
 import neocortex.scout.enrichment.hunter as hunter
 import neocortex.scout.enrichment.pdl as pdl
-import neocortex.scout.enrichment.snov as snov
 import neocortex.scout.gbp_claim as gbp_claim
 import neocortex.scout.providers.google_places as google_places
 import neocortex.scout.website_fetcher as website_fetcher
@@ -97,9 +95,6 @@ def world(monkeypatch):
         GOOGLE_MAPS_API_KEY="k",
         PDL_API_KEY="k",
         HUNTER_API_KEY="k",
-        APOLLO_API_KEY="k",
-        SNOV_CLIENT_ID="k",
-        SNOV_CLIENT_SECRET="k",
     )
     w = SimpleNamespace(
         conn=conn,
@@ -120,13 +115,9 @@ def world(monkeypatch):
         w.calls.append(url)
         if "places.googleapis.com" in url:
             return _json({"places": w.places}, w.places_status)
-        if "oauth/access_token" in url:
-            return _json({"access_token": "t"})
         for host, status in (
             ("peopledatalabs", 400),
             ("hunter.io", 401),
-            ("apollo.io", 403),
-            ("snov.io", 403),
         ):
             if host in url:
                 return _json({"error": "refused"}, status)
@@ -143,8 +134,6 @@ def world(monkeypatch):
         gbp_claim,
         pdl,
         hunter,
-        apollo,
-        snov,
     ):
         monkeypatch.setattr(module, "fetch", fetch)
 
@@ -368,3 +357,124 @@ async def test_old_score_of_a_now_unreadable_site_is_not_qualified(world):
     assert (await repo.get_stats(campaign_id))["qualified_leads"] == 1
     world.conn.execute("UPDATE business_research SET research_status = 'failed'")
     assert (await repo.get_stats(campaign_id))["qualified_leads"] == 0
+
+
+@pytest.mark.asyncio
+async def test_unreadable_site_is_replaced_by_a_spare(world):
+    world.places = [
+        _place(1, "Dead Site", "https://dead.test"),
+        _place(2, "Match HVAC", "https://match.test"),
+        _place(3, "Spare HVAC", "https://spare.test"),
+    ]
+
+    async def fetch(url, **_kw):
+        world.calls.append(url)
+        if "places.googleapis.com" in url:
+            return _json({"places": world.places}, world.places_status)
+        if url == "https://match.test/" or url == "https://spare.test/":
+            host = "match.test" if "match" in url else "spare.test"
+            return _Res(f"<title>{host}</title><a href='mailto:info@{host}'>Mail</a>")
+        return _Res("", 404)
+
+    import neocortex.scout.website_fetcher as website_fetcher
+    import neocortex.scout.providers.google_places as google_places
+
+    website_fetcher.fetch = fetch
+    google_places.fetch = fetch
+
+    campaign = await CampaignsRepo(world.db).create(
+        name="C",
+        industry="HVAC",
+        geography={"country": "US"},
+        filters={"max_results": 2},
+        atlas_icp_json=json.dumps(_ICP),
+    )
+    step = _Step()
+    event = SimpleNamespace(
+        payload={"campaign_id": campaign["id"], "job_id": "", "max_results": 2}
+    )
+    await world.entry.DiscoveryWorkflow(world.env).run(event, step)
+
+    dead = _lead(world, "Dead Site")
+    spare = _lead(world, "Spare HVAC")
+    assert dead["research_status"] == "failed"
+    assert spare["research_status"] == "completed"
+    assert any(n.startswith("spare-") for n in step.names)
+    listed = world.conn.execute(
+        "SELECT COUNT(*) FROM campaign_leads WHERE campaign_id = ?",
+        (campaign["id"],),
+    ).fetchone()[0]
+    assert listed == 3  # blocked lead stays for manual review
+
+
+def _host_place(n: int) -> dict:
+    return _place(n, f"Biz {n}", f"https://h{n}.test")
+
+
+async def _run_n(world, *, n: int, places: list, blocked: set[int]):
+    async def fetch(url, **_kw):
+        world.calls.append(url)
+        if "places.googleapis.com" in url:
+            return _json({"places": places}, world.places_status)
+        for i in range(1, len(places) + 1):
+            if url == f"https://h{i}.test/" and i not in blocked:
+                return _Res(f"<title>h{i}</title><a href='mailto:info@h{i}.test'>Mail</a>")
+        return _Res("", 404)
+
+    website_fetcher.fetch = fetch
+    google_places.fetch = fetch
+    campaign = await CampaignsRepo(world.db).create(
+        name="C",
+        industry="HVAC",
+        geography={"country": "US"},
+        filters={"max_results": n},
+        atlas_icp_json=json.dumps(_ICP),
+    )
+    step = _Step()
+    event = SimpleNamespace(
+        payload={"campaign_id": campaign["id"], "job_id": "", "max_results": n}
+    )
+    await world.entry.DiscoveryWorkflow(world.env).run(event, step)
+    leads = world.conn.execute(
+        "SELECT COUNT(*) FROM campaign_leads WHERE campaign_id = ?",
+        (campaign["id"],),
+    ).fetchone()[0]
+    researched = world.conn.execute("SELECT COUNT(*) FROM business_research").fetchone()[0]
+    businesses = world.conn.execute("SELECT COUNT(*) FROM businesses").fetchone()[0]
+    return campaign["id"], step, leads, researched, businesses
+
+
+@pytest.mark.asyncio
+async def test_ten_readable_of_twenty_attach_and_research_ten(world):
+    places = [_host_place(i) for i in range(1, 21)]
+    _cid, step, leads, researched, businesses = await _run_n(
+        world, n=10, places=places, blocked=set()
+    )
+    assert leads == 10
+    assert researched == 10
+    assert businesses == 10
+    assert len([n for n in step.names if n.startswith("research-")]) == 10
+    assert not any(n.startswith("spare-") for n in step.names)
+
+
+@pytest.mark.asyncio
+async def test_three_blocked_sites_use_three_spares(world):
+    places = [_host_place(i) for i in range(1, 21)]
+    _cid, step, leads, researched, businesses = await _run_n(
+        world, n=10, places=places, blocked={1, 2, 3}
+    )
+    assert leads == 13
+    assert researched == 13
+    assert businesses == 13
+    assert len([n for n in step.names if n.startswith("spare-")]) == 3
+
+
+@pytest.mark.asyncio
+async def test_spares_run_out_when_too_many_sites_block(world):
+    places = [_host_place(i) for i in range(1, 4)]
+    _cid, _step, leads, researched, businesses = await _run_n(
+        world, n=2, places=places, blocked={1, 2, 3}
+    )
+    assert leads == 3
+    assert researched == 3
+    assert businesses == 3

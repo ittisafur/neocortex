@@ -129,6 +129,24 @@ async def test_business_enrichment_and_contacts():
 
 
 @pytest.mark.asyncio
+async def test_old_apollo_and_snov_contact_sources_still_list():
+    # Contacts saved by the dropped finders must still load for display.
+    db = FakeD1()
+    biz_id = await _biz(db)
+    contacts = ContactsRepo(db)
+
+    await contacts.insert(
+        biz_id, full_name="Ada", email="ada@example.com", source_provider="apollo"
+    )
+    await contacts.insert(
+        biz_id, full_name="Bea", email="bea@example.com", source_provider="snov"
+    )
+
+    listed = await contacts.list_for_business(biz_id)
+    assert {c["source_provider"] for c in listed} == {"apollo", "snov"}
+
+
+@pytest.mark.asyncio
 async def test_lead_dossiers_upsert_maps_json():
     db = FakeD1()
     biz_id = await _biz(db)

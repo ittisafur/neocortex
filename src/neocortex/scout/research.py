@@ -54,11 +54,13 @@ from neocortex.obs import log_error
 from neocortex.scout.deterministic_scores import compute_deterministic_scores, should_analyze_with_ai
 from neocortex.scout.free_tier import REFUSED, is_configured, void_rejected
 from neocortex.scout.lifecycle import after_research
-from neocortex.scout.website_fetcher import fetch_website
+from neocortex.scout.website_fetcher import fetch_website, looks_like_html
 from neocortex.scout.website_signals import extract_signals
 
 # Port of `RESEARCH_TTL_MS` (7 days) in `research.ts`.
 RESEARCH_TTL_SECONDS = 7 * 24 * 60 * 60
+# Bump when detection changes.
+DETECTOR_VERSION = 1
 
 
 def _age_seconds(iso_timestamp: str) -> float | None:
@@ -76,12 +78,23 @@ def _age_seconds(iso_timestamp: str) -> float | None:
     return (datetime.now(timezone.utc) - parsed).total_seconds()
 
 
+def _signals_version(existing: dict[str, Any]) -> Any:
+    try:
+        parsed = json.loads(existing.get("signals_json") or "{}")
+    except (TypeError, ValueError):
+        return None
+    return parsed.get("detector_version") if isinstance(parsed, dict) else None
+
+
 def _is_fresh(existing: dict[str, Any] | None) -> bool:
     """Port of the TS's repeated freshness check: a `COMPLETED` row whose
     `researched_at` is younger than `RESEARCH_TTL_SECONDS`."""
     if not existing:
         return False
     if existing.get("research_status") != "completed":
+        return False
+    # A cache from an older detector still has the old booking/SSL flags.
+    if _signals_version(existing) != DETECTOR_VERSION:
         return False
     age = _age_seconds(existing.get("researched_at") or "")
     return age is not None and age < RESEARCH_TTL_SECONDS
@@ -203,12 +216,18 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
             log_error("firecrawl_failed", exc, business_id=business_id)
             if getattr(exc, "status", None) in REFUSED:
                 await void_rejected(env, "firecrawl")
+        for page in pages:
+            html = page.get("html") or ""
+            if html.strip() and not looks_like_html(html):
+                page["html"] = ""
+                page["error"] = page.get("error") or "Not HTML"
         if not any((p.get("html") or "").strip() for p in pages):
             home = pages[0] if pages else {}
             detail = home.get("error") or f"HTTP {home.get('status') or 0}"
             note = f"; {_FIRECRAWL_NOTE}" if tried_firecrawl else ""
             raise RuntimeError(f"Website returned no readable page ({detail}){note}")
         signals = extract_signals(pages)
+        signals["detector_version"] = DETECTOR_VERSION
         scores = compute_deterministic_scores(signals, bool(fetched.get("ssl_enabled")))
     except Exception as exc:  # noqa: BLE001 - recorded on the research row, not raised
         error_message = str(exc)

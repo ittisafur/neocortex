@@ -51,6 +51,7 @@ from neocortex.db.repos.pain_points import PainPointsRepo
 from neocortex.scout.geo import MAX_CAMPAIGN_CITIES
 from neocortex.scout.geo_countries import COUNTRIES
 from neocortex.scout.handoff import handoff_to_voice
+from neocortex.scout.lifecycle import QUALIFY_THRESHOLD
 from neocortex.scout.research import run_campaign_research
 
 # Port of `CampaignFiltersSchema`'s `maxResults` bounds (positive, <= 200).
@@ -755,7 +756,20 @@ async def _handle_get_business_dossier(
     biz = await _require_business(request, env, business_id)
     if isinstance(biz, Response):
         return biz
-    dossier = await LeadDossiersRepo(D1(env.DB)).get_by_business_id(business_id)
+    db = D1(env.DB)
+    dossier = await LeadDossiersRepo(db).get_by_business_id(business_id)
+    score = await LeadScoresRepo(db).get_by_business_id(business_id)
+    if (
+        dossier
+        and dossier.get("status") == "ready"
+        and score is not None
+        and float(score.get("overall_score") or 0) < QUALIFY_THRESHOLD
+    ):
+        scored_at = str(score.get("scored_at") or "")
+        note_at = str(dossier.get("updated_at") or "")
+        # A note forced after the latest score stays current; GET never writes.
+        if not (scored_at and note_at and note_at >= scored_at):
+            dossier = {**dossier, "status": "stale"}
     return _json_response({"ok": True, "dossier": dossier})
 
 
@@ -774,8 +788,14 @@ async def _handle_post_business_dossier(
     campaign_id = str(body.get("campaign_id") or "")
 
     if not force:
-        existing = await LeadDossiersRepo(D1(env.DB)).get_by_business_id(business_id)
-        if existing and existing.get("status") == "ready":
+        db = D1(env.DB)
+        existing = await LeadDossiersRepo(db).get_by_business_id(business_id)
+        score = await LeadScoresRepo(db).get_by_business_id(business_id)
+        rejected = score is not None and float(score.get("overall_score") or 0) < QUALIFY_THRESHOLD
+        scored_at = str((score or {}).get("scored_at") or "")
+        note_at = str((existing or {}).get("updated_at") or "")
+        current = bool(existing and existing.get("status") == "ready")
+        if current and not rejected and (not scored_at or note_at >= scored_at):
             return _json_response({"ok": True, "skipped": True, "dossier": existing})
 
     return await _start_business_workflow(

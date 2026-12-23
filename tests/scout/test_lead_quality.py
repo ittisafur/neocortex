@@ -20,8 +20,15 @@ from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.db.repos.contacts import ContactsRepo
 from neocortex.db.repos.lead_scores import LeadScoresRepo
 from neocortex.knowledge.icp_generation import SYSTEM as ICP_SYSTEM
+from neocortex.knowledge.icp_generation import _strip_opener_placeholders
 from neocortex.scout.ai_analysis import SYSTEM_PROMPT
 from neocortex.scout.dossier import _DOSSIER_SYSTEM, run_generate_dossier
+from neocortex.scout.firecrawl import _to_page
+from neocortex.scout.lifecycle import after_analysis
+from neocortex.scout.research import DETECTOR_VERSION, run_business_research
+from neocortex.scout.website_fetcher import fetch_website, looks_like_html
+import neocortex.scout.research as research_module
+import neocortex.scout.website_fetcher as website_fetcher
 from neocortex.scout.enrichment.provider_throttle import create_memory_kv
 from neocortex.scout.enrichment.router import EnrichmentRouter
 from neocortex.scout.enrichment_service import (
@@ -248,7 +255,8 @@ async def test_places_fills_with_smallest_big_firms(monkeypatch):
         geography={"country": "US"},
         max_results=2,
     )
-    assert [row["provider_record_id"] for row in found] == ["small", "big"]
+    # Same page also keeps the leftover as a spare for a blocked site.
+    assert [row["provider_record_id"] for row in found] == ["small", "big", "huge"]
 
 
 class _Finder:
@@ -370,8 +378,12 @@ def test_analysis_and_icp_prompts_carry_the_new_rules():
     assert "Check each listed disqualifier against website_signals" in SYSTEM_PROMPT
     assert "Report a pain point only if a signal shows it." in SYSTEM_PROMPT
     assert "I didn't see" in SYSTEM_PROMPT
-    assert "never say 'I noticed'" in ICP_SYSTEM
-    assert "under 300 Google reviews" in ICP_SYSTEM
+    assert "under 500 Google reviews" in ICP_SYSTEM
+    assert "never below 100" in ICP_SYSTEM
+    assert "Never judge design or age" in ICP_SYSTEM
+    assert "make no claim about the reader" in ICP_SYSTEM
+    assert "parts store" in SYSTEM_PROMPT
+    assert "scores below 50" in SYSTEM_PROMPT
     assert "never output brackets" in _DOSSIER_SYSTEM
 
 
@@ -460,3 +472,492 @@ async def test_campaign_stats_and_list_expose_failed_research():
     assert stats["needs_review"] == 1
     listed = await BusinessesRepo(db).list(campaign_id=campaign["id"])
     assert listed["items"][0]["research_status"] == "failed"
+
+
+def test_looks_like_html_accepts_sloppy_pages_and_rejects_source():
+    assert looks_like_html("<TITLE>Hi</TITLE>hello")
+    assert looks_like_html("<div>Acme HVAC")
+    assert not looks_like_html("<?php echo 'hello';")
+    assert not looks_like_html("  <?php echo 1; ?><html><body>Hi</body></html>")
+    assert not looks_like_html("just some plain text from the server")
+    assert not looks_like_html('{"ok": true}')
+
+
+@pytest.mark.asyncio
+async def test_php_source_homepage_is_unreadable(monkeypatch):
+    class _Res:
+        def __init__(self, body, content_type="text/html"):
+            self.status = 200
+            self._body = body
+            self.headers = {"content-type": content_type}
+
+        async def text(self):
+            return self._body
+
+    async def fetch(url, **_kw):
+        if url.endswith("/robots.txt"):
+            return _Res("", "text/plain")
+        return _Res("<?php echo 'not a page';")
+
+    monkeypatch.setattr(website_fetcher, "fetch", fetch)
+    fetched = await fetch_website("https://php.example")
+    home = fetched["pages"][0]
+    assert home["html"] == ""
+    assert home["error"] == "Not HTML"
+
+
+def test_firecrawl_php_source_is_not_a_page():
+    page = _to_page(
+        "https://php.example/",
+        {
+            "rawHtml": "<?php echo 'source';",
+            "html": "",
+            "metadata": {
+                "statusCode": 200,
+                "url": "https://php.example/",
+                "contentType": "text/html",
+            },
+        },
+    )
+    assert page["html"] == ""
+    assert page["error"] == "Not HTML"
+
+
+@pytest.mark.asyncio
+async def test_research_treats_php_source_as_failed(monkeypatch):
+    env = _env()
+    db = D1(env.DB)
+    biz = await BusinessesRepo(db).create(
+        name="Houston HVAC", website_url="https://php.example"
+    )
+
+    async def _php(_url):
+        return {
+            "origin": "https://php.example",
+            "ssl_enabled": True,
+            "pages": [
+                {
+                    "path": "/",
+                    "status": 200,
+                    "html": "<?php echo 'source';",
+                    "error": "",
+                    "final_url": "https://php.example/",
+                }
+            ],
+            "robots_txt": "",
+        }
+
+    async def _skip(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(research_module, "fetch_website", _php)
+    monkeypatch.setattr(research_module, "_analyze_and_enrich", _skip)
+    result = await run_business_research(env, biz["id"])
+    assert result["ok"] is False
+    row = await BusinessResearchRepo(db).get_by_business_id(biz["id"])
+    assert row["research_status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_cache_without_detector_version_is_not_fresh(monkeypatch):
+    env = _env()
+    db = D1(env.DB)
+    biz = await BusinessesRepo(db).create(
+        name="Acme", website_url="https://acme.example"
+    )
+    now = datetime.now(timezone.utc).isoformat()
+    await BusinessResearchRepo(db).upsert(
+        biz["id"],
+        research_status="completed",
+        researched_at=now,
+        signals_json=json.dumps({"has_booking": True, "ssl_enabled": False}),
+        has_booking=True,
+    )
+    fetches = []
+
+    async def _html(_url):
+        fetches.append(_url)
+        return {
+            "origin": "https://acme.example",
+            "ssl_enabled": True,
+            "pages": [
+                {
+                    "path": "/",
+                    "status": 200,
+                    "html": "<html><body><h1>Acme</h1></body></html>",
+                    "error": "",
+                    "final_url": "https://acme.example/",
+                }
+            ],
+            "robots_txt": "",
+        }
+
+    async def _skip(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(research_module, "fetch_website", _html)
+    monkeypatch.setattr(research_module, "_analyze_and_enrich", _skip)
+    result = await run_business_research(env, biz["id"])
+    assert result.get("skipped") is not True
+    assert fetches
+    row = await BusinessResearchRepo(db).get_by_business_id(biz["id"])
+    assert json.loads(row["signals_json"])["detector_version"] == DETECTOR_VERSION
+
+
+def test_rescored_lead_leaves_outreach_ready_unless_a_person_acted():
+    assert after_analysis("outreach_ready", False) == "discovered"
+    assert after_analysis("qualified", False) == "discovered"
+    assert after_analysis("outreach_ready", True) == "outreach_ready"
+    assert after_analysis("contacted", False) == "contacted"
+    assert after_analysis("won", False) == "won"
+
+
+@pytest.mark.asyncio
+async def test_rejected_lead_note_is_not_offered_as_ready():
+    env = SimpleNamespace(DB=FakeRawD1Binding(), AI=_FakeAI("{}"))
+    db = D1(env.DB)
+    biz = await BusinessesRepo(db).create(
+        name="Parts", website_url="https://parts.example"
+    )
+    await _score(env, biz["id"], 40)
+    from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
+
+    await LeadDossiersRepo(db).upsert(
+        biz["id"], status="ready", angle="old", call_opener="Hi", email_snippet="Hi"
+    )
+    result = await run_generate_dossier(env, biz["id"])
+    assert result["skipped"] is True
+    assert result["dossier"]["status"] == "stale"
+    assert not env.AI.calls
+
+
+@pytest.mark.asyncio
+async def test_forced_note_on_a_rejected_lead():
+    env = SimpleNamespace(
+        DB=FakeRawD1Binding(),
+        AI=_FakeAI(
+            json.dumps(
+                {
+                    "angle": "manual angle",
+                    "call_opener": "Hi there",
+                    "email_snippet": "Hi there",
+                    "talk_track": ["one"],
+                }
+            )
+        ),
+    )
+    db = D1(env.DB)
+    biz = await BusinessesRepo(db).create(
+        name="Parts", website_url="https://parts.example"
+    )
+    await _score(env, biz["id"], 40)
+    result = await run_generate_dossier(env, biz["id"], force=True)
+    assert result.get("skipped") is not True
+    assert result["dossier"]["status"] == "ready"
+    assert result["dossier"]["angle"] == "manual angle"
+    assert env.AI.calls
+
+
+@pytest.mark.asyncio
+async def test_get_dossier_reports_stale_without_writing():
+    from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
+    from neocortex.scout.routes import handle
+    from test_scout_routes import _FakeEnv, _FakeRequest, _auth_headers
+
+    env = _FakeEnv()
+    env.DB = FakeRawD1Binding()
+    db = D1(env.DB)
+    biz = await BusinessesRepo(db).create(
+        name="Parts", website_url="https://parts.example"
+    )
+    await LeadDossiersRepo(db).upsert(
+        biz["id"], status="ready", angle="old", call_opener="Hi", email_snippet="Hi"
+    )
+    later = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
+    await LeadScoresRepo(db).upsert(
+        biz["id"],
+        overall_score=40,
+        fit_score=0,
+        need_score=0,
+        timing_score=0,
+        contactability_score=0,
+        service_fit_score=0,
+        confidence_score=0,
+        explanation=[],
+        model_version="",
+        scored_at=later,
+    )
+    response = await handle(
+        _FakeRequest(headers=_auth_headers(env)),
+        env,
+        f"/api/businesses/{biz['id']}/dossier",
+        "GET",
+    )
+    body = json.loads(response.body)
+    assert body["dossier"]["status"] == "stale"
+    stored = await LeadDossiersRepo(db).get_by_business_id(biz["id"])
+    assert stored["status"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_get_dossier_keeps_a_note_forced_after_the_score():
+    from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
+    from neocortex.scout.routes import handle
+    from test_scout_routes import _FakeEnv, _FakeRequest, _auth_headers
+
+    env = SimpleNamespace(
+        DB=FakeRawD1Binding(),
+        AI=_FakeAI(
+            json.dumps(
+                {
+                    "angle": "forced",
+                    "call_opener": "Hi there",
+                    "email_snippet": "Hi there",
+                    "talk_track": ["one"],
+                }
+            )
+        ),
+        AGENT_API_TOKEN="test-agent-token",
+    )
+    db = D1(env.DB)
+    biz = await BusinessesRepo(db).create(
+        name="Parts", website_url="https://parts.example"
+    )
+    await _score(env, biz["id"], 40)
+    await run_generate_dossier(env, biz["id"], force=True)
+    fake = _FakeEnv()
+    fake.DB = env.DB
+    fake.AGENT_API_TOKEN = env.AGENT_API_TOKEN
+    response = await handle(
+        _FakeRequest(headers=_auth_headers(fake)),
+        fake,
+        f"/api/businesses/{biz['id']}/dossier",
+        "GET",
+    )
+    body = json.loads(response.body)
+    assert body["dossier"]["status"] == "ready"
+    assert body["dossier"]["angle"] == "forced"
+
+
+@pytest.mark.asyncio
+async def test_requalified_lead_gets_a_new_note_when_score_is_newer():
+    env = SimpleNamespace(
+        DB=FakeRawD1Binding(),
+        AI=_FakeAI(
+            json.dumps(
+                {
+                    "angle": "new angle",
+                    "call_opener": "Hi there",
+                    "email_snippet": "Hi there",
+                    "talk_track": ["one"],
+                }
+            )
+        ),
+    )
+    db = D1(env.DB)
+    biz = await BusinessesRepo(db).create(
+        name="Acme", website_url="https://acme.example"
+    )
+    from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
+
+    await LeadDossiersRepo(db).upsert(
+        biz["id"],
+        status="ready",
+        angle="old angle",
+        call_opener="Hi",
+        email_snippet="Hi",
+    )
+    later = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
+    await LeadScoresRepo(db).upsert(
+        biz["id"],
+        overall_score=80,
+        fit_score=80,
+        need_score=80,
+        timing_score=80,
+        contactability_score=80,
+        service_fit_score=80,
+        confidence_score=80,
+        explanation=[],
+        model_version="",
+        scored_at=later,
+    )
+    result = await run_generate_dossier(env, biz["id"])
+    assert result.get("skipped") is not True
+    assert result["dossier"]["angle"] == "new angle"
+
+
+def test_icp_openers_lose_placeholders():
+    assert _strip_opener_placeholders("Hi [First Name], we help shops.") == (
+        "Hi there, we help shops."
+    )
+    assert "[" not in _strip_opener_placeholders("Call [Company] today.")
+
+
+@pytest.mark.asyncio
+async def test_places_keeps_spares_from_the_same_page(monkeypatch):
+    query = "HVAC Austin TX United States"
+    fetch = _PlacesFetch(
+        {query: [{"places": [_place(f"p{i}", 10 + i) for i in range(6)]}]}
+    )
+    monkeypatch.setattr(google_places, "fetch", fetch)
+    found = await GooglePlacesProvider("k").search_businesses(
+        industry="HVAC",
+        geography={"country": "US", "states": ["TX"], "cities": ["Austin"]},
+        max_results=3,
+    )
+    assert len(fetch.calls) == 1
+    assert len(found) == 6
+
+
+def _candidate(n: int, *, city: str = "Austin", site: bool = True) -> dict:
+    host = f"h{n}.test"
+    return {
+        "provider": "google_places",
+        "provider_record_id": f"mock_places_pl{n}",
+        "name": f"Biz {n}",
+        "address": f"{n} Main St",
+        "city": city,
+        "state": "TX",
+        "country": "US",
+        "postal_code": "",
+        "latitude": 0,
+        "longitude": 0,
+        "phone": f"51255501{n:02d}",
+        "website_url": f"https://{host}" if site else "",
+        "domain": host if site else "",
+        "industry": "HVAC",
+        "business_status": "OPERATIONAL",
+        "google_maps_uri": "",
+        "rating": 4,
+        "review_count": 10,
+        "photo_count": 1,
+        "raw_reference": f"mock_places_pl{n}",
+    }
+
+
+def test_pick_spare_prefers_website_and_same_city():
+    from neocortex.scout.discovery import pick_spare
+
+    spares = [
+        _candidate(1, city="Dallas", site=False),
+        _candidate(2, city="Dallas", site=True),
+        _candidate(3, city="Austin", site=True),
+    ]
+    assert pick_spare(spares, "Austin")["provider_record_id"] == "mock_places_pl3"
+    assert pick_spare(spares, "Houston")["provider_record_id"] == "mock_places_pl2"
+
+
+async def _seed_discovery(env, n: int):
+    campaign = await CampaignsRepo(D1(env.DB)).create(
+        name="c",
+        industry="HVAC",
+        geography={"country": "US"},
+        filters={"max_results": n},
+    )
+    return campaign
+
+
+async def _fake_research(env, business_id, force=False, blocked=()):
+    biz = await BusinessesRepo(D1(env.DB)).get(business_id)
+    url = (biz or {}).get("website_url") or ""
+    status = "failed" if any(url.endswith(host) for host in blocked) else "completed"
+    await BusinessResearchRepo(D1(env.DB)).upsert(business_id, research_status=status)
+    return {"ok": status == "completed"}
+
+
+@pytest.mark.asyncio
+async def test_nonworkflow_ten_of_twenty_creates_ten(monkeypatch):
+    from neocortex.scout.discovery import run_campaign_discovery
+
+    env = _env()
+    campaign = await _seed_discovery(env, 10)
+    found = [_candidate(i) for i in range(1, 21)]
+
+    async def _find(*_a, **_k):
+        return found
+
+    async def _research(env, business_id, force=False):
+        return await _fake_research(env, business_id, force)
+
+    monkeypatch.setattr("neocortex.scout.discovery._find_businesses", _find)
+    monkeypatch.setattr("neocortex.scout.research.run_business_research", _research)
+    result = await run_campaign_discovery(env, campaign["id"], job_id="j")
+    db = D1(env.DB)
+    leads = await CampaignLeadsRepo(db).list_for_campaign(campaign["id"])
+    researched = await db.all("SELECT id FROM business_research")
+    businesses = await BusinessesRepo(db).list()
+    assert result["created"] == 10
+    assert len(leads) == 10
+    assert len(researched) == 10
+    assert businesses["total"] == 10
+
+
+@pytest.mark.asyncio
+async def test_nonworkflow_three_blocked_uses_three_spares(monkeypatch):
+    from neocortex.scout.discovery import run_campaign_discovery
+
+    env = _env()
+    campaign = await _seed_discovery(env, 10)
+    found = [_candidate(i) for i in range(1, 21)]
+
+    async def _find(*_a, **_k):
+        return found
+
+    async def _research(env, business_id, force=False):
+        return await _fake_research(
+            env, business_id, force, blocked=("h1.test", "h2.test", "h3.test")
+        )
+
+    monkeypatch.setattr("neocortex.scout.discovery._find_businesses", _find)
+    monkeypatch.setattr("neocortex.scout.research.run_business_research", _research)
+    result = await run_campaign_discovery(env, campaign["id"], job_id="j")
+    db = D1(env.DB)
+    leads = await CampaignLeadsRepo(db).list_for_campaign(campaign["id"])
+    researched = await db.all("SELECT id FROM business_research")
+    assert result["created"] == 13
+    assert len(leads) == 13
+    assert len(researched) == 13
+
+
+@pytest.mark.asyncio
+async def test_nonworkflow_spares_run_out(monkeypatch):
+    from neocortex.scout.discovery import run_campaign_discovery
+
+    env = _env()
+    campaign = await _seed_discovery(env, 2)
+    found = [_candidate(i) for i in range(1, 4)]
+
+    async def _find(*_a, **_k):
+        return found
+
+    async def _research(env, business_id, force=False):
+        return await _fake_research(
+            env, business_id, force, blocked=("h1.test", "h2.test", "h3.test")
+        )
+
+    monkeypatch.setattr("neocortex.scout.discovery._find_businesses", _find)
+    monkeypatch.setattr("neocortex.scout.research.run_business_research", _research)
+    result = await run_campaign_discovery(env, campaign["id"], job_id="j")
+    leads = await CampaignLeadsRepo(D1(env.DB)).list_for_campaign(campaign["id"])
+    researched = await D1(env.DB).all("SELECT id FROM business_research")
+    assert result["created"] == 3
+    assert len(leads) == 3
+    assert len(researched) == 3
+
+
+@pytest.mark.asyncio
+async def test_retried_spare_attach_makes_no_duplicate():
+    from neocortex.scout.discovery import attach_spare_candidate
+
+    env = _env()
+    campaign = await _seed_discovery(env, 1)
+    item = _candidate(9)
+    first = await attach_spare_candidate(env, campaign["id"], item)
+    second = await attach_spare_candidate(env, campaign["id"], item)
+    businesses = await BusinessesRepo(D1(env.DB)).list()
+    leads = await CampaignLeadsRepo(D1(env.DB)).list_for_campaign(campaign["id"])
+    assert first["created"] is True
+    assert second["created"] is False
+    assert first["business_id"] == second["business_id"]
+    assert businesses["total"] == 1
+    assert len(leads) == 1
