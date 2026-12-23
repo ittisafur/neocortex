@@ -41,7 +41,7 @@ _BOOKING_VENDOR_RE = re.compile(
     r"|clienthub\.getjobber\.com|calendly\.com|acuityscheduling"
     r"|booksy\.com|setmore|squareup\.com/appointments|square\.site/book"
     r"|vagaro\.com|fresha\.com|schedulicity\.com|zocdoc\.com"
-    r"|nexhealth|localmed",
+    r"|nexhealth|localmed|scheduler\.netic\.ai|neticscheduler",
     re.IGNORECASE,
 )
 # Visible copy and /book links; separators may be space, hyphen, underscore

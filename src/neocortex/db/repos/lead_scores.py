@@ -34,6 +34,9 @@ class LeadScoresRepo:
         )
         return _map_row(row) if row else None
 
+    async def delete_for_business(self, business_id: str) -> None:
+        await self._db.run("DELETE FROM lead_scores WHERE business_id = ?", business_id)
+
     async def upsert(
         self,
         business_id: str,

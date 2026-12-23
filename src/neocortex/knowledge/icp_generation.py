@@ -52,6 +52,9 @@ _GREETING_PLACEHOLDER_RE = re.compile(
     r"^(?:(?:hi|hello|hey|dear)\s+)?\[[^\[\]]+\]", re.IGNORECASE
 )
 _MAX_TOKENS = 2048
+_NOTICED_RE = re.compile(r"\bi(?:'ve|\s+have)?\s+(?:just\s+)?(?:noticed|saw)\b", re.IGNORECASE)
+_OPENER_FALLBACK = "Hi, I work with local service businesses."
+_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
 
 
 def _strip_opener_placeholders(text: str) -> str:
@@ -64,6 +67,17 @@ def _strip_opener_placeholders(text: str) -> str:
     cleaned = re.sub(r"\s{2,}", " ", cleaned)
     cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
     return cleaned.strip()
+
+
+def _drop_noticed_sentences(text: str) -> str:
+    """Openers are written before any site is read, so 'I noticed' is a guess."""
+    raw = str(text or "").strip()
+    kept = [
+        part
+        for part in _SENTENCE_RE.split(raw)
+        if part and not _NOTICED_RE.search(part.strip())
+    ]
+    return " ".join(kept).strip() or _OPENER_FALLBACK
 
 
 def extract_json(raw: str) -> dict:
@@ -218,8 +232,12 @@ async def generate_icp(env: Any, *, profile_id: str, prompt: str, title: str = "
         except (ValueError, TypeError) as exc:
             raise ValueError(f"ICP generation failed after repair: {exc}") from exc
 
-    parsed["call_opener"] = _strip_opener_placeholders(parsed.get("call_opener") or "")
-    parsed["email_opener"] = _strip_opener_placeholders(parsed.get("email_opener") or "")
+    parsed["call_opener"] = _drop_noticed_sentences(
+        _strip_opener_placeholders(parsed.get("call_opener") or "")
+    )
+    parsed["email_opener"] = _drop_noticed_sentences(
+        _strip_opener_placeholders(parsed.get("email_opener") or "")
+    )
 
     title = title.strip()
     if not title:

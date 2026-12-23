@@ -20,9 +20,17 @@ from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.db.repos.contacts import ContactsRepo
 from neocortex.db.repos.lead_scores import LeadScoresRepo
 from neocortex.knowledge.icp_generation import SYSTEM as ICP_SYSTEM
-from neocortex.knowledge.icp_generation import _strip_opener_placeholders
+from neocortex.knowledge.icp_generation import (
+    _drop_noticed_sentences,
+    _strip_opener_placeholders,
+)
 from neocortex.scout.ai_analysis import SYSTEM_PROMPT
-from neocortex.scout.dossier import _DOSSIER_SYSTEM, run_generate_dossier
+from neocortex.scout.dossier import (
+    _DOSSIER_SYSTEM,
+    _has_unsupported_claim,
+    run_generate_dossier,
+)
+from neocortex.scout.scoring import google_review_cap, icp_fit_with_review_cap
 from neocortex.scout.firecrawl import _to_page
 from neocortex.scout.lifecycle import after_analysis
 from neocortex.scout.research import DETECTOR_VERSION, run_business_research
@@ -385,6 +393,12 @@ def test_analysis_and_icp_prompts_carry_the_new_rules():
     assert "parts store" in SYSTEM_PROMPT
     assert "scores below 50" in SYSTEM_PROMPT
     assert "never output brackets" in _DOSSIER_SYSTEM
+    assert "target trade must be the main service" in SYSTEM_PROMPT
+    assert "vehicle A/C" in SYSTEM_PROMPT
+    assert "Several-state operators" in SYSTEM_PROMPT
+    assert "ratings, hours, results, timelines, past clients or percentages" in (
+        _DOSSIER_SYSTEM
+    )
 
 
 class _FakeAI:
@@ -961,3 +975,284 @@ async def test_retried_spare_attach_makes_no_duplicate():
     assert first["business_id"] == second["business_id"]
     assert businesses["total"] == 1
     assert len(leads) == 1
+
+
+async def _ready_lead(env, *, name="Houston HVAC", lifecycle="outreach_ready"):
+    db = D1(env.DB)
+    biz = await BusinessesRepo(db).create(
+        name=name,
+        website_url="https://php.example",
+        lifecycle_status=lifecycle,
+        review_count=44,
+    )
+    await _score(env, biz["id"], 90)
+    from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
+
+    await LeadDossiersRepo(db).upsert(
+        biz["id"],
+        status="ready",
+        angle="old",
+        call_opener="Hi there",
+        email_snippet="Hi there",
+    )
+    await BusinessResearchRepo(db).upsert(
+        biz["id"],
+        research_status="completed",
+        researched_at=datetime.now(timezone.utc).isoformat(),
+        signals_json=json.dumps({"detector_version": DETECTOR_VERSION}),
+    )
+    return biz
+
+
+@pytest.mark.asyncio
+async def test_non_html_reread_clears_score_and_ready_note(monkeypatch):
+    env = _env()
+    biz = await _ready_lead(env)
+
+    async def _php(_url):
+        return {
+            "origin": "https://php.example",
+            "ssl_enabled": True,
+            "pages": [
+                {
+                    "path": "/",
+                    "status": 200,
+                    "html": "<?php echo 'source';",
+                    "error": "",
+                    "final_url": "https://php.example/",
+                }
+            ],
+            "robots_txt": "",
+        }
+
+    async def _skip(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(research_module, "fetch_website", _php)
+    monkeypatch.setattr(research_module, "_analyze_and_enrich", _skip)
+    result = await run_business_research(env, biz["id"], force=True)
+    assert result["ok"] is False
+    db = D1(env.DB)
+    assert await LeadScoresRepo(db).get_by_business_id(biz["id"]) is None
+    from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
+
+    dossier = await LeadDossiersRepo(db).get_by_business_id(biz["id"])
+    assert dossier["status"] == "stale"
+    assert (await BusinessesRepo(db).get(biz["id"]))["lifecycle_status"] == "discovered"
+
+
+@pytest.mark.asyncio
+async def test_blocked_reread_keeps_score_but_not_ready(monkeypatch):
+    env = _env()
+    biz = await _ready_lead(env, name="Aire Serv")
+
+    async def _blocked(_url):
+        return {
+            "origin": "https://php.example",
+            "ssl_enabled": False,
+            "pages": [
+                {
+                    "path": "/",
+                    "status": 403,
+                    "html": "",
+                    "error": "HTTP 403",
+                    "final_url": "https://php.example/",
+                }
+            ],
+            "robots_txt": "",
+        }
+
+    async def _skip(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(research_module, "fetch_website", _blocked)
+    monkeypatch.setattr(research_module, "_analyze_and_enrich", _skip)
+    result = await run_business_research(env, biz["id"], force=True)
+    assert result["ok"] is False
+    db = D1(env.DB)
+    score = await LeadScoresRepo(db).get_by_business_id(biz["id"])
+    assert score is not None and float(score["overall_score"]) == 90
+    from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
+
+    assert (await LeadDossiersRepo(db).get_by_business_id(biz["id"]))["status"] == "stale"
+    assert (await BusinessesRepo(db).get(biz["id"]))["lifecycle_status"] == "discovered"
+
+
+@pytest.mark.asyncio
+async def test_failed_reread_leaves_acted_leads_alone(monkeypatch):
+    env = _env()
+    biz = await _ready_lead(env, lifecycle="contacted")
+
+    async def _php(_url):
+        return {
+            "origin": "https://php.example",
+            "ssl_enabled": True,
+            "pages": [
+                {
+                    "path": "/",
+                    "status": 200,
+                    "html": "<?php echo 'source';",
+                    "error": "",
+                    "final_url": "https://php.example/",
+                }
+            ],
+            "robots_txt": "",
+        }
+
+    async def _skip(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(research_module, "fetch_website", _php)
+    monkeypatch.setattr(research_module, "_analyze_and_enrich", _skip)
+    await run_business_research(env, biz["id"], force=True)
+    db = D1(env.DB)
+    assert (await LeadScoresRepo(db).get_by_business_id(biz["id"]))["overall_score"] == 90
+    from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
+
+    assert (await LeadDossiersRepo(db).get_by_business_id(biz["id"]))["status"] == "ready"
+    assert (await BusinessesRepo(db).get(biz["id"]))["lifecycle_status"] == "contacted"
+
+
+def test_note_claims_must_be_in_the_payload():
+    payload = json.dumps(
+        {"business": {"name": "A1 Air", "review_count": 225, "rating": 4.8}}
+    )
+    assert not _has_unsupported_claim("A1 Air has 225 reviews.", payload, "A1 Air")
+    assert not _has_unsupported_claim("Rated 4.8 stars.", payload, "A1 Air")
+    assert _has_unsupported_claim("perfect 5-star reviews", payload, "A1 Air")
+    assert _has_unsupported_claim("20% more calls", payload, "A1 Air")
+    assert _has_unsupported_claim("2-day install", payload, "A1 Air")
+
+
+@pytest.mark.asyncio
+async def test_invented_note_numbers_retry_then_drop():
+    invented = json.dumps(
+        {
+            "angle": "booking",
+            "call_opener": "Hi there, you have perfect 5-star reviews.",
+            "email_snippet": "Hi there. A 2-day install would help.",
+            "talk_track": ["Clients see 20% more calls.", "Ask about booking."],
+        }
+    )
+    env = SimpleNamespace(DB=FakeRawD1Binding(), AI=_FakeAI(invented))
+    db = D1(env.DB)
+    biz = await BusinessesRepo(db).create(
+        name="A1 Air", website_url="https://a1.example", review_count=12
+    )
+    result = await run_generate_dossier(env, biz["id"])
+    assert len(env.AI.calls) == 2
+    dossier = result["dossier"]
+    blob = " ".join(
+        [
+            dossier["angle"],
+            dossier["call_opener"],
+            dossier["email_snippet"],
+            *dossier["talk_track"],
+        ]
+    )
+    assert "5-star" not in blob
+    assert "2-day" not in blob
+    assert "20%" not in blob
+    assert "Ask about booking." in dossier["talk_track"]
+
+
+def test_review_cap_blocks_twice_the_icp_maximum():
+    assert google_review_cap(["under 500 Google reviews"]) == 500
+    assert google_review_cap(["small business"]) is None
+    kept = icp_fit_with_review_cap(
+        {"score": 90, "disqualified": False, "reason": "match"},
+        800,
+        ["under 500 Google reviews"],
+    )
+    assert kept["score"] == 90
+    blocked = icp_fit_with_review_cap(
+        {"score": 90, "disqualified": False, "reason": "match"},
+        1001,
+        ["under 500 Google reviews"],
+    )
+    assert blocked["disqualified"] is True
+    assert blocked["score"] < 50
+    assert icp_fit_with_review_cap({"score": 90}, 5000, ["owner-run"])["score"] == 90
+
+
+@pytest.mark.asyncio
+async def test_analysis_rejects_reviews_over_twice_the_icp_cap(monkeypatch):
+    from neocortex.scout.analysis import run_business_analysis
+    import neocortex.scout.analysis as analysis_module
+
+    env = _env()
+    db = D1(env.DB)
+    campaign = await CampaignsRepo(db).create(
+        name="c",
+        industry="HVAC",
+        geography={"country": "US"},
+        filters={},
+        atlas_icp_json=json.dumps(
+            {
+                "target_industries": ["HVAC"],
+                "company_size_signals": ["under 500 Google reviews"],
+            }
+        ),
+    )
+    biz = await BusinessesRepo(db).create(
+        name="Houk",
+        website_url="https://houk.example",
+        phone="555",
+        review_count=1134,
+    )
+    await CampaignLeadsRepo(db).attach(campaign_id=campaign["id"], business_id=biz["id"])
+    await BusinessResearchRepo(db).upsert(
+        biz["id"],
+        research_status="completed",
+        researched_at=datetime.now(timezone.utc).isoformat(),
+        conversion_score=40,
+        lead_capture_score=35,
+        technical_score=50,
+        mobile_score=40,
+        seo_score=45,
+        signals_json=json.dumps({"evidence": ["form"], "has_booking": False}),
+    )
+
+    async def _fit(_env, _payload):
+        return {
+            "summary": "Looks like a match",
+            "observations": [],
+            "pain_points": [],
+            "opportunities": [],
+            "icp_fit": {"score": 90, "disqualified": False, "reason": "HVAC"},
+        }
+
+    monkeypatch.setattr(analysis_module, "analyze_website", _fit)
+    result = await run_business_analysis(env, biz["id"])
+    assert result["qualified"] is False
+    assert result["score"]["overall_score"] < 60
+
+
+def test_icp_openers_drop_noticed_sentences():
+    assert "I noticed" not in _drop_noticed_sentences(
+        "I noticed your HVAC business doesn't have online booking yet."
+    )
+    kept = _drop_noticed_sentences(
+        "Hi, I help shops. I saw your site. Call me this week."
+    )
+    assert "I saw" not in kept
+    assert "I help shops." in kept
+    assert _drop_noticed_sentences("I saw your reviews.") == (
+        "Hi, I work with local service businesses."
+    )
+
+
+def test_opener_drops_noticed_after_a_greeting():
+    from neocortex.knowledge.icp_generation import _drop_noticed_sentences
+
+    text = "Subject: More calls Hi, I noticed you don't have online booking yet. I build booking pages."
+    assert _drop_noticed_sentences(text) == "I build booking pages."
+
+
+def test_numbers_with_thousands_commas():
+    from neocortex.scout.dossier import _has_unsupported_claim
+    from neocortex.scout.scoring import google_review_cap
+
+    assert google_review_cap(["under 1,000 Google reviews"]) == 1000
+    assert not _has_unsupported_claim("You have 1,023 reviews.", '{"reviews": 1023}', "")
+    assert _has_unsupported_claim("You have 1,024 reviews.", '{"reviews": 1023}', "")

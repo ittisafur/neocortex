@@ -49,18 +49,19 @@ from typing import Any
 from neocortex.db.d1 import D1
 from neocortex.db.repos.business_research import BusinessResearchRepo
 from neocortex.db.repos.businesses import BusinessesRepo
+from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
 from neocortex.db.repos.lead_scores import LeadScoresRepo
 from neocortex.obs import log_error
 from neocortex.scout.deterministic_scores import compute_deterministic_scores, should_analyze_with_ai
 from neocortex.scout.free_tier import REFUSED, is_configured, void_rejected
-from neocortex.scout.lifecycle import after_research
+from neocortex.scout.lifecycle import ACTED, after_analysis, after_research
 from neocortex.scout.website_fetcher import fetch_website, looks_like_html
 from neocortex.scout.website_signals import extract_signals
 
 # Port of `RESEARCH_TTL_MS` (7 days) in `research.ts`.
 RESEARCH_TTL_SECONDS = 7 * 24 * 60 * 60
 # Bump when detection changes.
-DETECTOR_VERSION = 1
+DETECTOR_VERSION = 2
 
 
 def _age_seconds(iso_timestamp: str) -> float | None:
@@ -132,6 +133,33 @@ async def _needs_scoring(db: D1, business_id: str) -> bool:
     )
     added_at = str((lead or {}).get("added_at") or "")
     return added_at > str(score.get("updated_at") or score.get("created_at") or "")
+
+
+async def _retire_failed_read(
+    db: D1, business: dict[str, Any], *, not_a_website: bool
+) -> None:
+    """A re-read that fails must not leave yesterday's ready note in place.
+
+    Not HTML means the URL is not a real site: drop the score. A 403 or
+    timeout may be temporary, so the old score stays, but the lead is no
+    longer shown as ready or qualified until a later successful read.
+    """
+    status = (business.get("lifecycle_status") or "").lower()
+    if status in ACTED:
+        return
+    business_id = business["id"]
+    if not_a_website:
+        await LeadScoresRepo(db).delete_for_business(business_id)
+    dossier = await LeadDossiersRepo(db).get_by_business_id(business_id)
+    if dossier and dossier.get("status") == "ready":
+        await LeadDossiersRepo(db).set_status(business_id, "stale")
+    businesses = BusinessesRepo(db)
+    if not_a_website:
+        await businesses.set_lifecycle_status(business_id, "discovered")
+    elif status in ("qualified", "outreach_ready"):
+        await businesses.set_lifecycle_status(
+            business_id, after_analysis(status, False)
+        )
 
 
 async def _analyze_and_enrich(
@@ -237,6 +265,10 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
         # No page means no signals to score. Automatic enrichment stays
         # website-only until a later successful read.
         await _analyze_and_enrich(env, business_id, analyze=False, force=force)
+        refreshed = await businesses.get(business_id) or business
+        await _retire_failed_read(
+            db, refreshed, not_a_website="Not HTML" in error_message
+        )
         return {"ok": False, "status": "failed", "error": error_message}
 
     homepage = next((p for p in pages if p.get("path") == "/"), pages[0] if pages else None)

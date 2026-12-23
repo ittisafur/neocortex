@@ -34,7 +34,7 @@ from neocortex.scout.lifecycle import ACTED, QUALIFY_THRESHOLD
 
 _MAX_TOKENS = 800
 _DOSSIER_SYSTEM = (
-    "You write short, plain outreach notes to one local business. Open with one specific fact from the supplied data about this business. Never state a problem the data does not show, never offer something it already has, and never invent products, integrations, results or timelines. If there is no first name, write 'Hi there'; never output brackets. Write a new angle for this business; do not copy messaging_angles. "
+    "You write short, plain outreach notes to one local business. Open with one specific fact from the supplied data about this business. Never state a problem the data does not show, never offer something it already has, and never invent products, integrations, results or timelines. Do not state ratings, hours, results, timelines, past clients or percentages unless they appear in the supplied data. If there is no first name, write 'Hi there'; never output brackets. Write a new angle for this business; do not copy messaging_angles. "
     "Return ONLY JSON: "
     "{ angle, call_opener, email_snippet, talk_track: string[] }. "
     "Keep call_opener under 40 words. email_snippet under 80 words. talk_track 3-5 bullets."
@@ -43,6 +43,10 @@ _PLACEHOLDER_RE = re.compile(r"\[[^\[\]]+\]")
 _GREETING_PLACEHOLDER_RE = re.compile(
     r"^(?:(?:hi|hello|hey|dear)\s+)?\[[^\[\]]+\]", re.IGNORECASE
 )
+_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?")
+_THOUSANDS_RE = re.compile(r"(?<=\d),(?=\d{3}\b)")
+_STAR_RE = re.compile(r"\bstars?\b|★", re.IGNORECASE)
+_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
 
 
 def _without_placeholders(text: str, fallback: str) -> str:
@@ -54,6 +58,42 @@ def _without_placeholders(text: str, fallback: str) -> str:
     if _PLACEHOLDER_RE.search(replaced):
         return fallback
     return replaced
+
+
+def _norm_num(token: str) -> str:
+    try:
+        value = float(token)
+    except ValueError:
+        return token
+    return str(int(value)) if value == int(value) else str(value)
+
+
+def _payload_numbers(payload: str) -> set[str]:
+    return {_norm_num(match.group(0)) for match in _NUMBER_RE.finditer(payload or "")}
+
+
+def _has_unsupported_claim(text: str, payload: str, biz_name: str) -> bool:
+    """True when a note states a number, percent or star that the payload lacks."""
+    scan = _THOUSANDS_RE.sub("", text or "")
+    if biz_name:
+        scan = re.sub(re.escape(biz_name), " ", scan, flags=re.IGNORECASE)
+    allowed = _payload_numbers(payload)
+    if _STAR_RE.search(scan):
+        stars = [_norm_num(m.group(0)) for m in _NUMBER_RE.finditer(scan)]
+        if not stars or any(n not in allowed for n in stars):
+            return True
+    for match in _NUMBER_RE.finditer(scan):
+        if _norm_num(match.group(0)) not in allowed:
+            return True
+    return False
+
+
+def _drop_unsupported_sentences(
+    text: str, payload: str, biz_name: str, fallback: str
+) -> str:
+    parts = [p for p in _SENTENCE_RE.split((text or "").strip()) if p]
+    kept = [p for p in parts if not _has_unsupported_claim(p, payload, biz_name)]
+    return " ".join(kept).strip() or fallback
 
 
 def dossier_system(seller: dict[str, Any] | None) -> str:
@@ -139,6 +179,15 @@ async def run_generate_dossier(
         score_row is not None
         and float(score_row.get("overall_score") or 0) < QUALIFY_THRESHOLD
     )
+    research_row = await BusinessResearchRepo(db).get_by_business_id(business_id)
+    research_failed = bool(research_row) and research_row.get("research_status") == "failed"
+    # A failed re-read must not keep offering yesterday's note as ready.
+    if research_failed and not force:
+        if existing and existing.get("status") == "ready":
+            await dossiers.set_status(business_id, "stale")
+            existing = await dossiers.get_by_business_id(business_id)
+        return {"skipped": True, "reason": "research_failed", "dossier": existing}
+
     # Automatic runs refuse a rejected lead; a person pressing the button still gets a note.
     if rejected and not force:
         if existing and existing.get("status") == "ready":
@@ -187,7 +236,7 @@ async def run_generate_dossier(
     if not business.get("website_url"):
         gbp_gaps.append("No website URL on listing")
 
-    research = await BusinessResearchRepo(db).get_by_business_id(business_id)
+    research = research_row
     headings: list[str] = []
     if research and research.get("signals_json"):
         try:
@@ -251,14 +300,15 @@ async def run_generate_dossier(
         }
     )
 
+    messages = [
+        {"role": "system", "content": dossier_system(seller)},
+        {"role": "user", "content": user_prompt},
+    ]
     try:
         raw, _ = await chat_complete(
             env,
             task="dossier",
-            messages=[
-                {"role": "system", "content": dossier_system(seller)},
-                {"role": "user", "content": user_prompt},
-            ],
+            messages=messages,
             max_tokens=_MAX_TOKENS,
             operation="dossier",
         )
@@ -270,28 +320,79 @@ async def run_generate_dossier(
     except ValueError:
         parsed = {}
 
+    biz_name = business.get("name") or "this business"
+    note_bits = []
+    if isinstance(parsed, dict):
+        note_bits = [
+            str(parsed.get("angle") or ""),
+            str(parsed.get("call_opener") or ""),
+            str(parsed.get("email_snippet") or ""),
+            *[str(t) for t in (parsed.get("talk_track") or []) if t],
+        ]
+    if any(_has_unsupported_claim(bit, user_prompt, biz_name) for bit in note_bits):
+        try:
+            raw, _ = await chat_complete(
+                env,
+                task="dossier",
+                messages=messages
+                + [
+                    {"role": "assistant", "content": raw},
+                    {
+                        "role": "user",
+                        "content": (
+                            "Rewrite using only facts in the supplied data. "
+                            "Do not state ratings, hours, results, timelines, "
+                            "past clients, percentages or other numbers that "
+                            "are not in that data."
+                        ),
+                    },
+                ],
+                max_tokens=_MAX_TOKENS,
+                operation="dossier_retry",
+            )
+            parsed = extract_json(raw)
+        except Exception:
+            pass
+
     talk_track = parsed.get("talk_track") if isinstance(parsed, dict) else None
     if not isinstance(talk_track, list):
         talk_track = gbp_gaps[:3]
     else:
         talk_track = [str(t) for t in talk_track]
 
-    biz_name = business.get("name") or "this business"
     angle_fallback = "a short note for this business"
     call_fallback = f"Hi there — a quick note about {biz_name}."
     email_fallback = f"Hi there — a short note for {biz_name}."
     talk_fallback = gbp_gaps[:3]
-    angle = _without_placeholders(
-        str(parsed.get("angle") or angle_fallback), angle_fallback
+    angle = _drop_unsupported_sentences(
+        _without_placeholders(
+            str(parsed.get("angle") or angle_fallback), angle_fallback
+        ),
+        user_prompt,
+        biz_name,
+        angle_fallback,
     )
-    call_opener = _without_placeholders(
-        str(parsed.get("call_opener") or call_fallback), call_fallback
+    call_opener = _drop_unsupported_sentences(
+        _without_placeholders(
+            str(parsed.get("call_opener") or call_fallback), call_fallback
+        ),
+        user_prompt,
+        biz_name,
+        call_fallback,
     )
-    email_snippet = _without_placeholders(
-        str(parsed.get("email_snippet") or email_fallback), email_fallback
+    email_snippet = _drop_unsupported_sentences(
+        _without_placeholders(
+            str(parsed.get("email_snippet") or email_fallback), email_fallback
+        ),
+        user_prompt,
+        biz_name,
+        email_fallback,
     )
     talk_track = [
-        _without_placeholders(str(t), "") for t in talk_track
+        _drop_unsupported_sentences(
+            _without_placeholders(str(t), ""), user_prompt, biz_name, ""
+        )
+        for t in talk_track
     ]
     talk_track = [t for t in talk_track if t] or talk_fallback
     dossier = await dossiers.upsert(

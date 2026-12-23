@@ -104,6 +104,10 @@ def test_booking_vendors_match_raw_html_including_scripts():
     assert extract_signals([_page(html)])["has_booking"] is True
     html = '<script src="https://clienthub.getjobber.com/booking"></script>'
     assert extract_signals([_page(html)])["has_booking"] is True
+    html = '<script src="https://scheduler.netic.ai/widget.js"></script>'
+    assert extract_signals([_page(html)])["has_booking"] is True
+    html = "<script>window.NeticScheduler = {};</script>"
+    assert extract_signals([_page(html)])["has_booking"] is True
 
 
 def test_booking_phrases_and_book_links_in_stripped_html():

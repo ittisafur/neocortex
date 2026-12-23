@@ -25,7 +25,7 @@ from neocortex.db.repos.pain_points import PainPointsRepo
 from neocortex.llm.router import route
 from neocortex.scout.ai_analysis import analyze_website
 from neocortex.scout.lifecycle import QUALIFY_THRESHOLD, after_analysis
-from neocortex.scout.scoring import compute_transparent_score
+from neocortex.scout.scoring import compute_transparent_score, icp_fit_with_review_cap
 
 
 async def _target_customer(db: D1, business_id: str) -> dict[str, Any]:
@@ -120,6 +120,7 @@ async def run_business_analysis(
             "seo_score": float(research.get("seo_score") or 0),
         }
 
+        target = await _target_customer(db, business_id)
         analysis = await analyze_website(
             env,
             {
@@ -145,7 +146,7 @@ async def run_business_analysis(
                     "seo": det_scores["seo_score"],
                 },
                 "evidence": _evidence_from_research(research, signals),
-                "target_customer": await _target_customer(db, business_id),
+                "target_customer": target,
                 "business_profile": {
                     "city": business.get("city") or "",
                     "state": business.get("state") or "",
@@ -178,7 +179,11 @@ async def run_business_analysis(
             scores=det_scores,
             opportunity_count=len(opportunities),
             avg_opportunity_confidence=avg_conf,
-            icp_fit=analysis.get("icp_fit"),
+            icp_fit=icp_fit_with_review_cap(
+                analysis.get("icp_fit"),
+                business.get("review_count") or 0,
+                target.get("company_size_signals"),
+            ),
         )
 
         model_version = ""
