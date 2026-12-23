@@ -7,6 +7,7 @@ from typing import Any
 
 _COUNTRY_CODE_ERROR = "Phone must include a country code, e.g. +15551234567"
 _E164_ERROR = "Phone must be E.164, e.g. +15551234567"
+_TRUNK_ZERO = re.compile(r"\(\s*0\s*\)")
 _HAS_PLUS = re.compile(r"^[^\d]*[+＋]")
 
 
@@ -20,8 +21,8 @@ def to_e164(raw: Any) -> dict[str, Any]:
     has_plus = bool(_HAS_PLUS.match(text))
     # "+44 (0)20 ..." and "+44 20 ..." are the same line; keep one spelling so
     # a suppressed number cannot be dialled through the other.
-    if has_plus:
-        text = text.replace("(0)", "")
+    if has_plus or text.startswith("00"):
+        text = _TRUNK_ZERO.sub("", text)
     digits = re.sub(r"\D", "", text)
     if not has_plus:
         if digits.startswith("00"):
@@ -42,8 +43,8 @@ def to_e164_loose(raw: Any) -> dict[str, Any]:
     has_plus = bool(_HAS_PLUS.match(text))
     # "+44 (0)20 ..." and "+44 20 ..." are the same line; keep one spelling so
     # a suppressed number cannot be dialled through the other.
-    if has_plus:
-        text = text.replace("(0)", "")
+    if has_plus or text.startswith("00"):
+        text = _TRUNK_ZERO.sub("", text)
     digits = re.sub(r"\D", "", text)
     if not digits:
         return {"ok": False, "error": _E164_ERROR}

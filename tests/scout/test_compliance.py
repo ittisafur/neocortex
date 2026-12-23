@@ -89,4 +89,5 @@ def test_removal_requests_count_whatever_the_outcome(outcome, reason, expected):
 
 
 def test_trunk_zero_spelling_is_the_same_number():
-    assert national_to_e164("+44 (0)20 7946 0958") == "+442079460958"
+    for raw in ("+44 (0)20 7946 0958", "+44 ( 0 ) 20 7946 0958", "0044 (0)20 7946 0958"):
+        assert national_to_e164(raw) == "+442079460958"
