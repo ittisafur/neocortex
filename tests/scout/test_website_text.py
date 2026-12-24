@@ -72,3 +72,36 @@ def test_extract_page_text_keeps_home_and_about_first():
     text = extract_page_text(pages)
     assert list(text)[0] == "/"
     assert "/about" in text
+
+
+def test_hostile_pages_are_read_quickly_and_within_the_limit():
+    import time
+
+    pages = [
+        "<div " * 100_000,
+        "<div cookie " * 40_000,
+        "<nav>" * 100_000 + "text",
+        "<p>Short unique line number %d.</p>" * 14_000,
+        "<!--" * 100_000,
+        "1 (" * 160_000,
+    ]
+    started = time.perf_counter()
+    text = extract_page_text([{"path": f"/{i}", "html": html[:500_000]} for i, html in enumerate(pages)])
+    assert time.perf_counter() - started < 5
+    assert sum(len(value) for value in text.values()) <= 5000
+
+
+def test_unclosed_header_does_not_hide_the_page():
+    text = extract_page_text([{"path": "/", "html": "<header><p>We groom dogs in Leeds since 1998."}])
+    assert "since 1998" in text["/"]
+
+
+def test_lines_shared_by_pages_are_dropped():
+    shared = "<p>Call our friendly team today</p>"
+    text = extract_page_text(
+        [
+            {"path": "/", "html": f"{shared}<p>Weddings by the lake</p>"},
+            {"path": "/about", "html": f"{shared}<p>Run by two sisters</p>"},
+        ]
+    )
+    assert text == {"/": "Weddings by the lake", "/about": "Run by two sisters"}

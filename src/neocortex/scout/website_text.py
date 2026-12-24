@@ -7,30 +7,26 @@ Emails and phone numbers are removed. Home and about pages come first.
 
 from __future__ import annotations
 
-import html
 import re
+from collections import Counter
+from html.parser import HTMLParser
 from typing import Any
 
 PAGE_CHAR_LIMIT = 1500
 TOTAL_CHAR_LIMIT = 5000
 
-_SCRIPT_RE = re.compile(r"<script[\s\S]*?</script>", re.I)
-_STYLE_RE = re.compile(r"<style[\s\S]*?</style>", re.I)
-_NOSCRIPT_RE = re.compile(r"<noscript[\s\S]*?</noscript>", re.I)
-_SVG_RE = re.compile(r"<svg[\s\S]*?</svg>", re.I)
-_NAV_RE = re.compile(r"<nav\b[\s\S]*?</nav>", re.I)
-_HEADER_RE = re.compile(r"<header\b[\s\S]*?</header>", re.I)
-_FOOTER_RE = re.compile(r"<footer\b[\s\S]*?</footer>", re.I)
-_COOKIE_BLOCK_RE = re.compile(
-    r"<(?P<tag>div|section|aside|dialog)[^>]*(?:cookie|consent|gdpr|ccpa)[^>]*>"
-    r"[\s\S]*?</(?P=tag)>",
-    re.I,
-)
-_TAG_RE = re.compile(r"<[^>]+>")
+# Read at most this much visible text a page: the pages come from strangers.
+_READ_CHAR_LIMIT = 12_000
+
+_ALWAYS_SKIP = frozenset({"script", "style", "noscript", "svg", "template", "iframe"})
+_CHROME = frozenset({"nav", "header", "footer"})
+_COOKIE_TAGS = frozenset({"div", "section", "aside", "dialog"})
+_COOKIE_WORDS = ("cookie", "consent", "gdpr", "ccpa")
+_INLINE = frozenset({"a", "abbr", "b", "em", "i", "mark", "small", "span", "strong", "sub", "sup", "u"})
 _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}"
 )
-_PHONE_RE = re.compile(r"\+?\d[\d\s().-]{6,}\d")
+_PHONE_RE = re.compile(r"\+?\d[\d\s().-]{6,40}\d")
 _WS_RE = re.compile(r"\s+")
 
 _HOME_PATHS = frozenset({"", "/", "/index", "/index.html", "/home"})
@@ -47,38 +43,84 @@ def _page_rank(path: str) -> tuple[int, str]:
     return (2, raw)
 
 
-def _strip_chrome(raw_html: str) -> str:
-    text = raw_html or ""
-    text = _SCRIPT_RE.sub(" ", text)
-    text = _STYLE_RE.sub(" ", text)
-    text = _NOSCRIPT_RE.sub(" ", text)
-    text = _SVG_RE.sub(" ", text)
-    text = _COOKIE_BLOCK_RE.sub(" ", text)
-    text = _NAV_RE.sub(" ", text)
-    text = _HEADER_RE.sub(" ", text)
-    text = _FOOTER_RE.sub(" ", text)
-    return text
+class _ReadEnough(Exception):
+    pass
 
 
-def _visible_text(raw_html: str) -> str:
-    stripped = _TAG_RE.sub(" ", _strip_chrome(raw_html))
-    unescaped = html.unescape(stripped)
-    cleaned = _EMAIL_RE.sub(" ", unescaped)
-    cleaned = _PHONE_RE.sub(
-        lambda m: m.group(0) if len(re.sub(r"\D", "", m.group(0))) < 7 else " ",
-        cleaned,
+class _TextReader(HTMLParser):
+    """One pass over the page: visible text only, one line per block."""
+
+    def __init__(self, *, keep_chrome: bool = False) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self.size = 0
+        self._skip = _ALWAYS_SKIP if keep_chrome else _ALWAYS_SKIP | _CHROME
+        self._keep_chrome = keep_chrome
+        self._skipping = ""
+        self._depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._skipping:
+            if tag == self._skipping:
+                self._depth += 1
+            return
+        if tag in self._skip or (not self._keep_chrome and self._is_cookie_box(tag, attrs)):
+            self._skipping, self._depth = tag, 1
+        elif tag not in _INLINE:
+            self.parts.append("\n")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if not self._skipping and tag not in _INLINE:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._skipping:
+            if tag == self._skipping:
+                self._depth -= 1
+                if self._depth == 0:
+                    self._skipping = ""
+        elif tag not in _INLINE:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skipping:
+            return
+        self.parts.append(data[: _READ_CHAR_LIMIT - self.size])
+        self.size += len(data)
+        if self.size >= _READ_CHAR_LIMIT:
+            raise _ReadEnough
+
+    @staticmethod
+    def _is_cookie_box(tag: str, attrs: list[tuple[str, str | None]]) -> bool:
+        if tag not in _COOKIE_TAGS:
+            return False
+        return any(word in (value or "")[:300].lower() for _name, value in attrs for word in _COOKIE_WORDS)
+
+
+def _read(raw_html: str, *, keep_chrome: bool = False) -> str:
+    reader = _TextReader(keep_chrome=keep_chrome)
+    try:
+        reader.feed(raw_html)
+        reader.close()
+    except _ReadEnough:
+        pass
+    return "".join(reader.parts)
+
+
+def _page_lines(raw_html: str) -> list[str]:
+    text = _read(raw_html)
+    if not text.strip():
+        # An unclosed <header> or <nav> swallowed the page.
+        text = _read(raw_html, keep_chrome=True)
+    text = _EMAIL_RE.sub(" ", text)
+    text = _PHONE_RE.sub(
+        lambda m: m.group(0) if len(re.sub(r"\D", "", m.group(0))) < 7 else " ", text
     )
-    return _WS_RE.sub(" ", cleaned).strip()
-
-
-def _lines(text: str) -> list[str]:
-    parts = re.split(r"(?<=[.!?])\s+|\s{2,}", text)
-    out: list[str] = []
-    for part in parts:
-        line = part.strip()
-        if len(line) >= 3:
-            out.append(line)
-    return out or ([text] if text else [])
+    lines: list[str] = []
+    for block in text.split("\n"):
+        block = _WS_RE.sub(" ", block).strip()
+        lines.extend(part for part in re.split(r"(?<=[.!?]) ", block) if part)
+    return lines
 
 
 def extract_page_text(pages: list[dict[str, Any]]) -> dict[str, str]:
@@ -87,35 +129,24 @@ def extract_page_text(pages: list[dict[str, Any]]) -> dict[str, str]:
     Home and about pages are kept first. Each page is capped near 1,500
     characters and the combined text near 5,000.
     """
-    extracted: list[tuple[str, str]] = []
+    per_page: list[tuple[str, list[str]]] = []
     for page in pages or []:
-        if not isinstance(page, dict):
+        if not isinstance(page, dict) or not str(page.get("html") or "").strip():
             continue
-        raw = page.get("html") or ""
-        if not str(raw).strip():
-            continue
-        path = str(page.get("path") or "/")
-        text = _visible_text(str(raw))
-        if text:
-            extracted.append((path, text))
+        lines = _page_lines(str(page["html"]))
+        if lines:
+            per_page.append((str(page.get("path") or "/"), lines))
+    per_page.sort(key=lambda item: _page_rank(item[0]))
 
-    extracted.sort(key=lambda item: _page_rank(item[0]))
+    pages_with = Counter(key for _path, lines in per_page for key in {line.lower() for line in lines})
 
-    per_page_lines: list[tuple[str, list[str], str]] = []
-    for path, text in extracted:
-        per_page_lines.append((path, _lines(text), text.lower()))
-
-    def _is_repeated(path: str, line: str) -> bool:
-        key = line.lower()
-        if len(extracted) < 2 or len(key) < 12:
-            return False
-        hits = sum(1 for other_path, _lines_, blob in per_page_lines if key in blob)
-        return hits >= 2
+    def _is_repeated(line: str) -> bool:
+        return len(line) >= 12 and pages_with[line.lower()] >= 2
 
     result: dict[str, str] = {}
     total = 0
-    for path, lines, _blob in per_page_lines:
-        kept = [line for line in lines if not _is_repeated(path, line)]
+    for path, lines in per_page:
+        kept = [line for line in lines if not _is_repeated(line)]
         text = " ".join(kept).strip()
         if not text:
             continue
