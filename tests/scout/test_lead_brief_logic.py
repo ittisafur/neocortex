@@ -700,7 +700,7 @@ async def test_check_without_valid_evidence_becomes_unknown(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_strong_is_downgraded_when_need_is_poor(monkeypatch):
+async def test_poor_need_is_a_skip_whatever_the_model_says(monkeypatch):
     payload = _supported_brief_json()
     payload["qualification"]["need"] = {
         "rating": "poor",
@@ -718,7 +718,7 @@ async def test_strong_is_downgraded_when_need_is_poor(monkeypatch):
         profile=_profile(),
         icp=_icp(),
     )
-    assert brief["verdict"] == "possible"
+    assert brief["verdict"] == "skip"
 
 
 @pytest.mark.asyncio
@@ -1604,3 +1604,30 @@ async def test_failed_fact_check_is_marked_not_hidden(monkeypatch):
     assert brief["models"]["check"] == ""
     assert brief["models"]["brief"]
     assert brief["angles"]
+
+
+def _checks(**ratings):
+    base = {"fit": "good", "need": "mixed", "ability_to_pay": "mixed", "reachable": "mixed", "timing": "unknown"}
+    return {key: {"rating": value, "reason": "x", "evidence": ["site.booking"]} for key, value in (base | ratings).items()}
+
+
+@pytest.mark.parametrize(
+    ("model_says", "ratings", "angles", "skip_reason", "expected"),
+    [
+        ("possible", {}, 3, "", "strong"),  # a cautious model does not hide a good lead
+        ("strong", {"fit": "mixed"}, 3, "", "possible"),
+        ("strong", {"need": "unknown"}, 3, "", "possible"),
+        ("strong", {"reachable": "unknown"}, 3, "", "possible"),
+        ("strong", {"ability_to_pay": "poor"}, 3, "", "possible"),
+        ("strong", {}, 1, "", "possible"),
+        ("strong", {"fit": "poor"}, 3, "", "skip"),
+        ("skip", {}, 3, "", "skip"),
+        ("strong", {"need": "good"}, 3, "on your rule-out list", "skip"),
+    ],
+)
+def test_verdict_comes_from_the_checks(model_says, ratings, angles, skip_reason, expected):
+    from neocortex.scout.lead_brief import _apply_verdict
+
+    verdict, score = _apply_verdict(model_says, _checks(**ratings), skip_reason, angles)
+    assert verdict == expected
+    assert {"strong": score >= 60, "possible": score <= 59, "skip": score <= 40}[expected]

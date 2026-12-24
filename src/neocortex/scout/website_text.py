@@ -17,6 +17,7 @@ TOTAL_CHAR_LIMIT = 5000
 
 # Read at most this much visible text a page: the pages come from strangers.
 _READ_CHAR_LIMIT = 12_000
+_HTML_CHAR_LIMIT = 500_000
 
 _ALWAYS_SKIP = frozenset({"script", "style", "noscript", "svg", "template", "iframe"})
 _CHROME = frozenset({"nav", "header", "footer"})
@@ -133,7 +134,7 @@ def extract_page_text(pages: list[dict[str, Any]]) -> dict[str, str]:
     for page in pages or []:
         if not isinstance(page, dict) or not str(page.get("html") or "").strip():
             continue
-        lines = _page_lines(str(page["html"]))
+        lines = _page_lines(str(page["html"])[:_HTML_CHAR_LIMIT])
         if lines:
             per_page.append((str(page.get("path") or "/"), lines))
     per_page.sort(key=lambda item: _page_rank(item[0]))

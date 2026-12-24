@@ -38,15 +38,37 @@ def _lead_brief_mod():
     return lead_brief
 
 
-async def _newest_campaign_id(db: Database, business_id: str) -> str:
+async def _campaign_ids(db: Database, business_id: str) -> list[str]:
+    """Campaigns holding this lead, newest first."""
     with db.session() as session:
-        row = session.execute(
+        rows = session.scalars(
             select(CampaignLead.campaign_id)
             .where(CampaignLead.business_id == business_id)
             .order_by(CampaignLead.added_at.desc())
-            .limit(1)
-        ).first()
-    return str(row[0]) if row else ""
+            .limit(20)
+        ).all()
+    return [str(row) for row in rows]
+
+
+async def _seller_context(
+    db: Database, business_id: str
+) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
+    """`(campaign_id, profile, icp)` from the newest campaign that names a seller.
+
+    A campaign can be created without a profile. Then the only profile that
+    lists services speaks for the seller; with several, nobody is guessed.
+    """
+    campaign_ids = await _campaign_ids(db, business_id)
+    newest = campaign_ids[0] if campaign_ids else ""
+    newest_icp: dict[str, Any] | None = None
+    for campaign_id in campaign_ids:
+        profile, icp = await _profile_and_icp(db, campaign_id)
+        if campaign_id == newest:
+            newest_icp = icp
+        if profile:
+            return campaign_id, profile, icp
+    offering = [row for row in await ProfilesRepo(db).list() if row.get("services")]
+    return newest, offering[0] if len(offering) == 1 else None, newest_icp
 
 
 async def _profile_and_icp(
@@ -86,8 +108,7 @@ async def _load_inputs(env: Any, business_id: str) -> dict[str, Any]:
     research = await BusinessResearchRepo(db).get_by_business_id(business_id)
     contacts = await ContactsRepo(db).list_for_business(business_id)
     enrichment = await BusinessEnrichmentRepo(db).get_by_business_id(business_id)
-    campaign_id = await _newest_campaign_id(db, business_id)
-    profile, icp = await _profile_and_icp(db, campaign_id)
+    campaign_id, profile, icp = await _seller_context(db, business_id)
     return {
         "db": db,
         "business": business,

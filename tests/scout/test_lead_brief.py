@@ -121,7 +121,7 @@ def _brief_json(verdict: str) -> dict[str, Any]:
         },
         "qualification": {
             "fit": {
-                "rating": "good",
+                "rating": "mixed" if verdict == "possible" else "good",
                 "reason": "The listing industry is plumbing in Austin, TX, US.",
                 "evidence": ["listing.industry", "listing.location"],
             },
@@ -1464,3 +1464,20 @@ def test_incomplete_model_answer_is_an_error(reply):
 
     with pytest.raises(ValueError, match="incomplete"):
         _parse_brief_payload(reply)
+
+
+@pytest.mark.asyncio
+async def test_campaign_without_a_profile_uses_the_one_that_lists_services():
+    from neocortex.db.repos.campaigns import CampaignsRepo
+    from neocortex.db.repos.profiles import ProfilesRepo
+    from neocortex.scout.brief_runner import _seller_context
+
+    env = _FakeEnv()
+    db = Database(env.DB)
+    biz = await _biz(db)
+    assert (await _seller_context(db, biz["id"]))[1] is None
+    await ProfilesRepo(db).create(name="Empty profile")
+    seller = await ProfilesRepo(db).create(name="Seller", services=[{"name": "Online booking"}])
+    assert (await _seller_context(db, biz["id"]))[1]["id"] == seller["id"]
+    await ProfilesRepo(db).create(name="Other", services=[{"name": "SEO"}])
+    assert (await _seller_context(db, biz["id"]))[1] is None  # two sellers: do not guess

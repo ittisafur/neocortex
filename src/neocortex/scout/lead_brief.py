@@ -1114,7 +1114,7 @@ def _canonical(value: Any) -> Any:
 
 
 # Bump when the brief prompt or the facts the model sees change.
-BRIEF_PROMPT_VERSION = "2"
+BRIEF_PROMPT_VERSION = "3"
 
 _SELLER_HASH_KEYS = (
     "name",
@@ -1681,31 +1681,39 @@ def _headline_or_fallback(
     return text
 
 
+_CHECK_POINTS = {"good": 20, "mixed": 13, "unknown": 6, "poor": 0}
+
+
 def _apply_verdict(
     verdict: str,
-    score: float,
     qualification: dict[str, Any],
     skip_reason: str,
+    angle_count: int,
 ) -> tuple[str, int]:
-    verdict = verdict if verdict in _VERDICTS else "possible"
-    try:
-        n = int(round(float(score)))
-    except (TypeError, ValueError):
-        n = 0
-    n = max(0, min(100, n))
+    """Verdict and score from the five checks; the model's own verdict can only say skip.
+
+    Models rate nearly every lead "possible", which would qualify nobody.
+    """
+
+    def rating(key: str) -> str:
+        return _s((qualification.get(key) or {}).get("rating")) or "unknown"
+
+    score = sum(_CHECK_POINTS.get(rating(key), 6) for key in _CHECK_KEYS)
     if skip_reason:
-        return "skip", min(n, 25)
-    fit = (qualification.get("fit") or {}).get("rating")
-    need = (qualification.get("need") or {}).get("rating")
-    need_ev = (qualification.get("need") or {}).get("evidence") or []
-    reachable = (qualification.get("reachable") or {}).get("rating")
-    strong_ok = fit == "good" and need in {"good", "mixed"} and bool(need_ev) and reachable != "poor"
-    if verdict == "strong" and not strong_ok:
-        verdict = "possible"
-        n = min(n, 69)
-    if verdict == "skip":
-        n = min(n, 40)
-    return verdict, n
+        return "skip", min(score, 25)
+    if verdict == "skip" or "poor" in (rating("fit"), rating("need")):
+        return "skip", min(score, 40)
+    usable = {"good", "mixed"}
+    need_proven = rating("need") in usable and bool((qualification.get("need") or {}).get("evidence"))
+    if (
+        rating("fit") == "good"
+        and need_proven
+        and rating("ability_to_pay") in usable
+        and rating("reachable") in usable
+        and angle_count >= 2
+    ):
+        return "strong", score
+    return "possible", min(score, 59)
 
 
 def _sanitize_services(
@@ -2307,15 +2315,13 @@ async def generate_brief(
 
     # Re-apply unread-site rule after drops.
     brief["analysis"] = _drop_unread_site_gaps(brief["analysis"], facts)
+    angles = _sanitize_angles(brief.get("angles"), facts, "possible", suggested)
     verdict, score = _apply_verdict(
-        brief["verdict"], brief.get("verdict_score") or 0, brief["qualification"], skip_reason
+        brief["verdict"], brief["qualification"], skip_reason, len(angles)
     )
     brief["verdict"] = verdict
     brief["verdict_score"] = score
-    if verdict == "skip":
-        brief["angles"] = []
-    else:
-        brief["angles"] = _sanitize_angles(brief.get("angles"), facts, verdict, suggested)
+    brief["angles"] = [] if verdict == "skip" else angles
     brief["headline"] = _headline_or_fallback(
         brief.get("headline") or "",
         verdict=verdict,
@@ -2383,13 +2389,10 @@ def clean_model_brief(
     services = _sanitize_services(payload.get("services"), suggested, facts)
     skip_reason = _skip_reason(icp, facts, business)
     verdict_in = _s(payload.get("verdict")).lower()
-    verdict, score = _apply_verdict(
-        verdict_in if verdict_in in _VERDICTS else "possible",
-        payload.get("verdict_score") or 0,
-        qualification,
-        skip_reason,
-    )
-    angles = _sanitize_angles(payload.get("angles"), facts, verdict, suggested)
+    angles = _sanitize_angles(payload.get("angles"), facts, "possible", suggested)
+    verdict, score = _apply_verdict(verdict_in, qualification, skip_reason, len(angles))
+    if verdict == "skip":
+        angles = []
     raw_headline = didnt_see_rule(_s(payload.get("headline")))
     if inferred_without_facts(raw_headline, facts):
         raw_headline = ""
