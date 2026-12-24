@@ -9,14 +9,8 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { PanelSkeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Collapsible, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { NichePicker } from "@/features/leads/NichePicker";
 import { errMessage } from "@/features/voice/err";
 import { PageHeader } from "@/features/knowledge/PageHeader";
 import { ProfileSelect } from "@/features/knowledge/ProfileSelect";
@@ -62,19 +56,19 @@ function statusLabel(status: string): string {
   return status;
 }
 
-/** Starts a lead campaign from an approved target customer: one industry per campaign. */
+/** Starts a lead campaign from an approved target customer. */
 function FindLeads({ icp, industries }: { icp: IcpRow; industries: string[] }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const isDemo = useIsDemo();
   const usableIndustries = industries.filter((name) => name.trim());
-  const [industry, setIndustry] = useState(usableIndustries[0] ?? "");
+  const [picked, setPicked] = useState(usableIndustries[0] ? [usableIndustries[0]] : []);
 
   const create = useMutation({
     mutationFn: async () => {
       const { campaign } = await api.post<{ ok: boolean; campaign: Campaign }>(
         "/api/campaigns/from-icp",
-        { icp_id: icp.id, ...(industry ? { industry } : {}) },
+        { icp_id: icp.id, industries: picked },
       );
       // The campaign exists from here on, so a failed start is shown on its
       // page (with the button to retry) instead of inviting a duplicate here.
@@ -99,37 +93,25 @@ function FindLeads({ icp, industries }: { icp: IcpRow; industries: string[] }) {
   }
 
   return (
-    <div className="flex flex-col items-end gap-1.5">
-      <div className="flex flex-wrap items-center gap-2">
-        {usableIndustries.length > 1 && industry ? (
-          <div className="space-y-1">
-            <Label htmlFor={`icp-industry-${icp.id}`} className="sr-only">
-              Industry to search
-            </Label>
-            <Select value={industry} onValueChange={setIndustry}>
-              <SelectTrigger id={`icp-industry-${icp.id}`} size="sm" className="max-w-56">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {usableIndustries.map((name) => (
-                  <SelectItem key={name} value={name}>
-                    {name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        ) : null}
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={create.isPending}
-          onClick={() => create.mutate()}
-        >
-          {create.isPending ? "Starting…" : "Find leads"}
-        </Button>
+    <div className="flex w-full min-w-0 flex-col gap-1.5 sm:w-72 sm:items-stretch">
+      <div className="space-y-1.5">
+        <Label htmlFor={`icp-industry-${icp.id}`}>Industries or niches</Label>
+        <NichePicker
+          id={`icp-industry-${icp.id}`}
+          values={picked}
+          onChange={setPicked}
+          suggested={usableIndustries}
+        />
       </div>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        disabled={create.isPending}
+        onClick={() => create.mutate()}
+      >
+        {create.isPending ? "Starting…" : "Find leads"}
+      </Button>
       {create.isError ? (
         <p className="text-sm text-destructive">{errMessage(create.error)}</p>
       ) : null}

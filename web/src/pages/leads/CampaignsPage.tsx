@@ -19,6 +19,8 @@ import {
 import { api } from "@/lib/api";
 import type { Campaign, Job } from "@/lib/types";
 import { PageHeader } from "@/features/leads/PageHeader";
+import { NichePicker } from "@/features/leads/NichePicker";
+import { campaignNiches } from "@/features/leads/niches";
 import {
   CityMultiSelect,
   CountrySelect,
@@ -29,7 +31,7 @@ import { intlCountryName, pruneCities, type CityPick } from "@/features/location
 type CreateForm = {
   name: string;
   description: string;
-  industry: string;
+  industries: string[];
   /** ISO-2 code. */
   country: string;
   /** GeoNames admin1 names, e.g. "Texas", "Dhaka Division". */
@@ -41,12 +43,38 @@ type CreateForm = {
 const emptyForm: CreateForm = {
   name: "",
   description: "",
-  industry: "",
+  industries: [],
   country: "US",
   states: [],
   cities: [],
   max_results: 20,
 };
+
+/** Searches this run needs at least, after sharing leads across niches. */
+function minGoogleSearches(nicheCount: number, cityCount: number, leads: number): number {
+  if (nicheCount <= 0) return 0;
+  const leadCount = Math.max(1, leads);
+  const usedNiches = Math.min(nicheCount, leadCount);
+  const places = Math.max(1, cityCount);
+  const base = Math.floor(leadCount / usedNiches);
+  const extra = leadCount % usedNiches;
+  let total = 0;
+  for (let i = 0; i < usedNiches; i++) {
+    const share = base + (i < extra ? 1 : 0);
+    total += Math.min(places, Math.max(1, share));
+  }
+  return total;
+}
+
+function searchHint(nicheCount: number, cityCount: number, searches: number): string {
+  const nicheWord = nicheCount === 1 ? "niche" : "niches";
+  const searchWord = searches === 1 ? "Google search" : "Google searches";
+  if (cityCount > 0) {
+    const cityWord = cityCount === 1 ? "city" : "cities";
+    return `Uses at least ${searches} ${searchWord} (${nicheCount} ${nicheWord} in ${cityCount} ${cityWord}).`;
+  }
+  return `Uses at least ${searches} ${searchWord} (${nicheCount} ${nicheWord}).`;
+}
 
 function geographyPayload(form: CreateForm) {
   const cities = [...new Set(form.cities.map((c) => c.name))];
@@ -69,6 +97,7 @@ function campaignStatusLabel(status: string): string {
 export function CampaignsPage() {
   const qc = useQueryClient();
   const [form, setForm] = useState(emptyForm);
+  const [nicheError, setNicheError] = useState(false);
   const creating = useRef(false);
   const discovering = useRef(false);
 
@@ -85,7 +114,7 @@ export function CampaignsPage() {
       api.post("/api/campaigns", {
         name: form.name,
         description: form.description,
-        industry: form.industry,
+        industries: form.industries,
         geography: geographyPayload(form),
         filters: {
           max_results: form.max_results,
@@ -95,6 +124,7 @@ export function CampaignsPage() {
       }),
     onSuccess: () => {
       setForm(emptyForm);
+      setNicheError(false);
       void qc.invalidateQueries({ queryKey: ["campaigns"] });
     },
     onSettled: () => {
@@ -124,6 +154,11 @@ export function CampaignsPage() {
 
   function onSubmit(event: React.FormEvent) {
     event.preventDefault();
+    if (form.industries.length === 0) {
+      setNicheError(true);
+      document.getElementById("campaign-industries")?.focus();
+      return;
+    }
     if (creating.current || createCampaign.isPending) return;
     creating.current = true;
     createCampaign.mutate();
@@ -161,13 +196,36 @@ export function CampaignsPage() {
               />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="campaign-industry">Industry</Label>
-              <Input
-                id="campaign-industry"
-                value={form.industry}
-                onChange={(e) => setForm({ ...form, industry: e.target.value })}
-                required
+              <Label htmlFor="campaign-industries">Industries or niches</Label>
+              <NichePicker
+                id="campaign-industries"
+                values={form.industries}
+                onChange={(industries) => {
+                  setForm({ ...form, industries });
+                  if (industries.length) setNicheError(false);
+                }}
               />
+              <p className="text-xs text-muted-foreground">
+                Pick up to 5, or type your own. Leads are shared evenly between them.
+              </p>
+              {form.industries.length > 1 ? (
+                <p className="text-xs text-muted-foreground">
+                  {searchHint(
+                    form.industries.length,
+                    form.cities.length,
+                    minGoogleSearches(
+                      form.industries.length,
+                      form.cities.length,
+                      form.max_results,
+                    ),
+                  )}
+                </p>
+              ) : null}
+              {nicheError ? (
+                <p role="alert" className="text-sm text-destructive">
+                  Pick at least one industry or niche.
+                </p>
+              ) : null}
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="campaign-country">Country</Label>
@@ -288,7 +346,11 @@ export function CampaignsPage() {
                           {campaign.name}
                         </Link>
                       </TableCell>
-                      <TableCell>{campaign.industry}</TableCell>
+                      <TableCell className="max-w-48">
+                        <span className="block truncate" title={campaignNiches(campaign).join(", ")}>
+                          {campaignNiches(campaign).join(", ") || "—"}
+                        </span>
+                      </TableCell>
                       <TableCell className="text-muted-foreground">
                         {cities.join(", ") || states.join(", ") || "—"} ·{" "}
                         <span title={geo.country ? intlCountryName(geo.country) : undefined}>

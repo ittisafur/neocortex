@@ -32,6 +32,7 @@ export type Campaign = {
   name: string;
   description: string;
   industry: string;
+  industries: string[];
   geography: CampaignGeography;
   filters: CampaignFilters;
   status: string;

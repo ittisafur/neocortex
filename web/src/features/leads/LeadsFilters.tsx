@@ -1,8 +1,11 @@
-import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Combobox, type ComboOption } from "@/components/ui/combobox";
+import { api } from "@/lib/api";
+import type { Campaign, SegmentsInsight } from "@/lib/types";
 import {
   Select,
   SelectContent,
@@ -19,7 +22,6 @@ import {
   SheetTrigger,
 } from "@/components/ui/sheet";
 import { SERVICE_OPTIONS } from "@/features/leads/brief/types";
-import type { Campaign } from "@/lib/types";
 
 const ANY = "__any__";
 
@@ -300,6 +302,27 @@ export function LeadsFilters({
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const extraCount = moreFilterCount(filters);
+  const segments = useQuery({
+    queryKey: ["insights", "segments"],
+    queryFn: () => api<SegmentsInsight>("/api/insights/segments"),
+    enabled: moreOpen,
+  });
+  const industryOptions = useMemo<ComboOption[]>(() => {
+    const rows = (segments.data?.byIndustry ?? [])
+      .filter((row) => row.industry && row.industry.toLowerCase() !== "unknown")
+      .map((row) => ({
+        value: row.industry,
+        label: row.industry,
+        hint: String(row.leads),
+      }));
+    if (
+      filters.industry &&
+      !rows.some((row) => row.value === filters.industry)
+    ) {
+      rows.unshift({ value: filters.industry, label: filters.industry, hint: "" });
+    }
+    return rows;
+  }, [segments.data, filters.industry]);
   const campaignOptions = campaigns.map((c) => ({ value: c.id, label: c.name || c.id }));
   if (
     filters.campaignId &&
@@ -382,10 +405,17 @@ export function LeadsFilters({
                   <h2 className="font-display text-sm font-semibold">Place</h2>
                   <div className="space-y-1.5">
                     <Label htmlFor="biz-industry">Industry</Label>
-                    <Input
+                    <Combobox
                       id="biz-industry"
                       value={filters.industry}
-                      onChange={(e) => onChange("industry", e.target.value)}
+                      onChange={(v) => onChange("industry", v)}
+                      options={industryOptions}
+                      loading={segments.isPending}
+                      clearLabel="Any industry"
+                      placeholder="Any industry"
+                      searchPlaceholder="Search industries…"
+                      emptyText="No industries recorded."
+                      fallbackLabel={filters.industry}
                     />
                   </div>
                   <div className="space-y-1.5">

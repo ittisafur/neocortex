@@ -21,6 +21,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import type { Business, Campaign, Job } from "@/lib/types";
 import { PageHeader } from "@/features/leads/PageHeader";
+import { campaignNiches } from "@/features/leads/niches";
 import { StatTile } from "@/features/leads/StatTile";
 import { JobStatusBanner } from "@/features/leads/JobStatusBanner";
 import type { CampaignStatsDto } from "@/features/leads/types";
@@ -242,6 +243,7 @@ export function CampaignDetailPage() {
   const maxResults = storedFilters?.maxResults ?? storedFilters?.max_results;
   const countryName = geo.country ? intlCountryName(geo.country) : "—";
   const place = campaignPlace(geo, countryName);
+  const niches = campaignNiches(campaign);
 
   return (
     <div className="space-y-6">
@@ -249,7 +251,7 @@ export function CampaignDetailPage() {
         backTo="/leads/campaigns"
         backLabel="Campaigns"
         title={campaign.name}
-        subtitle={[campaign.industry, place].filter(Boolean).join(" · ")}
+        subtitle={[niches.join(", "), place].filter(Boolean).join(" · ")}
         actions={
           <>
             <Button
@@ -521,7 +523,17 @@ export function CampaignDetailPage() {
                 <p className="text-xs font-semibold uppercase tracking-[0.12em] text-muted-foreground">
                   Industry
                 </p>
-                <p className="mt-1 text-sm">{campaign.industry || "—"}</p>
+                {niches.length ? (
+                  <div className="mt-1 flex flex-wrap gap-1.5">
+                    {niches.map((niche) => (
+                      <Badge key={niche} variant="outline">
+                        {niche}
+                      </Badge>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="mt-1 text-sm">—</p>
+                )}
               </div>
               <div>
                 <p className="text-xs font-semibold uppercase tracking-[0.12em] text-muted-foreground">

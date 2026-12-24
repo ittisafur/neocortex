@@ -11,7 +11,11 @@ export const funnelInsight: FunnelInsight = {
 };
 
 export const segmentsInsight: SegmentsInsight = {
-  byIndustry: [{ industry: "Bakery", leads: 6, engaged: 2, booked: 1 }],
+  byIndustry: [
+    { industry: "Bakery", leads: 6, engaged: 2, booked: 1 },
+    { industry: "Bicycle shop", leads: 1, engaged: 0, booked: 0 },
+    { industry: "unknown", leads: 2, engaged: 0, booked: 0 },
+  ],
   byGeo: [{ state: "Oregon", city: "Portland", leads: 8, booked: 1 }],
   byGbp: [{ gbp_claim_status: "claimed", leads: 7, booked: 1 }],
   byScore: [{ score_band: "70-100", leads: 4, booked: 1 }],

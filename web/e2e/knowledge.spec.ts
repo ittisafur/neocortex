@@ -51,6 +51,28 @@ test.describe("profiles, target customers, documents, and search", () => {
     await expect(page.getByRole("heading", { name: "Salem florists" })).toBeVisible();
   });
 
+  test("finds leads from a target customer with the niche picker", async ({ page, api }) => {
+    await openSignedIn(page, api, "/knowledge/icps");
+    await expect(page.getByRole("heading", { name: agencyIcp.title })).toBeVisible();
+
+    const picker = page.getByRole("combobox", { name: "Industries or niches" });
+    await expect(picker).toBeVisible();
+    await expect(page.getByRole("button", { name: "Remove Bicycle shop" })).toBeVisible();
+
+    await picker.click();
+    const search = page.getByPlaceholder("Search, or type your own…");
+    await search.fill("Bike repair");
+    await page.getByRole("option", { name: /Bike repair/ }).click();
+    await page.keyboard.press("Escape");
+
+    await page.getByRole("button", { name: "Find leads" }).click();
+    await expect(page).toHaveURL(/\/leads\/campaigns\//);
+    expect(api.requestsTo("POST", "/api/campaigns/from-icp")[0]?.body).toEqual({
+      icp_id: agencyIcp.id,
+      industries: ["Bicycle shop", "Bike repair"],
+    });
+  });
+
   test("uploads a text file", async ({ page, api }) => {
     await openSignedIn(page, api, "/knowledge/documents");
     await expect(page.getByRole("heading", { name: "Documents" })).toBeVisible();

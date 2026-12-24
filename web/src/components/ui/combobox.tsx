@@ -172,7 +172,7 @@ export function MultiCombobox({
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
   const shown = React.useMemo(() => filterOptions(options, query), [options, query]);
-  const selected = React.useMemo(() => new Set(values), [values]);
+  const selected = React.useMemo(() => new Set(values.map(fold)), [values]);
   const full = max !== undefined && values.length >= max;
   const trimmed = query.trim();
   const exact = trimmed
@@ -182,15 +182,19 @@ export function MultiCombobox({
   const labelFor = (value: string) =>
     renderValue?.(value) ?? options.find((o) => o.value === value)?.label ?? value;
 
+  function isSelected(value: string) {
+    return selected.has(fold(value));
+  }
+
   function toggle(value: string) {
-    if (selected.has(value)) onChange(values.filter((v) => v !== value));
+    if (isSelected(value)) onChange(values.filter((v) => fold(v) !== fold(value)));
     else if (!full) onChange([...values, value]);
   }
 
   function create() {
     if (!onCreate || full || !trimmed) return;
     const value = onCreate(trimmed);
-    if (value && !selected.has(value)) onChange([...values, value]);
+    if (value && !isSelected(value)) onChange([...values, value]);
     setQuery("");
   }
 
@@ -231,14 +235,8 @@ export function MultiCombobox({
               {!onCreate || !trimmed ? (
                 <CommandEmpty>{loading ? "Loading…" : emptyText}</CommandEmpty>
               ) : null}
-              {onCreate && trimmed && !exact ? (
-                <CommandItem value="__create__" disabled={full} onSelect={create}>
-                  <Plus className="h-4 w-4" />
-                  <span className="truncate">Add “{trimmed}”</span>
-                </CommandItem>
-              ) : null}
               {shown.map((opt) => {
-                const isOn = selected.has(opt.value);
+                const isOn = isSelected(opt.value);
                 return (
                   <CommandItem
                     key={opt.value}
@@ -254,6 +252,12 @@ export function MultiCombobox({
                   </CommandItem>
                 );
               })}
+              {onCreate && trimmed && !exact ? (
+                <CommandItem value="__create__" disabled={full} onSelect={create}>
+                  <Plus className="h-4 w-4" />
+                  <span className="truncate">Add “{trimmed}”</span>
+                </CommandItem>
+              ) : null}
             </CommandList>
           </Command>
         </PopoverContent>

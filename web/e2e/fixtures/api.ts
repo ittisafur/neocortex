@@ -104,6 +104,27 @@ function clone<T>(value: T): T {
   return structuredClone(value);
 }
 
+function normalizeIndustries(payload: Record<string, unknown>): string[] {
+  const raw = Array.isArray(payload.industries)
+    ? payload.industries
+    : payload.industry
+      ? [payload.industry]
+      : [];
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const name = String(item ?? "")
+      .trim()
+      .replace(/\s+/g, " ");
+    if (!name || name.length > 120) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    names.push(name);
+  }
+  return names.slice(0, 5);
+}
+
 function truthyFlag(value: string | null): boolean | null {
   if (value === "true") return true;
   if (value === "false") return false;
@@ -539,12 +560,14 @@ export class ApiMock {
         const payload = (body ?? {}) as Record<string, unknown>;
         this.campaignCreates.push(payload);
         this.campaignSeq += 1;
+        const industries = normalizeIndustries(payload);
         const created: Campaign = {
           ...clone(portlandBakeries),
           id: `camp_created_${this.campaignSeq}`,
           name: String(payload.name || "New campaign"),
           description: String(payload.description || ""),
-          industry: String(payload.industry || ""),
+          industries,
+          industry: industries.join(", "),
           geography: (payload.geography as Campaign["geography"]) || { country: "US" },
           filters: (payload.filters as Campaign["filters"]) || {},
           status: "draft",
@@ -557,13 +580,16 @@ export class ApiMock {
       }
 
       if (path === "/api/campaigns/from-icp" && method === "POST") {
-        const payload = (body ?? {}) as { icp_id?: string; industry?: string };
+        const payload = (body ?? {}) as Record<string, unknown>;
         this.campaignSeq += 1;
+        const industries = normalizeIndustries(payload);
+        const names = industries.length ? industries : ["Bakery"];
         const created: Campaign = {
           ...clone(portlandBakeries),
           id: `camp_from_icp_${this.campaignSeq}`,
           name: "From target customer",
-          industry: String(payload.industry || "Bakery"),
+          industries: names,
+          industry: names.join(", "),
           atlas_icp_id: String(payload.icp_id || ""),
           status: "draft",
         };

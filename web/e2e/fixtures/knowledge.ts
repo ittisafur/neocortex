@@ -38,7 +38,7 @@ export const agencyIcp: IcpRow = {
   created_at: "2026-12-02T00:00:00Z",
   updated_at: "2026-12-10T00:00:00Z",
   icp: {
-    target_industries: ["Bicycle shop"],
+    target_industries: ["Bicycle shop", "Bike repair"],
     geographies: [{ city: "Eugene", state: "Oregon", country: "US" }],
     discovery_hints: { industries: ["Bicycle shop"] },
   },

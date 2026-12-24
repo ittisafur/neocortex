@@ -48,12 +48,31 @@ test.describe("businesses", () => {
     await openBusinesses(page, api);
     await page.getByRole("button", { name: /More filters/ }).click();
     await expect(page.getByRole("heading", { name: "More filters" })).toBeVisible();
-    await page.getByLabel("Industry").fill("Bakery");
+    await chooseOption(page, "Industry", "Bakery");
     await expect(page).toHaveURL(/industry=Bakery/);
     await expect.poll(() => api.lastBusinessesQuery().get("industry")).toBe("Bakery");
     await page.keyboard.press("Escape");
     await expect(page.getByRole("link", { name: STRONG_LEAD_NAME })).toBeVisible();
     await expect(page.getByRole("link", { name: POSSIBLE_LEAD_NAME })).toHaveCount(0);
+  });
+
+  test("industry filter lists real industries and keeps a URL value", async ({ page, api }) => {
+    await openBusinesses(page, api);
+    expect(api.requestsTo("GET", "/api/insights/segments")).toHaveLength(0);
+
+    await page.getByRole("button", { name: /More filters/ }).click();
+    await expect(page.getByRole("heading", { name: "More filters" })).toBeVisible();
+    await expect.poll(() => api.requestsTo("GET", "/api/insights/segments").length).toBeGreaterThan(0);
+
+    await page.getByRole("combobox", { name: "Industry" }).click();
+    await expect(page.getByRole("option", { name: /Bakery/ })).toBeVisible();
+    await expect(page.getByRole("option", { name: /unknown/i })).toHaveCount(0);
+    await page.getByRole("option", { name: "Any industry" }).click();
+
+    await page.goto("/leads/businesses?industry=Night%20bakery");
+    await expect(page.getByRole("heading", { name: "Businesses" })).toBeVisible();
+    await page.getByRole("button", { name: /More filters/ }).click();
+    await expect(page.getByRole("combobox", { name: "Industry" })).toContainText("Night bakery");
   });
 
   test("chips remove one filter and clear all removes the rest", async ({ page, api }) => {
