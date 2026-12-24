@@ -1646,3 +1646,46 @@ def test_need_is_restored_from_verified_angles_only_when_its_text_was_dropped():
     too_few = {"need": _unknown_check()}
     _restore_need(too_few, angles[:1])
     assert too_few["need"]["rating"] == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lazy_replies", [1, 5])
+async def test_checker_that_stops_early_is_asked_again_and_never_wipes_the_brief(monkeypatch, lazy_replies):
+    fake = FakeComplete(brief=_supported_brief_json())
+    asked: list[int] = []
+
+    async def stops_early(env, *, task, messages, **kwargs):
+        if task != "fact_check":
+            return await fake(env, task=task, messages=messages, **kwargs)
+        claims = json.loads(messages[-1]["content"])["claims"]
+        asked.append(len(claims))
+        judged = claims[:1] if len(asked) <= lazy_replies else claims
+        rows = [{"id": c["id"], "why": "cited", "verdict": "ok"} for c in judged]
+        return json.dumps({"claims": rows}), _CHECK_PLAN
+
+    monkeypatch.setattr("neocortex.scout.lead_brief.chat_complete", stops_early)
+    brief = await generate_brief(
+        object(), business=_business(), research=_research(), contacts=_contacts(),
+        enrichment=None, profile=_profile(), icp=_icp(),
+    )
+    assert asked == [asked[0], asked[0] - 1]
+    assert brief["angles"]
+    assert bool(brief["models"]["check"]) is (lazy_replies == 1)
+
+
+def test_one_bad_sentence_does_not_cost_the_rating():
+    from neocortex.scout.lead_brief import _check
+
+    facts = {"listing.reviews": {"label": "Reviews", "value": "162", "source": "listing"}}
+    raw = {"rating": "good", "reason": "It has 162 reviews. That is under 500.", "evidence": ["listing.reviews"]}
+    assert _check(raw, facts) == {"rating": "good", "reason": "It has 162 reviews.", "evidence": ["listing.reviews"]}
+    assert _check(raw | {"reason": "That is under 500."}, facts)["rating"] == "unknown"
+
+
+def test_prompt_drops_old_review_maximum_and_checker_sees_the_target():
+    from neocortex.scout.lead_brief_prompts import _icp_block, seller_facts
+
+    icp = {"target_industries": ["Dental"], "company_size_signals": ["under 500 Google reviews", "Owner-run"]}
+    assert _icp_block(icp)["company_size_signals"] == ["Owner-run"]
+    assert "Dental" in seller_facts(None, icp)["seller.target"]["value"]
+    assert seller_facts(None, None) == {}

@@ -27,6 +27,7 @@ from neocortex.scout.lead_brief_prompts import (
     brief_user,
     fact_check_system,
     fact_check_user,
+    seller_facts,
     pitch_system,
     pitch_user,
     repair_user,
@@ -1114,7 +1115,7 @@ def _canonical(value: Any) -> Any:
 
 
 # Bump when the brief prompt or the facts the model sees change.
-BRIEF_PROMPT_VERSION = "4"
+BRIEF_PROMPT_VERSION = "5"
 
 _SELLER_HASH_KEYS = (
     "name",
@@ -1396,9 +1397,18 @@ def _check(raw: Any, facts: dict[str, Fact]) -> dict[str, Any]:
         rating = "unknown"
     reason = didnt_see_rule(_s(raw.get("reason") or raw.get("text")))
     evidence = _clean_evidence(raw.get("evidence"), facts)
-    if inferred_without_facts(reason, facts):
-        return _unknown_check()
-    if rating != "unknown" and (not _text_supported(reason, evidence, facts) or _banned_left(reason)):
+    if rating != "unknown":
+        # One bad sentence costs that sentence, not the whole rating.
+        reason = " ".join(
+            sentence
+            for sentence in re.split(r"(?<=[.!?])\s+", reason)
+            if _text_supported(sentence, evidence, facts)
+            and not _banned_left(sentence)
+            and not inferred_without_facts(sentence, facts)
+        )
+        if not reason:
+            return _unknown_check()
+    elif inferred_without_facts(reason, facts):
         return _unknown_check()
     if rating == "unknown":
         return {"rating": "unknown", "reason": reason or "Unknown.", "evidence": evidence}
@@ -2297,27 +2307,44 @@ async def generate_brief(
     check_model = ""
     unsupported: set[str] = set()
     if claims:
-        check_messages = [
-            {"role": "system", "content": fact_check_system()},
-            {"role": "user", "content": fact_check_user(claims, model_facts)},
-        ]
         try:
-            check_parsed, _ctext, check_model = await _complete_json(
-                env,
-                task="fact_check",
-                messages=check_messages,
-                max_tokens=_CHECK_TOKENS,
-                operation="fact_check",
-            )
-            rows = check_parsed.get("claims") if isinstance(check_parsed, dict) else None
-            if not isinstance(rows, list) or not rows:
-                raise ValueError("fact check returned no verdicts")
-            accepted = {
-                _s(row.get("id"))
-                for row in rows
-                if isinstance(row, dict) and _s(row.get("verdict")).lower() in {"ok", "opinion"}
-            }
-            unsupported = {claim["id"] for claim in claims} - accepted
+            pending = claims
+            # The checker sometimes stops early. Ask once more, only for what it skipped.
+            for _attempt in range(2):
+                parsed_check, _ctext, check_model = await _complete_json(
+                    env,
+                    task="fact_check",
+                    messages=[
+                        {"role": "system", "content": fact_check_system()},
+                        {
+                            "role": "user",
+                            "content": fact_check_user(
+                                pending, {**model_facts, **seller_facts(profile, icp)}
+                            ),
+                        },
+                    ],
+                    max_tokens=_CHECK_TOKENS,
+                    operation="fact_check",
+                )
+                rows = parsed_check.get("claims") if isinstance(parsed_check, dict) else None
+                verdicts = {
+                    _s(row.get("id")): _s(row.get("verdict")).lower()
+                    for row in (rows if isinstance(rows, list) else [])
+                    if isinstance(row, dict)
+                }
+                unsupported |= {
+                    claim["id"] for claim in pending if verdicts.get(claim["id"]) == "wrong"
+                }
+                pending = [
+                    claim
+                    for claim in pending
+                    if verdicts.get(claim["id"]) not in {"ok", "opinion", "wrong"}
+                ]
+                if not pending:
+                    break
+            if len(pending) * 2 > len(claims):
+                raise ValueError(f"fact check skipped {len(pending)} of {len(claims)} claims")
+            unsupported |= {claim["id"] for claim in pending}
         except ValueError as exc:
             # Rule-checked claims are still shown; an empty check model marks them as not double-checked.
             check_model = ""

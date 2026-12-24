@@ -7,6 +7,7 @@ Never put a contact email or phone number in a prompt.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from neocortex.llm.prompts import seller_framing
@@ -201,6 +202,11 @@ def _profile_block(profile: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+_REVIEW_MAX_RE = re.compile(
+    r"\b(?:under|below|less than|fewer than|up to|max(?:imum)?)\b.*\breviews?\b", re.IGNORECASE
+)
+
+
 def _icp_block(icp: dict[str, Any] | None) -> dict[str, Any]:
     if not icp:
         return {}
@@ -215,7 +221,35 @@ def _icp_block(icp: dict[str, Any] | None) -> dict[str, Any]:
         "pain_hypotheses",
         "qualification_questions",
     )
-    return {key: inner[key] for key in keep if inner.get(key)}
+    block = {key: inner[key] for key in keep if inner.get(key)}
+    # Older ICPs carry a review maximum. There is no upper limit any more.
+    if isinstance(block.get("company_size_signals"), list):
+        block["company_size_signals"] = [
+            item for item in block["company_size_signals"] if not _REVIEW_MAX_RE.search(str(item))
+        ]
+    return block
+
+
+def seller_facts(profile: dict[str, Any] | None, icp: dict[str, Any] | None) -> dict[str, Any]:
+    """What the seller wants and offers, so the checker can judge "one of my target cities"."""
+    target = {
+        key: value
+        for key, value in _icp_block(icp).items()
+        if key in ("target_industries", "geographies", "company_size_signals", "disqualifiers") and value
+    }
+    seller = _profile_block(profile)
+    rows = {
+        "seller.target": ("The seller's target customer", target),
+        "seller.offer": (
+            "What the seller offers",
+            {key: seller[key] for key in ("description", "services") if seller.get(key)},
+        ),
+    }
+    return {
+        fact_id: {"label": label, "value": json.dumps(value, ensure_ascii=False), "source": "seller"}
+        for fact_id, (label, value) in rows.items()
+        if value
+    }
 
 
 def brief_system(profile: dict[str, Any] | None) -> str:
