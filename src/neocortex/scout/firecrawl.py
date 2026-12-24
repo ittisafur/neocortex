@@ -9,6 +9,7 @@ https://docs.firecrawl.dev/api-reference/endpoint/scrape
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from html import unescape
@@ -217,7 +218,7 @@ def _to_page(url: str, data: dict[str, Any]) -> dict[str, Any]:
 async def _scrape(env: Any, api_key: str, url: str) -> dict[str, Any]:
     assert_safe_url(url)
     await spend(env, "firecrawl", 1)
-    res = await fetch(
+    res = await asyncio.wait_for(fetch(
         _SCRAPE_URL,
         method="POST",
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
@@ -235,7 +236,7 @@ async def _scrape(env: Any, api_key: str, url: str) -> dict[str, Any]:
                 "timeout": _TIMEOUT_MS,
             }
         ),
-    )
+    ), 60)
     if not (200 <= res.status < 300):
         raise ProviderRotateError(
             f"Firecrawl scrape HTTP {res.status}{await error_detail(res, api_key)}", res.status

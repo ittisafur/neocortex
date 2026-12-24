@@ -438,3 +438,27 @@ async def test_existing_task_workers_ai_payload_unchanged(usage_env):
     assert text == "from workers-ai"
     assert plan.provider == "workers-ai"
     assert set(seen["payload"]) == {"messages", "max_tokens"}
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_hangs_gives_the_next_one_its_turn(usage_env, monkeypatch):
+    import asyncio
+
+    import neocortex.llm.complete as complete
+
+    asked: list[str] = []
+
+    async def dispatch(_env, plan, *_args, **_kwargs):
+        asked.append(plan.model)
+        if len(asked) == 1:
+            await asyncio.sleep(30)
+        return "from backup", 0.0
+
+    usage_env.OPENROUTER_API_KEY = "test-key"
+    monkeypatch.setattr(complete, "_dispatch", dispatch)
+    monkeypatch.setattr(complete, "_REPLY_TIMEOUT_SECONDS", 0.05)
+    text, plan = await complete.chat_complete(
+        usage_env, task="lead_brief", messages=[{"role": "user", "content": "x"}]
+    )
+    assert text == "from backup"
+    assert asked == ["deepseek/deepseek-v4.1-flash", plan.model]

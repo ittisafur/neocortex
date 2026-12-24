@@ -16,6 +16,7 @@ never at module level — so cold-start stays cheap (see package `__init__`).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any
@@ -255,6 +256,17 @@ async def _run_workers_ai(
     return out
 
 
+_REPLY_TIMEOUT_SECONDS = 90.0
+
+
+async def _timed_dispatch(*args: Any, **kwargs: Any) -> tuple[str, float]:
+    """A model that hangs counts as failed, so the next one gets its turn."""
+    try:
+        return await asyncio.wait_for(_dispatch(*args, **kwargs), _REPLY_TIMEOUT_SECONDS)
+    except TimeoutError:
+        raise ValueError(f"no reply within {_REPLY_TIMEOUT_SECONDS:.0f}s") from None
+
+
 async def _dispatch(
     env: Any,
     plan: ProviderPlan,
@@ -306,7 +318,7 @@ async def _dispatch_with_schema_fallback(
     reasoning: Any,
 ) -> tuple[str, float]:
     try:
-        return await _dispatch(
+        return await _timed_dispatch(
             env,
             plan,
             messages,
@@ -325,7 +337,7 @@ async def _dispatch_with_schema_fallback(
             model=plan.model,
             error=error_text(exc),
         )
-        return await _dispatch(
+        return await _timed_dispatch(
             env,
             plan,
             messages,

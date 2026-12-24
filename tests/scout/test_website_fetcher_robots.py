@@ -134,3 +134,27 @@ def test_hostile_robots_is_read_quickly(filler):
     started = time.perf_counter()
     robots_allow("User-agent: *\n" + filler, "NeocortexScoutBot", "/contact")
     assert time.perf_counter() - started < 1
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_page_is_given_up_and_the_rest_is_not_tried(monkeypatch):
+    import asyncio
+    import time
+
+    import neocortex.scout.website_fetcher as fetcher
+
+    asked: list[str] = []
+
+    async def hangs(url, **_options):
+        asked.append(url)
+        if url.endswith("/robots.txt"):
+            raise ValueError("no robots")
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(fetcher, "fetch", hangs)
+    monkeypatch.setattr(fetcher, "PAGE_TIMEOUT_SECONDS", 0.05)
+    started = time.perf_counter()
+    result = await fetcher.fetch_website("https://slow.example/")
+    assert time.perf_counter() - started < 2
+    assert [page["error"] for page in result["pages"]] == ["Timed out"]
+    assert asked == ["https://slow.example/robots.txt", "https://slow.example/"]

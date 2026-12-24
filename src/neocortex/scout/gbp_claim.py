@@ -6,17 +6,8 @@ regex/string functions; `scrape_gbp_claim_status` needs real outbound HTTP
 and uses `workers.fetch` (this Pyodide Worker runtime can't use `httpx` or
 any socket-based client — see repo-wide constraint).
 
-KNOWN GAP vs. the TS source: `scrapeGbpClaimStatus` wraps its fetch in an
-`AbortController` + `setTimeout(12_000)` client-side timeout. Building the
-equivalent here would require `js.AbortController`/`js.setTimeout` directly
-(Pyodide's `pyfetch` does accept a `signal` kwarg per
-`.venv-workers/.../pyodide/http.py::pyfetch`), but `js` only exists inside
-an actual Pyodide/Workers runtime, not plain CPython — importing it at
-module level would break the `tests/scout/conftest.py` fake-`workers`-module
-test strategy used everywhere else in this repo for Workers-bound code
-(see `tests/knowledge/conftest.py`). No client-side request timeout is
-enforced here; flagged for verification against a real deploy (Cloudflare
-Workers' own platform-level request timeout still applies regardless).
+The fetch is limited to 12 seconds with `asyncio.wait_for`, in place of the
+TS source's `AbortController`.
 """
 
 from __future__ import annotations
@@ -126,7 +117,7 @@ async def scrape_gbp_claim_status(place_id: str, maps_uri: str = "", retries: in
 
     for attempt in range(retries + 1):
         try:
-            response = await fetch(
+            response = await asyncio.wait_for(fetch(
                 url,
                 method="GET",
                 redirect="follow",
@@ -138,7 +129,7 @@ async def scrape_gbp_claim_status(place_id: str, maps_uri: str = "", retries: in
                         "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
                     ),
                 },
-            )
+            ), 12)
 
             if response.status in (429, 503):
                 if attempt < retries:

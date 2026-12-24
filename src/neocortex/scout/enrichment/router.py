@@ -53,6 +53,7 @@ from neocortex.scout.free_tier import FREE_TIERS, REFUSED, void_rejected
 EnrichmentProgressFn = Callable[[dict[str, Any]], Awaitable[None] | None]
 
 _VERIFY_TIMEOUT_SEC = 15
+_FIND_TIMEOUT_SEC = 45
 _DECIDED = frozenset({"valid", "invalid", "catch_all"})
 _REUSE_SEC = 30 * 24 * 60 * 60
 
@@ -170,7 +171,9 @@ class EnrichmentRouter:
                 if p.get("full_name") and not normalize_email(p.get("email"))
             ]
             try:
-                people = await finder.find_people({**input, "known_people": known})
+                people = await asyncio.wait_for(
+                    finder.find_people({**input, "known_people": known}), _FIND_TIMEOUT_SEC
+                )
                 if _listed_company(finder.name, people, known):
                     self.succeeded.add(finder.name)
                 await self._record_usage(

@@ -6,6 +6,7 @@ first one that answers, so one search is one billed request.
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 from typing import Any
@@ -91,7 +92,7 @@ async def _request(
     """Book the credits, send the request and return its JSON object."""
     await spend(env, provider, credits)
     try:
-        res = await fetch(url, **options)
+        res = await asyncio.wait_for(fetch(url, **options), 20)
     except Exception as error:  # noqa: BLE001 - JS errors have no common base
         # Not the message: it can quote the URL, which holds SerpApi's key.
         raise ProviderRotateError(

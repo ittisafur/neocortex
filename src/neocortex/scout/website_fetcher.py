@@ -24,13 +24,14 @@ real deploy):
    simplification given research pages are small HTML documents in
    practice, but a real behavioral gap from the TS streaming-reader
    approach for pathological responses.
-2. Timeout (`TIMEOUT_MS` / `AbortController`): same gap as
-   `gbp_claim.scrape_gbp_claim_status` — see that module's docstring. No
-   client-side request timeout is enforced here.
+2. Timeout: `asyncio.wait_for` around each page (`PAGE_TIMEOUT_SECONDS`)
+   instead of `AbortController`. A site that hangs once is not asked for
+   its remaining pages.
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
 from urllib.parse import urljoin, urlsplit
 
@@ -40,7 +41,8 @@ from neocortex.obs import error_text
 from neocortex.scout.ssrf import assert_safe_url
 
 MAX_BYTES = 500_000
-TIMEOUT_MS = 12_000  # NOTE: not enforced — see module docstring, deviation 2.
+PAGE_TIMEOUT_SECONDS = 12.0
+TIMED_OUT = "Timed out"
 MAX_REDIRECTS = 3
 
 RESEARCH_PATHS = ["/", "/about", "/contact", "/services", "/book", "/booking", "/pricing"]
@@ -114,7 +116,7 @@ async def _fetch_with_redirects(start_url: str, *, allow_text: bool = False) -> 
 
     for _attempt in range(MAX_REDIRECTS + 1):
         try:
-            response = await _fetch_once(current)
+            response = await asyncio.wait_for(_fetch_once(current), PAGE_TIMEOUT_SECONDS)
             status = response.status
 
             if 300 <= status < 400:
@@ -152,7 +154,9 @@ async def _fetch_with_redirects(start_url: str, *, allow_text: bool = False) -> 
                     "error": f"Unsupported content-type: {content_type}",
                 }
 
-            html = await _read_limited(response) if 200 <= status < 300 else ""
+            html = ""
+            if 200 <= status < 300:
+                html = await asyncio.wait_for(_read_limited(response), PAGE_TIMEOUT_SECONDS)
             error = ""
             # 200 with PHP source or plain text is not a readable page.
             if html and not allow_text and not looks_like_html(html):
@@ -174,7 +178,7 @@ async def _fetch_with_redirects(start_url: str, *, allow_text: bool = False) -> 
                 "final_url": current,
                 "content_type": "",
                 "html": "",
-                "error": error_text(exc) or "Fetch failed",
+                "error": TIMED_OUT if isinstance(exc, TimeoutError) else error_text(exc) or "Fetch failed",
             }
 
     return {
@@ -213,7 +217,10 @@ async def fetch_website(website_url: str) -> dict:
         if path != "/" and not robots_allow(robots_txt, _BOT_NAME, path):
             continue
         pages.append(await _fetch_with_redirects(target))
+        if pages[-1]["error"] == TIMED_OUT:
+            break
 
+    timed_out = bool(pages) and pages[-1]["error"] == TIMED_OUT
     about = next((p for p in pages if p.get("path") == "/about"), None)
     about_ok = bool(
         about
@@ -221,7 +228,7 @@ async def fetch_website(website_url: str) -> dict:
         and (about.get("html") or "").strip()
         and not (about.get("error") or "")
     )
-    if not about_ok and robots_allow(robots_txt, _BOT_NAME, "/about-us"):
+    if not timed_out and not about_ok and robots_allow(robots_txt, _BOT_NAME, "/about-us"):
         pages.append(await _fetch_with_redirects(f"{origin}/about-us"))
 
     homepage = pages[0] if pages else None
