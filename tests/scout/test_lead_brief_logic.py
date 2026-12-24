@@ -1631,3 +1631,18 @@ def test_verdict_comes_from_the_checks(model_says, ratings, angles, skip_reason,
     verdict, score = _apply_verdict(model_says, _checks(**ratings), skip_reason, angles)
     assert verdict == expected
     assert {"strong": score >= 60, "possible": score <= 59, "skip": score <= 40}[expected]
+
+
+def test_need_is_restored_from_verified_angles_only_when_its_text_was_dropped():
+    from neocortex.scout.lead_brief import _restore_need, _unknown_check
+
+    angles = [{"hook": "I didn't see a way to book online.", "evidence": ["site.booking"]}] * 2
+    dropped = {"need": _unknown_check()}
+    _restore_need(dropped, angles)
+    assert dropped["need"] == {"rating": "mixed", "reason": angles[0]["hook"], "evidence": ["site.booking"]}
+    judged = {"need": {"rating": "unknown", "reason": "The site could not be read.", "evidence": ["site.read"]}}
+    _restore_need(judged, angles)
+    assert judged["need"]["rating"] == "unknown"
+    too_few = {"need": _unknown_check()}
+    _restore_need(too_few, angles[:1])
+    assert too_few["need"]["rating"] == "unknown"

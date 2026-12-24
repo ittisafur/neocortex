@@ -1114,7 +1114,7 @@ def _canonical(value: Any) -> Any:
 
 
 # Bump when the brief prompt or the facts the model sees change.
-BRIEF_PROMPT_VERSION = "3"
+BRIEF_PROMPT_VERSION = "4"
 
 _SELLER_HASH_KEYS = (
     "name",
@@ -1381,8 +1381,11 @@ def _claims(raw: Any, facts: dict[str, Fact]) -> list[dict[str, Any]]:
     return out
 
 
+_NOT_CITED = "Not enough cited facts."
+
+
 def _unknown_check() -> dict[str, Any]:
-    return {"rating": "unknown", "reason": "Not enough cited facts.", "evidence": []}
+    return {"rating": "unknown", "reason": _NOT_CITED, "evidence": []}
 
 
 def _check(raw: Any, facts: dict[str, Fact]) -> dict[str, Any]:
@@ -1679,6 +1682,18 @@ def _headline_or_fallback(
     if inferred_without_facts(text, facts):
         return headline_from_facts(verdict, facts, skip_reason)
     return text
+
+
+def _restore_need(qualification: dict[str, Any], angles: list[dict]) -> None:
+    """A dropped sentence is not a missing need: verified angles still prove one."""
+    need = qualification.get("need") or {}
+    if need.get("rating") == "unknown" and need.get("reason") == _NOT_CITED and len(angles) >= 2:
+        best = angles[0]
+        qualification["need"] = {
+            "rating": "mixed",
+            "reason": best["hook"],
+            "evidence": list(best["evidence"]),
+        }
 
 
 _CHECK_POINTS = {"good": 20, "mixed": 13, "unknown": 6, "poor": 0}
@@ -2316,6 +2331,7 @@ async def generate_brief(
     # Re-apply unread-site rule after drops.
     brief["analysis"] = _drop_unread_site_gaps(brief["analysis"], facts)
     angles = _sanitize_angles(brief.get("angles"), facts, "possible", suggested)
+    _restore_need(brief["qualification"], angles)
     verdict, score = _apply_verdict(
         brief["verdict"], brief["qualification"], skip_reason, len(angles)
     )
@@ -2390,6 +2406,7 @@ def clean_model_brief(
     skip_reason = _skip_reason(icp, facts, business)
     verdict_in = _s(payload.get("verdict")).lower()
     angles = _sanitize_angles(payload.get("angles"), facts, "possible", suggested)
+    _restore_need(qualification, angles)
     verdict, score = _apply_verdict(verdict_in, qualification, skip_reason, len(angles))
     if verdict == "skip":
         angles = []
