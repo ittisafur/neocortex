@@ -664,9 +664,25 @@ class AgentSourceTests(unittest.TestCase):
         ]
         self.assertIn("Lead speaking", user_state_block)
         self.assertNotIn("asyncio.create_task(_interrupt_speech())", user_state_block)
-        self.assertNotIn("_mute_lead(session, False)", source)
+        self.assertNotIn("_set_lead_audio_enabled(session, False)", source)
         self.assertIn("set_audio_enabled", source)
-        self.assertIn("_mute_lead", source)
+        self.assertIn("_set_lead_audio_enabled", source)
+        self.assertNotIn("_mute_lead", source)
+        self.assertIn("First audio after answer", source)
+        self.assertIn("Reply audio after lead speech", source)
+        self.assertIn("Model error", source)
+        self.assertIn("lead_audio=", source)
+        self.assertIn("NUDGE_SECONDS", source)
+        self.assertIn("HOLD_SILENCE_SECONDS", source)
+        self.assertIn("HOLD_MAX_SECONDS", source)
+        self.assertIn("VOICEMAIL_WINDOW_SECONDS", source)
+        self.assertIn("class CallWatch", source)
+        self.assertIn("NO_REPLY_HANGUP_SECONDS", source)
+        self.assertNotIn("REPLY_DEADLINE_SECONDS", source)
+        self.assertIn('sess.on("error"', source)
+        self.assertIn('sess.on("close"', source)
+        self.assertIn("tool_execution_updated", source)
+        self.assertIn("stale_session_ids", source)
         self.assertIn("_attach_recorder", source)
         self.assertIn("inference.TTS", source)
         self.assertNotIn("_nudge_if_quiet", source)
@@ -817,6 +833,11 @@ class RecorderTests(unittest.TestCase):
         self.assertTrue(rec.jake_voiced())
         rec._pcm["jake"] = bytearray(b"\x00\x00" * 8000)
         self.assertFalse(rec.jake_voiced())
+        rec._pcm["sip_1"] = loud
+        rec._rate["sip_1"] = 16000
+        self.assertTrue(rec.lead_voiced())
+        rec._pcm["sip_1"] = bytearray(b"\x00\x00" * 8000)
+        self.assertFalse(rec.lead_voiced())
         rec._segments = [("lead", "Hello?"), ("lead", "Hello?"), ("lead", "Hallelujah")]
         merged = rec.merged_transcript("Jake: Hi\nLead: Hello?")
         self.assertIn("Jake: Hi", merged)
@@ -881,7 +902,13 @@ class VadFloorTests(unittest.TestCase):
 
 
 class SessionRestartTests(unittest.IsolatedAsyncioTestCase):
-    """Reproduces "cannot start agent: an activity is already running" on 1.6.10."""
+    """After a failed start, the same agent must be able to start again.
+
+    livekit-agents 1.6.10 and 1.9.1 left agent._activity set when start()
+    raised, and aclose() returned immediately because _started was still
+    False. 1.9.7 clears that stale activity itself. Either way we still
+    call _release_session, and a replacement session must start.
+    """
 
     def setUp(self):
         self.mod = _import_agent_module()
@@ -896,21 +923,32 @@ class SessionRestartTests(unittest.IsolatedAsyncioTestCase):
         bad = AgentSession(vad=silero.VAD.load(min_silence_duration=0.2))
         with self.assertRaisesRegex(ValueError, "too low for the TurnDetector"):
             await bad.start(agent=agent)
-        # The bug: start() failed after AgentActivity.start set agent._activity.
         self.assertFalse(bad._started)
-        self.assertIsNotNone(agent._activity)
         return agent, bad
 
-    async def test_plain_aclose_leaves_stale_activity(self):
+    async def test_plain_aclose_on_failed_start(self):
         from livekit.agents import AgentSession
         from livekit.plugins import silero
 
         agent, bad = await self._failed_start()
-        await bad.aclose()  # no-op: the session never reached _started
-        self.assertIsNotNone(agent._activity)
+        stale_before = agent._activity is not None
+        await bad.aclose()  # no-op when the session never reached _started
         good = AgentSession(vad=silero.VAD.load(min_silence_duration=self.mod.MIN_VAD_SILENCE_S))
-        with self.assertRaisesRegex(RuntimeError, "an activity is already running"):
-            await good.start(agent=agent)
+        if stale_before and agent._activity is not None:
+            # Installed SDK still leaks the activity (1.6.10 / 1.9.1).
+            with self.assertRaisesRegex(RuntimeError, "an activity is already running"):
+                await good.start(agent=agent)
+            await self.mod._release_session(bad, agent)
+            good = AgentSession(vad=silero.VAD.load(min_silence_duration=self.mod.MIN_VAD_SILENCE_S))
+        else:
+            # 1.9.7 clears the stale activity; aclose is enough for restart.
+            self.assertIsNone(agent._activity)
+        try:
+            if not good._started:
+                await asyncio.wait_for(good.start(agent=agent), timeout=20)
+            self.assertTrue(good._started)
+        finally:
+            await self.mod._release_session(good, agent)
 
     async def test_release_session_allows_restart_with_same_agent(self):
         from livekit.agents import AgentSession
@@ -919,7 +957,7 @@ class SessionRestartTests(unittest.IsolatedAsyncioTestCase):
         agent, bad = await self._failed_start()
         await self.mod._release_session(bad, agent)
         self.assertIsNone(agent._activity)
-        self.assertIsNone(bad._activity)
+        self.assertIsNone(getattr(bad, "_activity", None))
         good = AgentSession(vad=silero.VAD.load(min_silence_duration=self.mod.MIN_VAD_SILENCE_S))
         try:
             await asyncio.wait_for(good.start(agent=agent), timeout=20)
@@ -964,10 +1002,46 @@ class CallControlHelperTests(unittest.TestCase):
     def test_dead_air_outcome(self):
         self.assertEqual(self.mod._dead_air_outcome(False), "no_answer")
         self.assertEqual(self.mod._dead_air_outcome(True), "abandoned")
+        self.assertEqual(self.mod._silence_outcome(False, False), "no_answer")
+        self.assertEqual(self.mod._silence_outcome(True, False), "failed")
+        self.assertEqual(self.mod._silence_outcome(True, True), "abandoned")
+
+    def test_hold_and_voicemail_markers(self):
+        self.assertTrue(self.mod._looks_like_hold("Hold on a second"))
+        self.assertTrue(self.mod._looks_like_hold("please wait"))
+        self.assertFalse(self.mod._looks_like_hold("Tuesday works"))
+        self.assertTrue(self.mod._looks_like_voicemail("Please leave a message after the tone"))
+        self.assertFalse(self.mod._looks_like_voicemail("I can talk now"))
+        self.assertFalse(self.mod._looks_like_voicemail("I'm not available Tuesday, what about Wednesday?"))
+        for line in ("I can't wait a week, tomorrow is better", "Give me a quote for Tuesday", "Call me in a minute", "wait and see"):
+            self.assertFalse(self.mod._looks_like_hold(line), line)
+        for line in ("Give me a second", "just a moment", "Wait a minute", "Can you hold?", "Hang on"):
+            self.assertTrue(self.mod._looks_like_hold(line), line)
+        for line in (
+            "Sorry, I can't take your call right now, can you call tomorrow?",
+            "He's out. Would you like to leave a message?",
+            "Can I take your name and leave a message for him",
+        ):
+            self.assertFalse(self.mod._looks_like_voicemail(line), line)
+        for line in ("We can't take your call. Please leave your name and number.", "You've reached the voicemail of Sam", "Record at the beep, after the beep"):
+            self.assertTrue(self.mod._looks_like_voicemail(line), line)
+        for line in ("Uh-huh", "mm-hmm, okay", "Yeah, thank you"):
+            self.assertTrue(self.mod._looks_like_backchannel(line), line)
+        for line in ("OK I'm back", "Tuesday works", ""):
+            self.assertFalse(self.mod._looks_like_backchannel(line), line)
 
     def test_timing_budgets(self):
         self.assertLessEqual(self.mod.OPENER_DEADLINE_SECONDS, 8.0)
         self.assertEqual(self.mod.DEAD_AIR_SECONDS, 30.0)
+        self.assertEqual(self.mod.HOLD_SILENCE_SECONDS, 60.0)
+        self.assertEqual(self.mod.HOLD_PROMPT_EVERY_SECONDS, 90.0)
+        self.assertEqual(self.mod.HOLD_MAX_SECONDS, 300.0)
+        self.assertEqual(self.mod.VOICEMAIL_WINDOW_SECONDS, 60.0)
+        self.assertEqual(self.mod.NUDGE_SECONDS, 12.0)
+        self.assertEqual(self.mod.NO_REPLY_HANGUP_SECONDS, 45.0)
+        self.assertEqual(self.mod.NO_REPLY_FALLBACK_WAIT_SECONDS, 10.0)
+        self.assertEqual(self.mod.LEAD_TURNS_BEFORE_NO_REPLY_HANGUP, 3)
+        self.assertLess(self.mod.NUDGE_SECONDS, self.mod.DEAD_AIR_SECONDS)
         self.assertLessEqual(self.mod.SOLO_POLL_SECONDS, 0.5)
         self.assertLessEqual(self.mod.HANGUP_API_TIMEOUT_SECONDS, 3.0)
 
@@ -1089,17 +1163,31 @@ class _FakeEmitter:
 class _FakeSession(_FakeEmitter):
     """Just enough AgentSession for entrypoint(): start/say/state events."""
 
-    def __init__(self, *, start_error=None, speaks=True):
+    def __init__(
+        self,
+        *,
+        start_error=None,
+        speaks=True,
+        aclose_sleep=0.0,
+        close_delay=0.0,
+        close_on_cancel=False,
+    ):
         super().__init__()
         from types import SimpleNamespace
 
         self.start_error = start_error
         self.speaks = speaks
+        self.aclose_sleep = aclose_sleep
+        self.close_delay = close_delay
+        self.close_on_cancel = close_on_cancel
         self._started = False
         self._activity = None
         self.input = SimpleNamespace(audio=None)
         self.output = SimpleNamespace(audio=None)
         self.closed = False
+        self.nudges: list[dict] = []
+        self.said: list[str] = []
+        self._close_emitted = False
 
     async def start(self, **_kw):
         if self.start_error is not None:
@@ -1109,6 +1197,7 @@ class _FakeSession(_FakeEmitter):
     def say(self, text, allow_interruptions=True):
         from types import SimpleNamespace
 
+        self.said.append(str(text))
         sess = self
 
         async def _play():
@@ -1124,12 +1213,75 @@ class _FakeSession(_FakeEmitter):
 
         return SimpleNamespace(wait_for_playout=wait_for_playout, exception=lambda: None)
 
-    async def aclose(self):
+    def generate_reply(self, **kwargs):
+        from types import SimpleNamespace
+
+        # Nudge asks for a reply; tests fire Jake speaking when they want audio.
+        self.nudges.append(kwargs)
+        return SimpleNamespace(wait_for_playout=AsyncMock(), exception=lambda: None)
+
+    def _emit_close(self):
+        from types import SimpleNamespace
+
+        if self._close_emitted:
+            return
+        self._close_emitted = True
         self.closed = True
         self._started = False
+        self.fire("close", SimpleNamespace(reason=SimpleNamespace(value="user_initiated")))
+
+    async def aclose(self):
+        try:
+            if self.aclose_sleep:
+                await asyncio.sleep(self.aclose_sleep)
+            self.closed = True
+            self._started = False
+            if self.close_delay:
+                # Reviewer case: aclose() returns, then close arrives later.
+                async def _later():
+                    await asyncio.sleep(self.close_delay)
+                    self._emit_close()
+
+                asyncio.create_task(_later())
+                return
+            self._emit_close()
+        except asyncio.CancelledError:
+            if self.close_on_cancel:
+                delay = self.close_delay or 0.05
+
+                async def _later():
+                    await asyncio.sleep(delay)
+                    self._emit_close()
+
+                asyncio.create_task(_later())
+            raise
 
     def shutdown(self, drain=True):
         self.closed = True
+
+
+class _FakeClock:
+    """Manual clock for watchdog tests. sleep() waits until advance()."""
+
+    def __init__(self, start: float = 1000.0):
+        self.t = start
+        self._event: asyncio.Event | None = None
+
+    def now(self) -> float:
+        return self.t
+
+    async def sleep(self, seconds: float) -> None:
+        if self._event is None:
+            self._event = asyncio.Event()
+        target = self.t + float(seconds)
+        while self.t + 1e-12 < target:
+            self._event.clear()
+            await self._event.wait()
+
+    def advance(self, dt: float) -> None:
+        self.t += float(dt)
+        if self._event is not None:
+            self._event.set()
 
 
 class EntrypointFlowTests(unittest.IsolatedAsyncioTestCase):
@@ -1184,10 +1336,12 @@ class EntrypointFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         return ctx, lead, events
 
-    async def _run(self, sessions, driver, **consts):
+    async def _run(self, sessions, driver, clock=None, **consts):
         ctx, lead, events = self._ctx()
         logged: list[tuple[str, str]] = []
         made = iter(sessions)
+        self.agent_logs: list[str] = []
+        self.clock = clock
 
         async def fake_log_call(phone, lead_name, outcome, reason, *a, **k):
             events.append((asyncio.get_running_loop().time(), f"log:{outcome}"))
@@ -1196,23 +1350,30 @@ class EntrypointFlowTests(unittest.IsolatedAsyncioTestCase):
         async def quiet(*_a, **_k):
             return None
 
+        async def capture_log(level, msg, detail=""):
+            self.agent_logs.append(str(msg))
+
         import tools as tools_mod
 
         patches = [
             patch.dict(os.environ, {"OUTBOUND_TRUNK_ID": "ST_test"}),
             patch.object(self.mod, "_make_session", side_effect=lambda *_a: next(made)),
             patch.object(self.mod, "log_error", new=quiet),
+            patch.object(self.mod, "_log", new=capture_log),
             patch.object(tools_mod, "log_call", new=fake_log_call),
             patch.object(self.mod.CallRecorder, "attach_session", new=quiet),
             patch.object(self.mod.CallRecorder, "flush_and_upload", new=AsyncMock(return_value=0)),
         ]
         patches += [patch.object(self.mod, k, v) for k, v in consts.items()]
+        if clock is not None:
+            patches.append(patch.object(self.mod, "_monotonic", clock.now))
+            patches.append(patch.object(self.mod, "_sleep", clock.sleep))
         for p in patches:
             p.start()
         try:
             entry = asyncio.create_task(self.mod.entrypoint(ctx))
             await driver(ctx, lead, events, entry)
-            await asyncio.wait_for(entry, timeout=15)
+            await asyncio.wait_for(entry, timeout=20)
         finally:
             for p in reversed(patches):
                 p.stop()
@@ -1227,6 +1388,35 @@ class EntrypointFlowTests(unittest.IsolatedAsyncioTestCase):
                 raise AssertionError(f"{what} never happened: {events}")
             await asyncio.sleep(0.02)
         return next(t for t, w in events if w == what)
+
+    async def _after_opener(self, events) -> None:
+        await self._until(events, "answered")
+        await asyncio.sleep(0.6)
+
+    async def _lead_leaves(self, ctx, lead, events) -> None:
+        ctx.room.remote_participants.pop(self.LEAD, None)
+        ctx.room.fire("participant_disconnected", lead)
+        await self._until(events, "delete_room", timeout=3)
+
+    async def _advance(self, clock, seconds: float, step: float = 0.25) -> None:
+        left = float(seconds)
+        while left > 1e-9:
+            chunk = min(step, left)
+            clock.advance(chunk)
+            left -= chunk
+            await asyncio.sleep(0.01)
+
+    async def _advance_until(self, clock, events, what: str, limit: float, step: float = 0.25) -> None:
+        spent = 0.0
+        while spent < limit and not any(w == what for _, w in events):
+            clock.advance(step)
+            spent += step
+            await asyncio.sleep(0.01)
+        if not any(w == what for _, w in events):
+            try:
+                await self._until(events, what, timeout=3)
+            except AssertionError:
+                raise AssertionError(f"{what} never happened after {limit}s: {events}")
 
     async def test_agent_that_cannot_speak_retries_once_then_hangs_up_failed(self):
         bad = [_FakeSession(start_error=ValueError("vad too low")), _FakeSession(start_error=ValueError("vad too low"))]
@@ -1283,6 +1473,618 @@ class EntrypointFlowTests(unittest.IsolatedAsyncioTestCase):
         _ctx, _events, logged = await self._run([_FakeSession()], driver, DEAD_AIR_SECONDS=1.5)
         self.assertEqual(logged[0][0], "no_answer")
         self.assertIn("dead line", logged[0][1])
+
+    async def test_thinking_is_not_speech_for_dead_air(self):
+        from types import SimpleNamespace
+
+        sess = _FakeSession()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            sess.fire(
+                "agent_state_changed",
+                SimpleNamespace(old_state="listening", new_state="thinking", created_at=None),
+            )
+            await self._until(events, "delete_room", timeout=6)
+
+        _ctx, _events, logged = await self._run([sess], driver, DEAD_AIR_SECONDS=1.0, THINKING_MAX_SECONDS=1.5)
+        self.assertEqual(logged[0][0], "no_answer")
+        self.assertIn("dead line", logged[0][1])
+
+    @staticmethod
+    def _lead_turn(sess, *, end="listening", text=None):
+        from types import SimpleNamespace
+
+        sess.fire(
+            "user_state_changed",
+            SimpleNamespace(old_state="listening", new_state="speaking", created_at=None),
+        )
+        if text is not None:
+            sess.fire(
+                "user_input_transcribed",
+                SimpleNamespace(transcript=text, is_final=True),
+            )
+        sess.fire(
+            "user_state_changed",
+            SimpleNamespace(old_state="speaking", new_state=end, created_at=None),
+        )
+
+    @staticmethod
+    def _jake_speaks(sess):
+        from types import SimpleNamespace
+
+        sess.fire(
+            "agent_state_changed",
+            SimpleNamespace(old_state="listening", new_state="speaking", created_at=None),
+        )
+        sess.fire(
+            "agent_state_changed",
+            SimpleNamespace(old_state="speaking", new_state="listening", created_at=None),
+        )
+
+    async def test_no_reply_after_lead_speech_hangs_up(self):
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            self._lead_turn(sess, text="Are you still there?")
+            await self._advance_until(clock, events, "delete_room", 40)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logged[0][0], "failed")
+        self.assertIn("dead line", logged[0][1])
+        self.assertTrue(sess.nudges)
+
+    async def test_lead_hello_loop_does_not_keep_jake_silent(self):
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            # Keep talking so 30s dead air cannot fire; the 45s rule should.
+            for _ in range(8):
+                self._lead_turn(sess, text="Hello?")
+                await self._advance(clock, 6)
+            await self._advance_until(clock, events, "delete_room", 30)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logged[0][0], "failed")
+        self.assertIn("no reply audio", logged[0][1])
+        self.assertTrue(sess.nudges)
+        self.assertIn(self.mod.FALLBACK_REPLY_LINE, sess.said)
+
+    async def test_no_reply_rule_waits_while_lead_is_speaking(self):
+        from types import SimpleNamespace
+
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            self._lead_turn(sess, text="Hello?")
+            self._lead_turn(sess, text="Hello?")
+            sess.fire(
+                "user_state_changed",
+                SimpleNamespace(old_state="listening", new_state="speaking", created_at=None),
+            )
+            sess.fire(
+                "user_input_transcribed",
+                SimpleNamespace(transcript="Hello?", is_final=True),
+            )
+            await self._advance(clock, 50)
+            self.assertFalse(any(w == "delete_room" for _, w in events), events)
+            sess.fire(
+                "user_state_changed",
+                SimpleNamespace(old_state="speaking", new_state="listening", created_at=None),
+            )
+            await self._advance_until(clock, events, "delete_room", 70)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(logged[0][0], "failed")
+        self.assertIn("no reply audio", logged[0][1])
+
+    async def test_jake_reply_clears_reply_deadline(self):
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            self._lead_turn(sess, text="Tuesday works")
+            self._jake_speaks(sess)
+            await self._advance(clock, 20)
+            self.assertFalse(any(w == "delete_room" for _, w in events), events)
+            await self._lead_leaves(ctx, lead, events)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(logged[0][0], "disconnected")
+        self.assertEqual(len(logged), 1)
+
+    async def test_hold_does_not_nudge_or_hang_up_early(self):
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            self._lead_turn(sess, text="Hold on a second")
+            await self._advance(clock, 70)
+            self.assertFalse(any(w == "delete_room" for _, w in events), events)
+            self.assertFalse(sess.nudges)
+            self.assertIn(self.mod.HOLD_STILL_HERE_LINE, sess.said)
+            await self._advance_until(clock, events, "delete_room", 250)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logged[0][0], "callback_requested")
+        self.assertIn("hold", logged[0][1])
+        self.assertIn(self.mod.HOLD_GOODBYE_LINE, sess.said)
+        self.assertFalse(sess.nudges)
+        self.assertFalse(any("Hold on" in line for line in self.agent_logs))
+
+    async def test_hold_survives_background_speech_without_new_words(self):
+        from types import SimpleNamespace
+
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            self._lead_turn(sess, text="Hold on a second")
+            sess.fire(
+                "user_state_changed",
+                SimpleNamespace(old_state="listening", new_state="speaking", created_at=None),
+            )
+            sess.fire(
+                "user_state_changed",
+                SimpleNamespace(old_state="speaking", new_state="listening", created_at=None),
+            )
+            await self._advance(clock, 70)
+            self.assertFalse(any(w == "delete_room" for _, w in events), events)
+            self.assertFalse(sess.nudges)
+            await self._lead_leaves(ctx, lead, events)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logged[0][0], "disconnected")
+
+    async def test_uh_huh_does_not_end_a_hold(self):
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            self._lead_turn(sess, text="Hold on a second")
+            await self._advance(clock, 65)
+            self._lead_turn(sess, text="Uh-huh")
+            await self._advance(clock, 50)
+            self.assertFalse(any(w == "delete_room" for _, w in events), events)
+            self.assertFalse(sess.nudges)
+            await self._lead_leaves(ctx, lead, events)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(logged[0][0], "disconnected")
+
+    async def test_long_noisy_hold_does_not_count_as_no_reply(self):
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            self._lead_turn(sess, text="Hold on a second")
+            self._lead_turn(sess, text="")
+            self._lead_turn(sess, text="")
+            await self._advance(clock, 50)
+            self._lead_turn(sess, text="OK I'm back")
+            await self._advance(clock, 20)
+            self.assertFalse(any(w == "delete_room" for _, w in events), events)
+            self.assertTrue(sess.nudges)
+            await self._lead_leaves(ctx, lead, events)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        # The lead came back, got no answer and left: that is a failed call, not a hang-up by us.
+        self.assertEqual(logged[0][0], "failed")
+        self.assertNotIn("no reply audio", logged[0][1])
+
+    async def test_slow_thinking_reply_is_not_hung_up_at_thirty_seconds(self):
+        from types import SimpleNamespace
+
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            self._lead_turn(sess, text="Tuesday works")
+            sess.fire("agent_state_changed", SimpleNamespace(old_state="listening", new_state="thinking", created_at=None))
+            await self._advance(clock, 45)
+            self.assertFalse(any(w == "delete_room" for _, w in events), events)
+            await self._advance_until(clock, events, "delete_room", 40)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(logged[0][0], "failed")
+
+    async def test_tool_that_never_ends_does_not_keep_a_dead_line_open(self):
+        from types import SimpleNamespace
+
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            self._lead_turn(sess, text="Tuesday works")
+            sess.fire("tool_execution_updated", SimpleNamespace(update=SimpleNamespace(type="tool_call_started")))
+            await self._advance(clock, 20)
+            self.assertFalse(any(w == "delete_room" for _, w in events), events)
+            await self._advance_until(clock, events, "delete_room", 60)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(len(logged), 1)
+
+    async def test_hold_ends_on_a_real_lead_turn(self):
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            self._lead_turn(sess, text="Hold on a second")
+            self._lead_turn(sess, text="Tuesday works")
+            self._jake_speaks(sess)
+            await self._advance(clock, 20)
+            await self._lead_leaves(ctx, lead, events)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(logged[0][0], "disconnected")
+
+    async def test_hold_cancel_after_late_transcript_still_nudges(self):
+        from types import SimpleNamespace
+
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            self._lead_turn(sess, text="Hold on a second")
+            sess.fire(
+                "user_state_changed",
+                SimpleNamespace(old_state="listening", new_state="speaking", created_at=None),
+            )
+            sess.fire(
+                "user_state_changed",
+                SimpleNamespace(old_state="speaking", new_state="listening", created_at=None),
+            )
+            sess.fire(
+                "user_input_transcribed",
+                SimpleNamespace(transcript="Tuesday works", is_final=True),
+            )
+            await self._advance(clock, 13)
+            self.assertTrue(sess.nudges)
+            self._jake_speaks(sess)
+            await self._lead_leaves(ctx, lead, events)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(logged[0][0], "disconnected")
+
+    async def test_slow_reply_is_not_hung_up(self):
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            self._lead_turn(sess, text="What times do you have?")
+            await self._advance(clock, 15)
+            self.assertFalse(any(w == "delete_room" for _, w in events), events)
+            self._jake_speaks(sess)
+            await self._advance(clock, 5)
+            await self._lead_leaves(ctx, lead, events)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logged[0][0], "disconnected")
+
+    async def test_tool_turn_pauses_nudge_and_dead_air(self):
+        from types import SimpleNamespace
+
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            self._lead_turn(sess, text="Can you check Tuesday?")
+            sess.fire(
+                "tool_execution_updated",
+                SimpleNamespace(update=SimpleNamespace(type="tool_call_started")),
+            )
+            sess.fire(
+                "agent_state_changed",
+                SimpleNamespace(old_state="listening", new_state="thinking", created_at=None),
+            )
+            await self._advance(clock, 40)
+            self.assertFalse(any(w == "delete_room" for _, w in events), events)
+            self.assertFalse(sess.nudges)
+            sess.fire(
+                "tool_execution_updated",
+                SimpleNamespace(update=SimpleNamespace(type="tool_call_ended")),
+            )
+            self._jake_speaks(sess)
+            await self._lead_leaves(ctx, lead, events)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logged[0][0], "disconnected")
+
+    async def test_no_reply_rule_waits_while_tool_runs(self):
+        from types import SimpleNamespace
+
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            for _ in range(3):
+                self._lead_turn(sess, text="Hello?")
+            sess.fire(
+                "tool_execution_updated",
+                SimpleNamespace(update=SimpleNamespace(type="tool_call_started")),
+            )
+            sess.fire(
+                "agent_state_changed",
+                SimpleNamespace(old_state="listening", new_state="thinking", created_at=None),
+            )
+            await self._advance(clock, 50)
+            self.assertFalse(any(w == "delete_room" for _, w in events), events)
+            sess.fire(
+                "tool_execution_updated",
+                SimpleNamespace(update=SimpleNamespace(type="tool_call_ended")),
+            )
+            await self._advance_until(clock, events, "delete_room", 70)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(logged[0][0], "failed")
+        self.assertIn("no reply audio", logged[0][1])
+
+    async def test_voicemail_greeting_is_not_nudged(self):
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            self._lead_turn(sess, text="Please leave a message after the tone")
+            await self._advance(clock, 35)
+            self.assertFalse(any("Nudging Jake" in line for line in self.agent_logs))
+            await self._advance_until(clock, events, "delete_room", 40)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logged[0][0], "voicemail")
+        self.assertTrue(
+            self.mod.VOICEMAIL_LINE in sess.said
+            or any("voicemail" in str(n.get("instructions", "")).lower() for n in sess.nudges)
+        )
+
+    async def test_voicemail_greeting_still_speaking_past_dead_air(self):
+        from types import SimpleNamespace
+
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            sess.fire(
+                "user_state_changed",
+                SimpleNamespace(old_state="listening", new_state="speaking", created_at=None),
+            )
+            sess.fire(
+                "user_input_transcribed",
+                SimpleNamespace(transcript="Please leave a message after the tone", is_final=True),
+            )
+            await self._advance(clock, 40)
+            self.assertFalse(any(w == "delete_room" for _, w in events), events)
+            sess.fire(
+                "user_state_changed",
+                SimpleNamespace(old_state="speaking", new_state="listening", created_at=None),
+            )
+            await self._advance_until(clock, events, "delete_room", 70)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logged[0][0], "voicemail")
+        self.assertTrue(
+            self.mod.VOICEMAIL_LINE in sess.said
+            or any("voicemail" in str(n.get("instructions", "")).lower() for n in sess.nudges)
+        )
+
+    async def test_not_available_tuesday_is_not_voicemail(self):
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            self._lead_turn(sess, text="I'm not available Tuesday, what about Wednesday?")
+            await self._advance(clock, 13)
+            self.assertTrue(sess.nudges)
+            self._jake_speaks(sess)
+            await self._lead_leaves(ctx, lead, events)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(logged[0][0], "disconnected")
+
+    async def test_no_transcript_keeps_call_alive_on_speech_events(self):
+        from types import SimpleNamespace
+
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            sess.fire(
+                "user_state_changed",
+                SimpleNamespace(old_state="listening", new_state="speaking", created_at=None),
+            )
+            await self._advance(clock, 40)
+            self.assertFalse(any(w == "delete_room" for _, w in events), events)
+            sess.fire(
+                "user_state_changed",
+                SimpleNamespace(old_state="speaking", new_state="listening", created_at=None),
+            )
+            await self._advance_until(clock, events, "delete_room", 40)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(logged[0][0], "failed")
+
+    async def test_lead_away_after_speech_still_arms_reply_watch(self):
+        sess = _FakeSession()
+        clock = _FakeClock()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            self._lead_turn(sess, end="away", text="Hello?")
+            await self._advance_until(clock, events, "delete_room", 40)
+
+        _ctx, _events, logged = await self._run([sess], driver, clock=clock)
+        self.assertEqual(logged[0][0], "failed")
+        self.assertTrue(sess.nudges)
+
+    async def test_late_close_after_restart_does_not_hang_up(self):
+        first = _FakeSession(speaks=False, close_delay=0.35)
+        second = _FakeSession(speaks=True)
+
+        async def driver(ctx, lead, events, entry):
+            await self._until(events, "answered")
+            await asyncio.sleep(1.3)
+            self.assertFalse(any(w == "delete_room" for _, w in events), events)
+            self.assertFalse(any("session closed" in line for line in self.agent_logs))
+            await self._lead_leaves(ctx, lead, events)
+
+        _ctx, _events, logged = await self._run(
+            [first, second], driver, OPENER_DEADLINE_SECONDS=0.4
+        )
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logged[0][0], "disconnected")
+        self.assertNotIn("session closed", logged[0][1])
+
+    async def test_late_close_after_release_timeout_does_not_hang_up(self):
+        first = _FakeSession(
+            speaks=False, aclose_sleep=0.6, close_delay=0.1, close_on_cancel=True
+        )
+        second = _FakeSession(speaks=True)
+
+        async def driver(ctx, lead, events, entry):
+            await self._until(events, "answered")
+            await asyncio.sleep(1.6)
+            self.assertFalse(any(w == "delete_room" for _, w in events), events)
+            await self._lead_leaves(ctx, lead, events)
+
+        _ctx, _events, logged = await self._run(
+            [first, second],
+            driver,
+            OPENER_DEADLINE_SECONDS=0.4,
+            SESSION_RELEASE_TIMEOUT=0.2,
+        )
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logged[0][0], "disconnected")
+        self.assertNotIn("session closed", logged[0][1])
+
+    async def test_old_session_error_and_speech_are_ignored_after_restart(self):
+        from types import SimpleNamespace
+
+        first = _FakeSession(speaks=False, close_delay=0.2)
+        second = _FakeSession(speaks=True)
+
+        async def driver(ctx, lead, events, entry):
+            await self._until(events, "answered")
+            await asyncio.sleep(1.2)
+            first.fire(
+                "error",
+                SimpleNamespace(error=SimpleNamespace(type="llm_error", recoverable=True)),
+            )
+            first.fire(
+                "agent_state_changed",
+                SimpleNamespace(old_state="listening", new_state="speaking", created_at=None),
+            )
+            first.fire(
+                "user_state_changed",
+                SimpleNamespace(old_state="listening", new_state="speaking", created_at=None),
+            )
+            await asyncio.sleep(0.2)
+            self.assertFalse(any(w == "delete_room" for _, w in events), events)
+            await self._lead_leaves(ctx, lead, events)
+
+        await self._run([first, second], driver, OPENER_DEADLINE_SECONDS=0.4)
+        self.assertFalse(any(line.startswith("Model error llm_error") for line in self.agent_logs))
+        diag = next(line for line in self.agent_logs if line.startswith("Call diagnostics "))
+        self.assertIn("model_errors=0", diag)
+
+    async def test_session_close_after_answer_hangs_up(self):
+        from types import SimpleNamespace
+
+        sess = _FakeSession()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            sess.fire("close", SimpleNamespace(reason=SimpleNamespace(value="error")))
+            await self._until(events, "delete_room", timeout=3)
+
+        _ctx, _events, logged = await self._run([sess], driver)
+        self.assertEqual(logged[0], ("failed", "session closed"))
+
+    async def test_opener_retry_survives_old_session_close(self):
+        mute = [_FakeSession(speaks=False), _FakeSession(speaks=True)]
+
+        async def driver(ctx, lead, events, entry):
+            await self._until(events, "answered")
+            await asyncio.sleep(1.2)
+            await self._lead_leaves(ctx, lead, events)
+
+        _ctx, _events, logged = await self._run(mute, driver, OPENER_DEADLINE_SECONDS=0.4)
+        self.assertEqual(logged[0][0], "disconnected")
+        self.assertNotIn("session closed", logged[0][1])
+
+    async def test_diagnostics_log_latency_and_lead_audio_without_pii(self):
+        from types import SimpleNamespace
+
+        sess = _FakeSession()
+
+        async def driver(ctx, lead, events, entry):
+            await self._after_opener(events)
+            sess.fire(
+                "user_state_changed",
+                SimpleNamespace(old_state="listening", new_state="speaking", created_at=None),
+            )
+            sess.fire(
+                "user_state_changed",
+                SimpleNamespace(old_state="speaking", new_state="listening", created_at=None),
+            )
+            sess.fire(
+                "agent_state_changed",
+                SimpleNamespace(old_state="listening", new_state="speaking", created_at=None),
+            )
+            sess.fire(
+                "error",
+                SimpleNamespace(error=SimpleNamespace(type="realtime_model_error", recoverable=True)),
+            )
+            await self._lead_leaves(ctx, lead, events)
+
+        await self._run([sess], driver)
+        joined = "\n".join(self.agent_logs)
+        self.assertTrue(any(line.startswith("First audio after answer ") for line in self.agent_logs))
+        self.assertTrue(any(line.startswith("Reply audio after lead speech ") for line in self.agent_logs))
+        self.assertTrue(any(line.startswith("Model error realtime_model_error ") for line in self.agent_logs))
+        diag = next(line for line in self.agent_logs if line.startswith("Call diagnostics "))
+        self.assertIn("lead_audio=yes", diag)
+        self.assertIn("model_errors=1", diag)
+        self.assertNotIn("+1555", diag)
+        self.assertNotIn("Sam", diag)
+        self.assertNotRegex(diag, r"Jake:|Lead:")
+        self.assertNotIn("+15550100000", joined.split("Call diagnostics")[-1])
+
+
+class DeployWorkflowTests(unittest.TestCase):
+    def test_voice_pytest_pipefail_and_not_a_deployment(self):
+        text = (ROOT.parent / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
+        self.assertIn("set -o pipefail", text)
+        self.assertIn("deployment: false", text)
+        self.assertIn("REQUIRE_LIVEKIT", text)
 
 
 class KnowledgeFilterTests(unittest.TestCase):

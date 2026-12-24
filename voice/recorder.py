@@ -389,10 +389,16 @@ class CallRecorder:
         return buf.getvalue()
 
     def jake_voiced(self, min_rms: float = 400, min_ms: int = 250) -> bool:
+        return self._kind_voiced("jake", min_rms, min_ms)
+
+    def lead_voiced(self, min_rms: float = 400, min_ms: int = 250) -> bool:
+        return self._kind_voiced("lead", min_rms, min_ms)
+
+    def _kind_voiced(self, kind: str, min_rms: float, min_ms: int) -> bool:
         pcm = b""
         rate = 16000
         for identity, buf in self._pcm.items():
-            if _kind_for(identity) != "jake" or not buf:
+            if _kind_for(identity) != kind or not buf:
                 continue
             if len(buf) >= len(pcm):
                 pcm = bytes(buf)

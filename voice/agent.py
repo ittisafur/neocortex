@@ -5,6 +5,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import ssl
 import time
 from typing import Any, Optional
@@ -56,6 +57,28 @@ GOODBYE_MARKERS = (
     "talk soon",
     "thanks for your time",
 )
+_SHORT_TIME = r"(?:sec|second|min|minute|moment)s?"
+# Whole phrases: "I can't wait a week" and "give me a quote" are not hold requests.
+_HOLD_RE = re.compile(
+    rf"\b(?:hold on|hold please|please hold|hang on|please wait|(?:can|could) you (?:hold|wait)"
+    rf"|(?:one|just a|give me an?|give me one) {_SHORT_TIME}"
+    rf"|(?<!can't )(?<!cannot )wait (?:a|one) {_SHORT_TIME})\b"
+    r"|\bektu (?:asten|daran|wait|opekkha)\b|\basten\b"
+)
+# "Uh-huh" while Jake holds is an acknowledgement, not the lead coming back.
+_BACKCHANNEL_WORDS = frozenset(
+    "uh huh mm hmm hm mhm um ok okay yeah yep yes sure right alright thanks thank you".split()
+)
+_VOICEMAIL_TONE_RE = re.compile(r"\b(?:at|after) the (?:tone|beep)\b")
+_VOICEMAIL_RE = re.compile(
+    r"\bleave (?:a|your|me a|us a)\b[^?]*\b(?:message|name|number)\b"
+    r"|\brecord your message\b|\breached the (?:voice ?mail|mailbox)\b"
+    r"|\bvoice ?mail(?:box)? (?:of|for)\b|\bmailbox (?:is|has)\b|\bforwarded to (?:an? )?(?:automated )?voice"
+)
+# A receptionist offering to take a message is a live person.
+_LIVE_MESSAGE_RE = re.compile(
+    r"\b(?:can|could|may|should) (?:i|you)\b|\b(?:would|do) you (?:like|want)\b|\bwant to leave\b"
+)
 SESSION_START_TIMEOUT = 12
 OPENING_SAY_TIMEOUT = 15
 HELLO_TEST_LISTEN_SECONDS = 12
@@ -68,6 +91,68 @@ MIN_VAD_SILENCE_S = 0.3
 OPENER_DEADLINE_SECONDS = 8.0
 # After the opener, this long with no speech from either side means a dead line.
 DEAD_AIR_SECONDS = 30.0
+# A model still working on its reply gets longer before the line counts as dead.
+THINKING_MAX_SECONDS = 60.0
+# Tools time out at 4 s. If the end event is lost, stop waiting for it.
+TOOL_MAX_SECONDS = 30.0
+# Hold: first reassurance, then every HOLD_PROMPT_EVERY_SECONDS, hang up at HOLD_MAX.
+HOLD_SILENCE_SECONDS = 60.0
+HOLD_PROMPT_EVERY_SECONDS = 90.0
+HOLD_MAX_SECONDS = 300.0
+# After a voicemail greeting ends, Jake has this long to leave the message.
+VOICEMAIL_WINDOW_SECONDS = 60.0
+# Lead finished, Jake silent, no tool running: ask the session once for a reply.
+NUDGE_SECONDS = 12.0
+# Lead started talking this many times and Jake still has no reply audio.
+LEAD_TURNS_BEFORE_NO_REPLY_HANGUP = 3
+NO_REPLY_HANGUP_SECONDS = 45.0
+NO_REPLY_FALLBACK_WAIT_SECONDS = 10.0
+WATCH_POLL_SECONDS = 0.25
+SESSION_RELEASE_TIMEOUT = 5.0
+HOLD_STILL_HERE_LINE = "I'm still here, take your time."
+HOLD_GOODBYE_LINE = "I'll let you go for now. We can talk later."
+VOICEMAIL_LINE = "Hi, this is Jake. Sorry I missed you. Please call us back when you can."
+FALLBACK_REPLY_LINE = "Sorry, I missed that. Could you say that again?"
+CALL_LISTENING = "listening"
+CALL_REPLYING = "replying"
+CALL_TOOL = "tool"
+CALL_HOLD = "hold"
+CALL_VOICEMAIL = "voicemail"
+CALL_CLOSING = "closing"
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+async def _sleep(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+class CallWatch:
+    """One call-control object. Handlers write it; the watchdog reads `state`."""
+
+    def __init__(self) -> None:
+        self.state = CALL_LISTENING
+        self.user = "listening"
+        self.agent = "initializing"
+        self.last = _monotonic()
+        self.lead_spoke = False
+        self.lead_turns = 0
+        self.lead_first_at: float | None = None
+        self.jake_replied = False
+        self.awaiting_reply_since: float | None = None
+        self.nudge_sent = False
+        self.tools_running = 0
+        self.tool_started_at: float | None = None
+        self.hold_started_at: float | None = None
+        self.hold_prompt_at: float | None = None
+        self.voicemail_ended_at: float | None = None
+        self.voicemail_asked = False
+        self.transcript_seen = False
+        self.turn_text = ""
+
+
 SOLO_POLL_SECONDS = 0.5
 HANGUP_API_TIMEOUT_SECONDS = 3.0
 LOG_DRAIN_SECONDS = 3.0
@@ -143,6 +228,26 @@ def _looks_like_goodbye(text: str) -> bool:
 def _looks_like_lead_hangup(text: str) -> bool:
     low = (text or "").lower()
     return any(marker in low for marker in LEAD_HANGUP_MARKERS)
+
+
+def _looks_like_hold(text: str) -> bool:
+    return bool(_HOLD_RE.search(_plain(text)))
+
+
+def _looks_like_backchannel(text: str) -> bool:
+    words = re.findall(r"[a-z]+", _plain(text))
+    return bool(words) and all(word in _BACKCHANNEL_WORDS for word in words)
+
+
+def _looks_like_voicemail(text: str) -> bool:
+    low = _plain(text)
+    if _VOICEMAIL_TONE_RE.search(low):
+        return True
+    return bool(_VOICEMAIL_RE.search(low)) and not _LIVE_MESSAGE_RE.search(low)
+
+
+def _plain(text: str) -> str:
+    return (text or "").lower().replace("\u2019", "'")
 
 
 def _looks_like_lead_done(text: str) -> bool:
@@ -229,7 +334,22 @@ def _is_lead_participant(participant: Any, sip_identity: Optional[str]) -> bool:
     return low.startswith("sip_") or low.startswith("browser-")
 
 
+def _silence_outcome(lead_spoke: bool, jake_replied: bool) -> str:
+    """Truthful hang-up outcome when the line goes quiet.
+
+    If the lead spoke and Jake never answered, the call failed. abandoned is
+    reserved for a conversation that later went quiet.
+    """
+    if not lead_spoke:
+        return "no_answer"
+    if not jake_replied:
+        return "failed"
+    return "abandoned"
+
+
 def _dead_air_outcome(lead_spoke: bool) -> str:
+    # Kept for callers that only know whether the lead spoke. Prefer
+    # _silence_outcome when Jake's reply state is known.
     return "abandoned" if lead_spoke else "no_answer"
 
 
@@ -630,7 +750,18 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     end_task: Optional[asyncio.Task] = None
     call_over = asyncio.Event()
     lead_identity: Optional[str] = f"sip_{phone_number}" if phone_number else None
-    speech: dict[str, Any] = {"last": time.monotonic(), "user": "listening", "agent": "initializing", "lead_spoke": False}
+    watch = CallWatch()
+    diag: dict[str, Any] = {
+        "answered_at": None,
+        "first_audio_at": None,
+        "model_errors": 0,
+        "logged": False,
+    }
+    session_restarting = False
+    stale_session_ids: set[int] = set()
+
+    def _session_is_live(sess: Any) -> bool:
+        return sess is not None and sess is session and id(sess) not in stale_session_ids
 
     async def _request_redial() -> None:
         if hello_test or not phone_number or attempt >= MAX_ATTEMPTS:
@@ -744,6 +875,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         """Log the outcome and tear the call down together, then upload."""
         try:
             await _log("warning", f"Ending call — {outcome}: {reason}")
+            await _log_diagnostics()
             if agent is not None:
                 agent._ending = True
             log_first = persist_call_result(
@@ -780,6 +912,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         if agent is not None and (getattr(agent, "_logged", False) or getattr(agent, "_ending", False)):
             # end_call / booking watchdog already owns the hang-up.
             return None
+        watch.state = CALL_CLOSING
         end_task = asyncio.create_task(_end_call_now(outcome, reason))
         return end_task
 
@@ -787,8 +920,15 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         if agent is not None and getattr(agent, "_booked_at", None):
             return "booked"
         turns = list(getattr(agent, "_turns", None) or [])
-        if any(line.startswith("Jake:") for line in turns):
+        jake_spoke = any(line.startswith("Jake:") for line in turns)
+        if watch.state in (CALL_HOLD, CALL_VOICEMAIL):
+            return "disconnected" if jake_spoke else "abandoned"
+        if jake_spoke:
+            if watch.lead_spoke and not watch.jake_replied:
+                return "failed"
             return "disconnected"
+        if watch.lead_spoke:
+            return "failed"
         return "abandoned"
 
     def _lead_gone(why: str) -> None:
@@ -815,28 +955,255 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             logger.warning("participant_attributes_changed: %s", exc)
 
     def _mark_speech(old: Any, new: Any, who: str) -> None:
-        speech[who] = str(new or "")
-        active = ("speaking", "thinking")
-        if str(new or "") in active or str(old or "") in active:
-            speech["last"] = time.monotonic()
+        if who == "user":
+            watch.user = str(new or "")
+        else:
+            watch.agent = str(new or "")
+        # Thinking is not audible. Counting it as activity left the caller in silence.
+        if str(new or "") == "speaking" or str(old or "") == "speaking":
+            watch.last = _monotonic()
         if who == "user" and new == "speaking":
-            speech["lead_spoke"] = True
+            watch.lead_spoke = True
+            if watch.state != CALL_HOLD:  # noise during a hold is not an unanswered turn
+                watch.lead_turns += 1
+                if watch.lead_first_at is None:
+                    watch.lead_first_at = _monotonic()
+            watch.nudge_sent = False
+            watch.turn_text = ""
+        if who == "agent" and new == "speaking" and watch.lead_spoke and watch.state != CALL_HOLD:
+            watch.jake_replied = True
+
+    def _lead_audio_arrived() -> bool:
+        if watch.lead_spoke:
+            return True
+        rec = getattr(agent, "recorder", None) if agent is not None else None
+        voiced = getattr(rec, "lead_voiced", None) if rec is not None else None
+        try:
+            return bool(voiced()) if callable(voiced) else False
+        except Exception:
+            return False
+
+    async def _log_diagnostics() -> None:
+        """Latency and audio facts only: no transcript, no phone number."""
+        if diag["logged"]:
+            return
+        diag["logged"] = True
+        first = diag["first_audio_at"]
+        answered_at = diag["answered_at"]
+        if first is not None and answered_at is not None:
+            first_ms = f"{(first - answered_at) * 1000.0:.0f}"
+        else:
+            first_ms = "none"
+        lead = "yes" if _lead_audio_arrived() else "no"
+        await _log(
+            "info",
+            f"Call diagnostics first_audio_ms={first_ms} lead_audio={lead} model_errors={diag['model_errors']}",
+        )
+
+    def _tool_running() -> bool:
+        return watch.tools_running > 0
+
+    def _busy_for_hangup() -> bool:
+        return (
+            watch.state in (CALL_HOLD, CALL_VOICEMAIL, CALL_TOOL, CALL_CLOSING)
+            or watch.user == "speaking"
+            or watch.agent == "speaking"
+            or _tool_running()
+        )
+
+    async def _speak_fixed(line: str) -> None:
+        """Speak a fixed line through the normal speech path when it exists."""
+        if agent is None:
+            return
+        speak = getattr(agent, "speak_text", None)
+        if not callable(speak):
+            return
+        try:
+            await speak(line, allow_interruptions=True)
+        except Exception as exc:
+            await _log("warning", f"fixed line failed: {exc}")
+
+    async def _nudge_reply() -> None:
+        """Ask the live session once for a reply. Never logs lead text."""
+        sess = session
+        if not _session_is_live(sess):
+            return
+        await _log("info", "Nudging Jake to reply")
+        try:
+            reply = getattr(sess, "generate_reply", None)
+            if callable(reply):
+                reply(instructions="The caller is waiting. Reply now in one short turn.")
+                return
+            say = getattr(sess, "say", None)
+            if callable(say):
+                say("Sorry, I'm here.", allow_interruptions=True)
+        except Exception as exc:
+            await _log("warning", f"reply nudge failed: {exc}")
+
+    def _no_reply_hangup_due(now: float) -> bool:
+        if _busy_for_hangup() or watch.jake_replied:
+            return False
+        if watch.agent == "thinking" and now - watch.last < THINKING_MAX_SECONDS:
+            return False
+        if watch.lead_turns < LEAD_TURNS_BEFORE_NO_REPLY_HANGUP:
+            return False
+        if watch.lead_first_at is None:
+            return False
+        return now - float(watch.lead_first_at) >= NO_REPLY_HANGUP_SECONDS
+
+    def _reply_nudge_due(now: float) -> bool:
+        if watch.state in (CALL_HOLD, CALL_VOICEMAIL, CALL_TOOL, CALL_CLOSING):
+            return False
+        if _tool_running() or watch.user == "speaking" or watch.agent == "speaking":
+            return False
+        awaiting = watch.awaiting_reply_since
+        if watch.agent == "thinking" and now - watch.last < DEAD_AIR_SECONDS:
+            return False  # a second request would start a second reply
+        return (
+            awaiting is not None
+            and not watch.nudge_sent
+            and now - float(awaiting) >= NUDGE_SECONDS
+        )
+
+    async def _hold_watch(now: float) -> bool:
+        """True when the watchdog should keep looping after hold handling."""
+        started = watch.hold_started_at
+        if started is None:
+            watch.hold_started_at = now
+            watch.hold_prompt_at = now
+            started = now
+        elapsed = now - float(started)
+        if elapsed >= HOLD_MAX_SECONDS:
+            await _speak_fixed(HOLD_GOODBYE_LINE)
+            _request_end("callback_requested", "hold reached five minutes")
+            return False
+        last_prompt = watch.hold_prompt_at if watch.hold_prompt_at is not None else started
+        due_first = elapsed >= HOLD_SILENCE_SECONDS and last_prompt == started
+        due_again = last_prompt != started and now - float(last_prompt) >= HOLD_PROMPT_EVERY_SECONDS
+        if due_first or due_again:
+            watch.hold_prompt_at = now
+            await _speak_fixed(HOLD_STILL_HERE_LINE)
+        return True
+
+    async def _voicemail_watch(now: float) -> bool:
+        if watch.user == "speaking":
+            watch.last = now
+            return True
+        if watch.voicemail_ended_at is None:
+            watch.voicemail_ended_at = now
+        if watch.agent == "speaking":
+            watch.last = now
+            return True
+        ended = float(watch.voicemail_ended_at)
+        if watch.jake_replied and watch.agent != "speaking":
+            _request_end("voicemail", "voicemail message left")
+            return False
+        if not watch.voicemail_asked:
+            watch.voicemail_asked = True
+            sess = session
+            if _session_is_live(sess):
+                try:
+                    reply = getattr(sess, "generate_reply", None)
+                    if callable(reply):
+                        reply(
+                            instructions=(
+                                "This is a voicemail greeting. Leave one short callback message. "
+                                "Do not ask a question."
+                            )
+                        )
+                    else:
+                        await _speak_fixed(VOICEMAIL_LINE)
+                except Exception as exc:
+                    await _log("warning", f"voicemail message failed: {exc}")
+            return True
+        if now - ended >= NUDGE_SECONDS and not watch.jake_replied:
+            await _speak_fixed(VOICEMAIL_LINE)
+            if watch.jake_replied or watch.agent == "speaking":
+                return True
+        if now - ended >= VOICEMAIL_WINDOW_SECONDS:
+            if not watch.jake_replied:
+                await _speak_fixed(VOICEMAIL_LINE)
+            _request_end("voicemail", "voicemail window ended")
+            return False
+        return True
+
+    async def _recover_no_reply() -> None:
+        await _log(
+            "warning",
+            f"Jake produced no reply audio {NO_REPLY_HANGUP_SECONDS:.0f}s after the lead started talking",
+        )
+        watch.nudge_sent = True
+        await _nudge_reply()
+        deadline = _monotonic() + NO_REPLY_FALLBACK_WAIT_SECONDS
+        while _monotonic() < deadline and not call_over.is_set():
+            if watch.jake_replied or watch.agent == "speaking" or watch.user == "speaking":
+                return
+            if _tool_running() or watch.state in (CALL_HOLD, CALL_VOICEMAIL, CALL_CLOSING):
+                return
+            await _sleep(WATCH_POLL_SECONDS)
+        if watch.jake_replied or watch.user == "speaking" or _tool_running():
+            return
+        await _speak_fixed(FALLBACK_REPLY_LINE)
+        _request_end(
+            "failed",
+            f"no reply audio {NO_REPLY_HANGUP_SECONDS:.0f}s after lead speech",
+        )
 
     async def _dead_air_watch() -> None:
-        """After the opener: no speech either way for DEAD_AIR_SECONDS = dead line."""
-        speech["last"] = time.monotonic()
-        while not call_over.is_set():
-            await asyncio.sleep(1)
-            now = time.monotonic()
-            if speech["user"] == "speaking" or speech["agent"] in ("speaking", "thinking"):
-                speech["last"] = now
+        """After the opener: one watchdog over CallWatch.state.
+
+        Never hang up while the lead is talking, a tool is running, or the
+        call is on hold or voicemail. Thinking is not speech.
+        """
+        watch.last = _monotonic()
+        while not call_over.is_set() and watch.state != CALL_CLOSING:
+            await _sleep(WATCH_POLL_SECONDS)
+            now = _monotonic()
+            if watch.agent == "speaking":
+                watch.last = now
+                if watch.state == CALL_LISTENING:
+                    watch.state = CALL_REPLYING
                 continue
-            if now - speech["last"] < DEAD_AIR_SECONDS:
+            if watch.user == "speaking":
+                watch.last = now
                 continue
-            await _log("warning", f"Dead line — no speech for {DEAD_AIR_SECONDS:.0f}s after the opener")
+            if _tool_running():
+                if watch.tool_started_at is None:
+                    watch.tool_started_at = now
+                if now - watch.tool_started_at < TOOL_MAX_SECONDS:
+                    watch.state = CALL_TOOL
+                    watch.last = now
+                    continue
+                await _log("warning", "Tool never reported its end — resuming the silence watch")
+                watch.tools_running = 0
+            watch.tool_started_at = None
+            if watch.state == CALL_TOOL and not _tool_running():
+                watch.state = CALL_LISTENING
+            if watch.state == CALL_HOLD:
+                if not await _hold_watch(now):
+                    return
+                continue
+            if watch.state == CALL_VOICEMAIL:
+                if not await _voicemail_watch(now):
+                    return
+                continue
+            if watch.state == CALL_REPLYING and watch.agent != "speaking":
+                watch.state = CALL_LISTENING
+            if _reply_nudge_due(now):
+                watch.nudge_sent = True
+                await _nudge_reply()
+            if _no_reply_hangup_due(now):
+                await _recover_no_reply()
+                if call_over.is_set() or watch.state == CALL_CLOSING:
+                    return
+                continue
+            limit = THINKING_MAX_SECONDS if watch.agent == "thinking" else DEAD_AIR_SECONDS
+            if now - watch.last < limit:
+                continue
+            await _log("warning", f"Dead line — no speech for {limit:.0f}s after the opener")
             _request_end(
-                _dead_air_outcome(bool(speech["lead_spoke"])),
-                f"dead line — no speech for {DEAD_AIR_SECONDS:.0f}s after the opener",
+                _silence_outcome(watch.lead_spoke, watch.jake_replied),
+                f"dead line — no speech for {limit:.0f}s after the opener",
             )
             return
 
@@ -995,25 +1362,91 @@ async def entrypoint(ctx: agents.JobContext) -> None:
 
         quiet_at: dict[str, float | None] = {"ts": None}
 
+        def _note_lead_text(text: str) -> None:
+            """Hold / voicemail from lead words. Never logs the text."""
+            cleaned = (text or "").strip()
+            if not cleaned:
+                return
+            watch.transcript_seen = True
+            watch.turn_text = cleaned
+            if _looks_like_hold(cleaned):
+                watch.state = CALL_HOLD
+                if watch.hold_started_at is None:
+                    watch.hold_started_at = _monotonic()
+                    watch.hold_prompt_at = watch.hold_started_at
+                watch.awaiting_reply_since = None
+                return
+            if _looks_like_voicemail(cleaned):
+                watch.state = CALL_VOICEMAIL
+                watch.awaiting_reply_since = None
+                if watch.user != "speaking":
+                    watch.voicemail_ended_at = _monotonic()
+                return
+            if watch.state == CALL_HOLD:
+                if _looks_like_backchannel(cleaned):
+                    return
+                # The lead is back: this is their first turn waiting for a reply.
+                watch.state = CALL_LISTENING
+                watch.lead_turns = 1
+                watch.lead_first_at = _monotonic()
+                watch.nudge_sent = False
+                watch.hold_started_at = None
+                watch.hold_prompt_at = None
+                # Transcript can arrive after VAD already ended the turn.
+                if watch.user != "speaking":
+                    watch.awaiting_reply_since = _monotonic()
+
         def _on_user_state(ev) -> None:
             try:
-                _mark_speech(getattr(ev, "old_state", None), getattr(ev, "new_state", None), "user")
-                if getattr(ev, "new_state", None) == "speaking":
+                old = getattr(ev, "old_state", None)
+                new = getattr(ev, "new_state", None)
+                _mark_speech(old, new, "user")
+                if new == "speaking":
+                    watch.awaiting_reply_since = None
                     asyncio.create_task(_log("info", "Lead speaking"))
-                if getattr(ev, "old_state", None) == "speaking" and getattr(ev, "new_state", None) == "listening":
+                if old == "speaking" and new in ("listening", "away"):
                     quiet_at["ts"] = event_ts(ev)
+                    watch.last = _monotonic()
+                    if watch.state == CALL_HOLD:
+                        # No transcript: assume the hold continues.
+                        watch.awaiting_reply_since = None
+                    elif watch.state == CALL_VOICEMAIL:
+                        watch.voicemail_ended_at = _monotonic()
+                        watch.awaiting_reply_since = None
+                    else:
+                        watch.awaiting_reply_since = _monotonic()
             except Exception as exc:
                 logger.warning("user_state_changed: %s", exc)
 
         def _on_agent_state(ev) -> None:
             try:
-                _mark_speech(getattr(ev, "old_state", None), getattr(ev, "new_state", None), "agent")
-                if getattr(ev, "new_state", None) == "speaking":
+                old = getattr(ev, "old_state", None)
+                new = getattr(ev, "new_state", None)
+                _mark_speech(old, new, "agent")
+                if new == "speaking":
                     asyncio.create_task(_log("info", "Jake speaking"))
-                agent.notify_agent_state(str(getattr(ev, "new_state", "") or ""))
-                if getattr(ev, "new_state", None) == "speaking" and quiet_at["ts"] is not None:
+                    watch.awaiting_reply_since = None
+                    if watch.state == CALL_LISTENING:
+                        watch.state = CALL_REPLYING
+                    now = _monotonic()
+                    if diag["first_audio_at"] is None:
+                        diag["first_audio_at"] = now
+                        answered_at = diag["answered_at"]
+                        if answered_at is not None:
+                            ms = (now - answered_at) * 1000.0
+                            asyncio.create_task(_log("info", f"First audio after answer {ms:.0f}ms"))
+                    if quiet_at["ts"] is not None:
+                        gap_ms = (event_ts(ev) - quiet_at["ts"]) * 1000.0
+                        if 0 <= gap_ms <= 60000:
+                            asyncio.create_task(
+                                _log("info", f"Reply audio after lead speech {gap_ms:.0f}ms")
+                            )
+                agent.notify_agent_state(str(new or ""))
+                if new == "speaking" and quiet_at["ts"] is not None:
                     record_turn_gap(quiet_at["ts"], event_ts(ev))
                     quiet_at["ts"] = None
+                if old == "speaking" and new != "speaking" and watch.state == CALL_REPLYING:
+                    watch.state = CALL_LISTENING
             except Exception as exc:
                 logger.warning("agent_state_changed: %s", exc)
 
@@ -1038,6 +1471,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 speaker = "Jake" if role in ("assistant", "agent", "model") else "Lead"
                 text = _item_text(item)
                 if speaker == "Lead":
+                    _note_lead_text(text)
                     if _looks_like_lead_hangup(text) or (
                         getattr(agent, "_booked_at", None) and _looks_like_lead_done(text)
                     ):
@@ -1059,8 +1493,9 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 text = getattr(ev, "transcript", "") or ""
                 if text.strip():
                     logger.info("Lead heard: %s", text[:80])
-                    speech["last"] = time.monotonic()
-                    speech["lead_spoke"] = True
+                    watch.last = _monotonic()
+                    watch.lead_spoke = True
+                    _note_lead_text(text)
                 agent.append_turn("Lead", text)
                 if _looks_like_lead_hangup(text) or (
                     getattr(agent, "_booked_at", None) and _looks_like_lead_done(text)
@@ -1096,6 +1531,60 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             except Exception as exc:
                 logger.warning("agent_false_interruption: %s", exc)
 
+        def _on_tool_execution(ev) -> None:
+            try:
+                update = getattr(ev, "update", ev)
+                kind = str(getattr(update, "type", "") or "")
+                if kind not in ("tool_call_started", "tool_call_ended"):
+                    return
+                if kind == "tool_call_started":
+                    watch.tools_running += 1
+                    watch.state = CALL_TOOL
+                else:
+                    watch.tools_running = max(0, watch.tools_running - 1)
+                    if watch.tools_running == 0 and watch.state == CALL_TOOL:
+                        watch.state = CALL_LISTENING
+                watch.last = _monotonic()
+            except Exception as exc:
+                logger.warning("tool_execution_updated: %s", exc)
+
+        def _on_tools_executed(_ev) -> None:
+            watch.tools_running = 0
+            if watch.state == CALL_TOOL:
+                watch.state = CALL_LISTENING
+            watch.last = _monotonic()
+
+        def _on_model_error(ev) -> None:
+            try:
+                err = getattr(ev, "error", ev)
+                kind = str(getattr(err, "type", None) or type(err).__name__)
+                recoverable = getattr(err, "recoverable", None)
+                diag["model_errors"] = int(diag["model_errors"]) + 1
+                asyncio.create_task(
+                    _log("error", f"Model error {kind} recoverable={recoverable}")
+                )
+            except Exception as exc:
+                logger.warning("session error event: %s", exc)
+
+        def _on_session_close(ev) -> None:
+            try:
+                if session_restarting or call_over.is_set():
+                    return
+                if not _session_is_live(session):
+                    return
+                if agent is not None and (getattr(agent, "_ending", False) or getattr(agent, "_logged", False)):
+                    return
+                reason = getattr(getattr(ev, "reason", None), "value", None) or getattr(ev, "reason", "")
+                asyncio.create_task(_log("warning", f"Session closed — {reason}"))
+                if not answered:
+                    return
+                if str(reason) == "participant_disconnected":
+                    _lead_gone("session closed — participant disconnected")
+                else:
+                    _request_end("failed", "session closed")
+            except Exception as exc:
+                logger.warning("session close event: %s", exc)
+
         def _on_overlapping_speech(ev) -> None:
             # Adaptive detector verdict on speech over Jake.
             try:
@@ -1110,15 +1599,27 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 logger.warning("overlapping_speech: %s", exc)
 
         def _bind_session(sess: AgentSession) -> None:
+            def live(handler):
+                def wrapped(*args: Any, **kwargs: Any):
+                    if not _session_is_live(sess):
+                        return None
+                    return handler(*args, **kwargs)
+
+                return wrapped
+
             try:
-                sess.on("metrics_collected", _on_metrics)
-                sess.on("user_state_changed", _on_user_state)
-                sess.on("agent_state_changed", _on_agent_state)
-                sess.on("conversation_item_added", _on_conversation_item)
-                sess.on("user_input_transcribed", _on_user_transcript)
-                sess.on("speech_created", _on_speech_created)
-                sess.on("agent_false_interruption", _on_false_interruption)
-                sess.on("overlapping_speech", _on_overlapping_speech)
+                sess.on("metrics_collected", live(_on_metrics))
+                sess.on("user_state_changed", live(_on_user_state))
+                sess.on("agent_state_changed", live(_on_agent_state))
+                sess.on("conversation_item_added", live(_on_conversation_item))
+                sess.on("user_input_transcribed", live(_on_user_transcript))
+                sess.on("speech_created", live(_on_speech_created))
+                sess.on("agent_false_interruption", live(_on_false_interruption))
+                sess.on("overlapping_speech", live(_on_overlapping_speech))
+                sess.on("tool_execution_updated", live(_on_tool_execution))
+                sess.on("function_tools_executed", live(_on_tools_executed))
+                sess.on("error", live(_on_model_error))
+                sess.on("close", live(_on_session_close))
             except Exception as exc:
                 logger.warning("metrics listener skipped: %s", exc)
 
@@ -1146,7 +1647,11 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             except Exception as exc:
                 await _log("warning", f"session recorder attach failed: {exc}")
 
-        async def _mute_lead(sess: AgentSession, enabled: bool) -> None:
+        async def _set_lead_audio_enabled(sess: AgentSession, enabled: bool) -> None:
+            """Enable or disable the lead's audio into the session.
+
+            `enabled=True` calls `set_audio_enabled(True)`: the lead is heard.
+            """
             inp = getattr(sess, "input", None)
             setter = getattr(inp, "set_audio_enabled", None) if inp is not None else None
             if not callable(setter):
@@ -1157,25 +1662,31 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 await _log("warning", f"set_audio_enabled({enabled}): {exc}")
 
         async def _fresh_session(reason: str) -> AgentSession:
-            nonlocal session
-            await _log("warning", f"Restarting Gemini session — {reason}")
-            old = session
+            nonlocal session, session_restarting
+            session_restarting = True
             try:
-                # A failed start() leaves agent._activity set and aclose() is a
-                # no-op for a never-started session; release both explicitly.
-                await asyncio.wait_for(_release_session(old, agent), timeout=5)
-            except Exception as exc:
-                await _log("warning", f"old session close: {exc!r}")
-            if getattr(agent, "_activity", None) is not None:
-                agent._activity = None
-            try:
-                session = _make_session(system_prompt, settings)
-            except Exception as exc:
-                await _log("error", f"session build failed: {exc}")
-                raise
-            await _start_session(session)
-            await _attach_recorder(session)
-            return session
+                await _log("warning", f"Restarting Gemini session — {reason}")
+                old = session
+                if old is not None:
+                    stale_session_ids.add(id(old))
+                try:
+                    # A failed start() leaves agent._activity set and aclose() is a
+                    # no-op for a never-started session; release both explicitly.
+                    await asyncio.wait_for(_release_session(old, agent), timeout=SESSION_RELEASE_TIMEOUT)
+                except Exception as exc:
+                    await _log("warning", f"old session close: {exc!r}")
+                if getattr(agent, "_activity", None) is not None:
+                    agent._activity = None
+                try:
+                    session = _make_session(system_prompt, settings)
+                except Exception as exc:
+                    await _log("error", f"session build failed: {exc}")
+                    raise
+                await _start_session(session)
+                await _attach_recorder(session)
+                return session
+            finally:
+                session_restarting = False
 
         agent.voice_session = session
         await _log(
@@ -1240,6 +1751,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             finally:
                 sip_in_progress = False
             answered = True
+            diag["answered_at"] = _monotonic()
             await _log("info", f"Call ANSWERED — {phone_number}")
             try:
                 await ctx.wait_for_participant(identity=sip_identity)
@@ -1252,6 +1764,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             except Exception as exc:
                 await _log("warning", f"wait_for_participant: {exc}")
             answered = True
+            diag["answered_at"] = _monotonic()
 
         setup_in_progress = False
 
@@ -1293,7 +1806,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             except Exception as exc:
                 await _log("warning", f"opening say error: {exc}")
             finally:
-                await _mute_lead(session, True)
+                await _set_lead_audio_enabled(session, True)
             heard = await _jake_heard()
             if spoken and heard:
                 if not any(line.startswith("Jake:") for line in agent._turns):
@@ -1392,6 +1905,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         if hello_test:
             await _log("info", f"Hello test — listening {HELLO_TEST_LISTEN_SECONDS}s then hangup")
             await asyncio.sleep(HELLO_TEST_LISTEN_SECONDS)
+            await _log_diagnostics()
             await persist_call_result(
                 agent,
                 phone_number=phone_number,
@@ -1462,6 +1976,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 await _interrupt_speech()
                 await asyncio.sleep(OPERATOR_DROP_DRAIN_SECONDS)
             await _log("info", "Session ending")
+            await _log_diagnostics()
             # Persist transcript before slow R2 upload / aclose — entrypoint cancel
             # was leaving call_logs stuck on reason=dialing with empty transcript.
             await persist_call_result(

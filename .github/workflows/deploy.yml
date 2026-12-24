@@ -47,6 +47,7 @@ jobs:
         env:
           REQUIRE_LIVEKIT: "1"
         run: |
+          set -o pipefail
           .venv/bin/python -m pytest -v -rs tests | tee pytest.out
           if grep -qiE "[0-9]+ skipped" pytest.out; then
             echo "::error::voice tests skipped cases; livekit deps must be installed" >&2
