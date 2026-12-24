@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -51,6 +51,9 @@ from neocortex.voice.schemas import (
     RecordingUploadBody,
     RedialBody,
 )
+
+# How long after a call was placed Jake may still retry it.
+REDIAL_WINDOW = timedelta(minutes=15)
 
 SETTING_KEYS = (
     "persona_name",
@@ -633,8 +636,18 @@ async def internal_redial(
                 403,
             )
     try:
+        # Jake retries seconds after a missed call. That call already passed the
+        # gate (perhaps because a staff member placed it), so its retry does too.
+        # The do-not-call list is still checked.
+        since = datetime.now(timezone.utc) - REDIAL_WINDOW
+        is_retry = attempt > 1 and await CallLogsRepo(db).called_since(
+            phone, since.isoformat()
+        )
         result = await dispatch_outbound_call(
-            get_env(request), {**raw, "phone": phone, "attempt": attempt}
+            get_env(request),
+            {**raw, "phone": phone, "attempt": attempt},
+            staff_call=is_retry,
+            placed_by="retry" if is_retry else "",
         )
         return json_response(result)
     except CallBlockedError as err:

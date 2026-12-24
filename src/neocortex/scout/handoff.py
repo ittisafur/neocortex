@@ -83,6 +83,7 @@ async def handoff_to_voice(
     pain_points: list | None = None,
     qualification_questions: list | None = None,
     consent_ref: str = "",
+    staff_call: bool = False,
 ) -> dict[str, Any]:
     """Create a queued voice `call_task` for `business_id`.
 
@@ -138,8 +139,9 @@ async def handoff_to_voice(
             candidates.append(e164)
     if not candidates:
         raise ValueError("No phone number for voice handoff")
-    # Consent covers one number: the one supplied, else the lead's first. It
-    # must never carry over to another number picked as a fallback.
+    # Consent, or a staff member's choice, covers one number: the one supplied,
+    # else the lead's first. It must never carry over to another number picked
+    # as a fallback.
     supplied = str(phone or "").strip()
     consented = national_to_e164(supplied, country) if supplied else candidates[0]
 
@@ -151,6 +153,7 @@ async def handoff_to_voice(
             phone=candidate,
             business_id=business_id,
             consent_ref=consent_ref if candidate == consented else "",
+            staff_call=staff_call and candidate == consented,
         )
         if decision.allowed:
             resolved_phone = candidate

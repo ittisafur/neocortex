@@ -29,7 +29,7 @@ from neocortex.api.deps import (
 )
 from neocortex.api.errors import ApiError, ErrorStyle, domain_router
 from neocortex.api.responses import json_response
-from neocortex.auth.roles import DEMO_CAMPAIGN_DAILY_LIMIT, is_demo
+from neocortex.auth.roles import DEMO_CAMPAIGN_DAILY_LIMIT, is_demo, is_staff
 from neocortex.db.repos.business_enrichment import BusinessEnrichmentRepo
 from neocortex.db.repos.business_research import BusinessResearchRepo
 from neocortex.db.repos.business_sources import BusinessSourcesRepo
@@ -608,6 +608,7 @@ async def post_business_handoff(
     request: Request,
     business: dict = Depends(load_business),
     body: HandoffBody = json_body(HandoffBody, style=_EMPTY_BODY),
+    user: dict | None = Depends(session_user),
 ) -> Response:
     """Direct `call_tasks` insert via `handoff_to_voice`."""
     try:
@@ -625,6 +626,7 @@ async def post_business_handoff(
             pain_points=body.pain_points,
             qualification_questions=body.qualification_questions,
             consent_ref=str(body.consent_ref or ""),
+            staff_call=is_staff(user),
         )
     except ValueError as exc:
         return json_response({"ok": False, "error": str(exc)}, status=400)

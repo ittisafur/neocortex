@@ -45,6 +45,15 @@ def is_adminish(role: str | None) -> bool:
     return role in (ROLE_ADMIN, ROLE_SUPERADMIN)
 
 
+def is_staff(user: dict[str, Any] | None) -> bool:
+    """A signed-in person who works here: anyone but a demo account.
+
+    `None` is a machine token. Older accounts carry roles outside `ALL_ROLES`
+    (e.g. `seller`), so this excludes demo instead of listing roles.
+    """
+    return user is not None and not is_demo(user.get("role"))
+
+
 def is_superadmin(role: str | None) -> bool:
     """Authorization check: True only when the *stored* role is superadmin.
 

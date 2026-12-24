@@ -363,7 +363,9 @@ async def resolve_dispatch_profile(
     }
 
 
-async def _enforce_call_gate(env: Any, body: dict[str, Any], phone: str) -> None:
+async def _enforce_call_gate(
+    env: Any, body: dict[str, Any], phone: str, *, staff_call: bool
+) -> None:
     """Every outbound AI call funnels through here (task create, dial, direct
     dispatch, redial), so the compliance gate lives in one place. Business
     context and consent come from the body, else from the linked call task."""
@@ -382,12 +384,21 @@ async def _enforce_call_gate(env: Any, body: dict[str, Any], phone: str) -> None
             if "consent_ref" not in body:
                 consent_ref = str(task.get("consent_ref") or "")
     await assert_can_ai_call(
-        env, phone=phone, business_id=business_id, consent_ref=consent_ref
+        env,
+        phone=phone,
+        business_id=business_id,
+        consent_ref=consent_ref,
+        staff_call=staff_call,
     )
 
 
-async def dispatch_outbound_call(env: Any, body: dict[str, Any]) -> dict[str, Any]:
+async def dispatch_outbound_call(
+    env: Any, body: dict[str, Any], *, staff_call: bool = False, placed_by: str = ""
+) -> dict[str, Any]:
     """Port of sales-agent `dispatchOutboundCall`.
+
+    `staff_call` and `placed_by` come from the session, never from `body`, so
+    a caller cannot claim them.
 
     Returns `{status, room, phone, attempt}`. Raises ValueError for
     validation / profile errors; other failures propagate.
@@ -397,7 +408,7 @@ async def dispatch_outbound_call(env: Any, body: dict[str, Any]) -> dict[str, An
         raise ValueError(parsed["error"])
     phone = parsed["phone"]
     resolved = await resolve_dispatch_profile(env, body)
-    await _enforce_call_gate(env, body, phone)
+    await _enforce_call_gate(env, body, phone, staff_call=staff_call)
     attempt = max(1, int(body.get("attempt") or 1))
     room_name = f"call-{phone.replace('+', '')}-{random.randint(1000, 9999)}"
     metadata = json.dumps(
@@ -437,7 +448,7 @@ async def dispatch_outbound_call(env: Any, body: dict[str, Any]) -> dict[str, An
         await ErrorLogsRepo(db).create(
             source="worker",
             message=f"Call dispatched to {phone}",
-            detail=f"room={room_name} attempt={attempt}",
+            detail=f"room={room_name} attempt={attempt} by={placed_by or 'system'}",
             level="info",
         )
     except Exception:

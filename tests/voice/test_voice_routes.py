@@ -184,7 +184,7 @@ async def test_call_tasks_post_auto_dial():
     env = _Env()
     profile = await ProfilesRepo(Database(env.DB)).create(name="Acme")
 
-    async def fake_dispatch(e, body):
+    async def fake_dispatch(e, body, **_kwargs):
         return {
             "status": "dispatched",
             "room": "call-15551234567-4242",
@@ -223,7 +223,7 @@ async def test_post_call_dispatches():
     async def fake_ready(e):
         return {"registered": True, "status": "ok"}
 
-    async def fake_dispatch(e, body):
+    async def fake_dispatch(e, body, **_kwargs):
         return {
             "status": "dispatched",
             "room": "call-15551234567-9999",

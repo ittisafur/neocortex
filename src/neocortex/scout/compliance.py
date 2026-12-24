@@ -6,9 +6,11 @@ Feb 2024) and calls to mobiles have no B2B exemption; Canada (CRTC), the UK
 lookup and Do-Not-Call screening exist, the safe policy is:
 
   * never call a suppressed number;
+  * a signed-in staff member may call any other number: they chose to place
+    the call and answer for it (`staff_call`);
   * a number with a documented `consent_ref` may be called;
-  * otherwise ONLY the business's own listed main line (from Google Places)
-    may be called - never an enriched contact phone, whose line type is
+  * otherwise (automated callers) ONLY the business's own listed main line
+    (from Google Places) may be called - never an enriched contact phone, whose line type is
     unknown and may be a personal mobile;
   * EU numbers additionally need consent (no legitimate-interest assessment
     is recorded anywhere yet).
@@ -99,7 +101,7 @@ def is_business_main_line(e164: str, business_phone: str, country: str = "") -> 
 class CallDecision:
     allowed: bool
     market: str
-    basis: str  # "consent" | "business_main_line" | "" when denied
+    basis: str  # "staff" | "consent" | "business_main_line" | "" when denied
     reason: str = ""
 
 
@@ -110,12 +112,15 @@ def decide_call(
     business_country: str = "",
     consent_ref: str = "",
     suppressed: bool = False,
+    staff_call: bool = False,
 ) -> CallDecision:
     market = classify_market(e164)
     if suppressed:
         return CallDecision(False, market, "", "number is on the suppression list")
     if consent_ref.strip():
         return CallDecision(True, market, "consent")
+    if staff_call:
+        return CallDecision(True, market, "staff")
     if market == "EU":
         return CallDecision(
             False,
@@ -138,7 +143,12 @@ def decide_call(
 
 
 async def can_ai_call(
-    db: Any, *, phone: str, business_id: str = "", consent_ref: str = ""
+    db: Any,
+    *,
+    phone: str,
+    business_id: str = "",
+    consent_ref: str = "",
+    staff_call: bool = False,
 ) -> CallDecision:
     """Resolve suppression + business context from D1 and decide."""
     parsed = to_e164(phone)
@@ -177,6 +187,7 @@ async def can_ai_call(
         business_country=business_country,
         consent_ref=consent_ref,
         suppressed=suppressed,
+        staff_call=staff_call,
     )
 
 
@@ -207,7 +218,7 @@ class CallBlockedError(ValueError):
         self.decision = decision
 
 
-async def assert_can_ai_call(env: Any, **kwargs: str) -> CallDecision:
+async def assert_can_ai_call(env: Any, **kwargs: Any) -> CallDecision:
     decision = await can_ai_call(Database(env.DB), **kwargs)
     if not decision.allowed:
         raise CallBlockedError(decision)

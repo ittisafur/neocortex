@@ -24,10 +24,12 @@ from neocortex.api.deps import (
     query_model,
     require_machine,
     require_operator,
+    session_user,
     viewer_scope,
 )
 from neocortex.api.errors import ApiError, ErrorStyle, domain_router
 from neocortex.api.responses import json_response, stream_response
+from neocortex.auth.roles import is_staff
 from neocortex.db.repos.appointments import AppointmentsRepo
 from neocortex.db.repos.call_logs import CallLogsRepo
 from neocortex.db.repos.call_tasks import CallTasksRepo
@@ -622,7 +624,12 @@ async def _cancellable_call_task(task_id: str, db: Any = Depends(get_db)) -> dic
 
 
 async def _dial_task(
-    env: Any, db: Any, task: dict[str, Any], *, lead_fallback: str
+    env: Any,
+    db: Any,
+    task: dict[str, Any],
+    *,
+    lead_fallback: str,
+    user: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     claimed = await CallTasksRepo(db).claim_for_dial(task["id"])
     if claimed is None:
@@ -647,6 +654,8 @@ async def _dial_task(
                 "consent_ref": claimed.get("consent_ref") or "",
                 "business_id": claimed.get("business_id") or "",
             },
+            staff_call=is_staff(user),
+            placed_by=str((user or {}).get("id") or ""),
         )
     except CallBlockedError as err:
         msg = error_text(err)
@@ -740,12 +749,15 @@ async def dial_call_task(
     task_id: str,
     request: Request,
     db: Any = Depends(get_db),
+    user: dict[str, Any] | None = Depends(session_user),
 ) -> Response:
     task = await CallTasksRepo(db).get(task_id)
     if not task:
         _fail("not found", 404)
     try:
-        updated, dispatched = await _dial_task(env=get_env(request), db=db, task=task, lead_fallback="there")
+        updated, dispatched = await _dial_task(
+            env=get_env(request), db=db, task=task, lead_fallback="there", user=user
+        )
         return json_response({"task": updated or task, "dispatch": dispatched})
     except ApiError:
         raise
@@ -822,6 +834,7 @@ async def dispatch_call(
     request: Request,
     _: None = Depends(_livekit_configured_400),
     body: DispatchCallBody = json_body(DispatchCallBody),
+    user: dict[str, Any] | None = Depends(session_user),
 ) -> Response:
     env = get_env(request)
     raw = body.model_dump()
@@ -839,7 +852,10 @@ async def dispatch_call(
     try:
         return json_response(
             await dispatch_outbound_call(
-                env, {**raw, "phone": parsed["phone"], "attempt": body.attempt or 1}
+                env,
+                {**raw, "phone": parsed["phone"], "attempt": body.attempt or 1},
+                staff_call=is_staff(user),
+                placed_by=str((user or {}).get("id") or ""),
             )
         )
     except CallBlockedError as err:

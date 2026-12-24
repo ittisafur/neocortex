@@ -70,6 +70,20 @@ class CallLogsRepo:
             ).first()
             return row_to_dict(row) if row is not None else None
 
+    async def called_since(self, phone_number: str, since_iso: str) -> bool:
+        """Whether a real call to this number was placed at or after `since_iso`."""
+        with self._db.session() as session:
+            row = session.execute(
+                select(CallLog.id)
+                .where(
+                    CallLog.phone_number == phone_number,
+                    CallLog.timestamp >= since_iso,
+                    CallLog.room.like("call-%"),
+                )
+                .limit(1)
+            ).first()
+            return row is not None
+
     async def list_by_rooms(self, rooms: list[str]) -> dict[str, dict[str, Any]]:
         """Newest call log per room. Chunks `IN` lists under D1's 100-param cap."""
         wanted = [room for room in rooms if room]
