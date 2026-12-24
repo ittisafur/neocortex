@@ -90,7 +90,7 @@ export function FunnelPage() {
                   const width = row.count > 0 ? Math.max(pct, 8) : 0;
                   return (
                     <li key={row.rawStage} className="grid gap-1 sm:grid-cols-[10rem_minmax(0,1fr)] sm:items-center sm:gap-3">
-                      <p className="text-sm text-foreground">{row.stage}</p>
+                      <p className="min-w-0 text-sm text-foreground wrap-anywhere break-words">{row.stage}</p>
                       <div className="flex min-w-0 items-center gap-2">
                         <div className="relative h-8 min-w-0 flex-1 bg-muted">
                           <svg

@@ -21,6 +21,8 @@ import type { Campaign, Job } from "@/lib/types";
 import { PageHeader } from "@/features/leads/PageHeader";
 import { NichePicker } from "@/features/leads/NichePicker";
 import { campaignNiches } from "@/features/leads/niches";
+import { DesktopOnly, EmptyRecord, PhoneOnly, RecordCard } from "@/features/phone/RecordCards";
+import { phoneFormButton, tapLink, wrapText } from "@/features/phone/wrap";
 import {
   CityMultiSelect,
   CountrySelect,
@@ -284,7 +286,7 @@ export function CampaignsPage() {
               />
             </div>
             <div className="flex justify-end md:col-span-2">
-              <Button type="submit" variant="accent" disabled={createCampaign.isPending}>
+              <Button type="submit" variant="accent" className={phoneFormButton} disabled={createCampaign.isPending}>
                 {createCampaign.isPending ? "Creating…" : "Create campaign"}
               </Button>
             </div>
@@ -311,73 +313,121 @@ export function CampaignsPage() {
       {campaigns.isPending ? (
         <ListSkeleton rows={6} className="reveal reveal-delay-2" />
       ) : (
-        <Card className="reveal reveal-delay-2 overflow-hidden">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Name</TableHead>
-                <TableHead>Industry</TableHead>
-                <TableHead>Where</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead>Actions</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={5} className="py-8 text-center text-muted-foreground">
-                    No campaigns yet. Create one above, then find leads.
-                  </TableCell>
-                </TableRow>
-              ) : (
-                rows.map((campaign) => {
-                  const geo = campaign.geography || {};
-                  const cities = geo.cities ?? [];
-                  const states = geo.states ?? [];
-                  const isDiscovering =
-                    discover.isPending && discover.variables === campaign.id;
-                  return (
-                    <TableRow key={campaign.id}>
-                      <TableCell>
-                        <Link
-                          to={`/leads/campaigns/${campaign.id}`}
-                          className="font-medium text-accent hover:underline"
-                        >
-                          {campaign.name}
-                        </Link>
-                      </TableCell>
-                      <TableCell className="max-w-48">
-                        <span className="block truncate" title={campaignNiches(campaign).join(", ")}>
-                          {campaignNiches(campaign).join(", ") || "—"}
-                        </span>
-                      </TableCell>
-                      <TableCell className="text-muted-foreground">
-                        {cities.join(", ") || states.join(", ") || "—"} ·{" "}
-                        <span title={geo.country ? intlCountryName(geo.country) : undefined}>
-                          {geo.country ? intlCountryName(geo.country) : "—"}
-                        </span>
-                      </TableCell>
-                      <TableCell>
-                        <Badge variant="outline">{campaignStatusLabel(campaign.status)}</Badge>
-                      </TableCell>
-                      <TableCell>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          disabled={isDiscovering}
-                          onClick={() => findLeads(campaign.id)}
-                        >
-                          {isDiscovering ? "Starting…" : "Find leads"}
-                        </Button>
+        <>
+          <PhoneOnly className="reveal reveal-delay-2">
+            {rows.length === 0 ? (
+              <EmptyRecord>No campaigns yet. Create one above, then find leads.</EmptyRecord>
+            ) : (
+              rows.map((campaign) => {
+                const geo = campaign.geography || {};
+                const cities = geo.cities ?? [];
+                const states = geo.states ?? [];
+                const isDiscovering = discover.isPending && discover.variables === campaign.id;
+                const where = `${cities.join(", ") || states.join(", ") || "—"} · ${
+                  geo.country ? intlCountryName(geo.country) : "—"
+                }`;
+                return (
+                  <RecordCard
+                    key={campaign.id}
+                    title={
+                      <Link
+                        to={`/leads/campaigns/${campaign.id}`}
+                        className={`${tapLink} font-medium text-accent hover:underline`}
+                      >
+                        {campaign.name}
+                      </Link>
+                    }
+                    fields={[
+                      { label: "Industry", value: campaignNiches(campaign).join(", ") || "—" },
+                      { label: "Where", value: where },
+                      {
+                        label: "Status",
+                        value: <Badge variant="outline">{campaignStatusLabel(campaign.status)}</Badge>,
+                      },
+                    ]}
+                    actions={
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={isDiscovering}
+                        onClick={() => findLeads(campaign.id)}
+                      >
+                        {isDiscovering ? "Starting…" : "Find leads"}
+                      </Button>
+                    }
+                  />
+                );
+              })
+            )}
+          </PhoneOnly>
+          <DesktopOnly>
+            <Card className="reveal reveal-delay-2 overflow-hidden">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Name</TableHead>
+                    <TableHead>Industry</TableHead>
+                    <TableHead>Where</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead>Actions</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {rows.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={5} className="py-8 text-center text-muted-foreground">
+                        No campaigns yet. Create one above, then find leads.
                       </TableCell>
                     </TableRow>
-                  );
-                })
-              )}
-            </TableBody>
-          </Table>
-        </Card>
+                  ) : (
+                    rows.map((campaign) => {
+                      const geo = campaign.geography || {};
+                      const cities = geo.cities ?? [];
+                      const states = geo.states ?? [];
+                      const isDiscovering =
+                        discover.isPending && discover.variables === campaign.id;
+                      return (
+                        <TableRow key={campaign.id}>
+                          <TableCell>
+                            <Link
+                              to={`/leads/campaigns/${campaign.id}`}
+                              className={`font-medium text-accent hover:underline ${wrapText}`}
+                            >
+                              {campaign.name}
+                            </Link>
+                          </TableCell>
+                          <TableCell className={wrapText}>
+                            {campaignNiches(campaign).join(", ") || "—"}
+                          </TableCell>
+                          <TableCell className={`text-muted-foreground ${wrapText}`}>
+                            {cities.join(", ") || states.join(", ") || "—"} ·{" "}
+                            <span title={geo.country ? intlCountryName(geo.country) : undefined}>
+                              {geo.country ? intlCountryName(geo.country) : "—"}
+                            </span>
+                          </TableCell>
+                          <TableCell>
+                            <Badge variant="outline">{campaignStatusLabel(campaign.status)}</Badge>
+                          </TableCell>
+                          <TableCell>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={isDiscovering}
+                              onClick={() => findLeads(campaign.id)}
+                            >
+                              {isDiscovering ? "Starting…" : "Find leads"}
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })
+                  )}
+                </TableBody>
+              </Table>
+            </Card>
+          </DesktopOnly>
+        </>
       )}
     </div>
   );

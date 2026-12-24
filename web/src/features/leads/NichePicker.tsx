@@ -57,6 +57,8 @@ export function NichePicker({
       searchPlaceholder="Search, or type your own…"
       emptyText="No matching niches."
       onCreate={(text) => {
+        const collapsed = text.trim().replace(/\s+/g, " ");
+        if (collapsed.length > 120) return { error: "Use 120 characters or fewer." };
         const name = normalizeNicheName(text);
         if (!name) return null;
         if (values.some((value) => fold(value) === fold(name))) return null;

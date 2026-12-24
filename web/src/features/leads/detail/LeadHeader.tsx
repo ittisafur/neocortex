@@ -26,6 +26,7 @@ import {
   stageLabel,
 } from "@/features/leads/detail/LeadBits";
 import type { LeadTabProps } from "@/features/leads/detail/useLeadDetail";
+import { tapLink, wrapText } from "@/features/phone/wrap";
 
 function Notice({
   tone,
@@ -45,8 +46,15 @@ function Notice({
 }
 
 function MetaSep() {
-  return <span aria-hidden="true">·</span>;
+  return (
+    <span aria-hidden="true" className="hidden sm:inline">
+      ·
+    </span>
+  );
 }
+
+const metaLinkClass =
+  `${tapLink} underline decoration-border underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40`;
 
 export function LeadHeader({ lead, data, brief }: LeadTabProps) {
   const business = data.business;
@@ -72,45 +80,35 @@ export function LeadHeader({ lead, data, brief }: LeadTabProps) {
     hasReviews ? `${formatInt(reviews)} ${reviews === 1 ? "review" : "reviews"}` : null,
   ].filter(Boolean);
 
-  const meta: ReactNode[] = [];
-  if (place) meta.push(<span key="place">{place}</span>);
-  if (ratingBits.length) meta.push(<span key="rating">{ratingBits.join(" · ")}</span>);
-  meta.push(<span key="stage">{stageLabel(business.lifecycle_status)}</span>);
+  const details: ReactNode[] = [];
+  if (place) details.push(<span key="place" className={wrapText}>{place}</span>);
+  if (ratingBits.length) details.push(<span key="rating">{ratingBits.join(" · ")}</span>);
+  details.push(<span key="stage">{stageLabel(business.lifecycle_status)}</span>);
+
+  const links: ReactNode[] = [];
   if (websiteLink) {
-    meta.push(
-      <a
-        key="website"
-        href={websiteLink}
-        target="_blank"
-        rel="noreferrer"
-        className="underline decoration-border underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-      >
+    links.push(
+      <a key="website" href={websiteLink} target="_blank" rel="noreferrer" className={metaLinkClass}>
         Website
       </a>,
     );
   } else if (website) {
-    meta.push(<span key="website">{website}</span>);
+    links.push(
+      <span key="website" className={wrapText}>
+        {website}
+      </span>,
+    );
   }
   if (mapsLink) {
-    meta.push(
-      <a
-        key="maps"
-        href={mapsLink}
-        target="_blank"
-        rel="noreferrer"
-        className="underline decoration-border underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-      >
+    links.push(
+      <a key="maps" href={mapsLink} target="_blank" rel="noreferrer" className={metaLinkClass}>
         Google Maps
       </a>,
     );
   }
   if (phone) {
-    meta.push(
-      <a
-        key="phone"
-        href={phoneHref(phone)}
-        className="underline decoration-border underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-      >
+    links.push(
+      <a key="phone" href={phoneHref(phone)} className={metaLinkClass}>
         {phone}
       </a>,
     );
@@ -123,31 +121,42 @@ export function LeadHeader({ lead, data, brief }: LeadTabProps) {
           <div className="min-w-0 flex-1">
             <Link
               to={backTo}
-              className="inline-flex items-center gap-1 text-sm font-medium text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+              className={`${tapLink} gap-1 text-sm font-medium text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40`}
             >
               <ArrowLeft className="size-4" aria-hidden="true" />
               Back to businesses
             </Link>
-            <h1 className="font-display mt-1 text-2xl font-semibold tracking-tight break-words">
+            <h1 className={`font-display mt-1 text-2xl font-semibold tracking-tight ${wrapText}`}>
               {business.name}
             </h1>
             <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground">
-              {meta.map((item, i) => (
-                <span key={i} className="inline-flex items-center gap-x-2">
+              {details.map((item, i) => (
+                <span key={i} className="inline-flex min-w-0 max-w-full items-center gap-x-2">
                   {i > 0 ? <MetaSep /> : null}
                   {item}
                 </span>
               ))}
             </p>
+            {links.length ? (
+              <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+                {links.map((item, i) => (
+                  <span key={i} className="inline-flex min-w-0 max-w-full items-center gap-x-2">
+                    {i > 0 ? <MetaSep /> : null}
+                    {item}
+                  </span>
+                ))}
+              </p>
+            ) : null}
           </div>
 
           {lead.canSpend ? (
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <span className="inline-flex">
+                  <span className="inline-flex w-full sm:w-auto">
                     <Button
                       type="button"
+                      className="w-full sm:w-auto"
                       disabled={lead.busy}
                       onClick={() => lead.updateLead()}
                     >
@@ -159,7 +168,7 @@ export function LeadHeader({ lead, data, brief }: LeadTabProps) {
               </Tooltip>
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <Button type="button" variant="outline" disabled={lead.busy}>
+                  <Button type="button" variant="outline" className="w-full sm:w-auto" disabled={lead.busy}>
                     More
                     <ChevronDown className="size-4" aria-hidden="true" />
                   </Button>
@@ -214,7 +223,7 @@ export function LeadHeader({ lead, data, brief }: LeadTabProps) {
                   Last run failed
                 </Badge>
               ) : null}
-              <h2 className="font-display min-w-0 text-xl font-semibold tracking-tight break-words">
+              <h2 className={`font-display min-w-0 text-xl font-semibold tracking-tight ${wrapText}`}>
                 {headline}
               </h2>
             </div>
@@ -222,7 +231,7 @@ export function LeadHeader({ lead, data, brief }: LeadTabProps) {
               <TooltipTrigger asChild>
                 <button
                   type="button"
-                  className="text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                  className="inline-flex min-h-10 items-center text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
                 >
                   Updated {formatRelative(brief.updated_at)}
                 </button>

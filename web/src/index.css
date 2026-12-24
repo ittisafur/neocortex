@@ -91,3 +91,42 @@ body {
 .reveal-delay-4 {
   animation-delay: 0.24s;
 }
+
+/* iPhones zoom in on any field with text under 16 px, and stay zoomed. */
+@media (max-width: 639px) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="image"]),
+  textarea,
+  select {
+    font-size: 1rem;
+  }
+}
+
+html.phone-panel-lock,
+html.phone-panel-lock body,
+html.phone-panel-lock main {
+  overflow: hidden;
+}
+
+[data-slot="phone-fullscreen"] {
+  top: var(--phone-vv-top, 0px);
+  height: var(--phone-vv-height, 100dvh);
+}
+
+/* On a phone, lists and menus sit at the bottom of the screen, not beside the button. */
+@media (max-width: 639px) {
+  [data-radix-popper-content-wrapper]:has(
+      > :is([data-slot="select-content"], [data-slot="dropdown-menu-content"])
+    ) {
+    position: fixed !important;
+    inset: auto 0 0 0 !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    transform: none !important;
+  }
+
+  [data-radix-popper-content-wrapper] > :is([data-slot="select-content"], [data-slot="dropdown-menu-content"]) {
+    width: 100% !important;
+    transform: none !important;
+  }
+}

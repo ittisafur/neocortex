@@ -10,6 +10,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { wrapSelectTrigger } from "@/features/phone/wrap";
 import { cn } from "@/lib/utils";
 
 /** Radix Select cannot use an empty string; map it only inside this control. */
@@ -69,7 +70,7 @@ export function ProfileSelect({
         value={value || EMPTY_VALUE}
         onValueChange={(next) => onChange(next === EMPTY_VALUE ? "" : next)}
       >
-        <SelectTrigger id={selectId} className="w-full">
+        <SelectTrigger id={selectId} className={wrapSelectTrigger}>
           <SelectValue placeholder={emptyText} />
         </SelectTrigger>
         <SelectContent>

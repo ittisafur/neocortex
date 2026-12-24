@@ -19,6 +19,7 @@ import { Label } from "@/components/ui/label";
 import { ListSkeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import type { CallTask } from "@/lib/types";
+import { wrapText } from "@/features/phone/wrap";
 
 function statusVariant(status: string): "accent" | "ok" | "warn" | "danger" | "outline" {
   if (status === "queued") return "accent";
@@ -132,13 +133,13 @@ function TaskCard({
       >
         <CardHeader className="pb-2">
           <div className="flex items-start justify-between gap-2">
-            <CardTitle className="text-base">
+            <CardTitle className={`text-base ${wrapText}`}>
               {task.lead_name || task.company_name || "Lead"}
             </CardTitle>
             <Badge variant={statusVariant(task.status)}>{statusLabel(task.status)}</Badge>
           </div>
           {!editing ? (
-            <CardDescription className="font-mono">{task.phone}</CardDescription>
+            <CardDescription className={`font-mono ${wrapText}`}>{task.phone}</CardDescription>
           ) : null}
         </CardHeader>
         <CardContent className="space-y-2 text-sm">
@@ -193,14 +194,15 @@ function TaskCard({
                 />
               </div>
               {saveError ? <p className="text-xs text-destructive">{saveError}</p> : null}
-              <div className="flex flex-wrap gap-2">
-                <Button type="submit" size="sm" variant="accent" disabled={patch.isPending}>
+              <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+                <Button type="submit" size="sm" variant="accent" className="w-full sm:w-auto" disabled={patch.isPending}>
                   Save
                 </Button>
                 <Button
                   type="button"
                   size="sm"
                   variant="outline"
+                  className="w-full sm:w-auto"
                   disabled={patch.isPending}
                   onClick={() => setEditing(false)}
                 >
@@ -210,21 +212,21 @@ function TaskCard({
             </form>
           ) : (
             <>
-              {task.company_name ? <p>{task.company_name}</p> : null}
+              {task.company_name ? <p className={wrapText}>{task.company_name}</p> : null}
               {task.messaging_angle ? (
-                <p className="text-muted-foreground">Angle: {task.messaging_angle}</p>
+                <p className={`text-muted-foreground ${wrapText}`}>Angle: {task.messaging_angle}</p>
               ) : null}
               {task.call_opener ? (
-                <p className="font-mono text-xs text-muted-foreground line-clamp-3">{task.call_opener}</p>
+                <p className={`font-mono text-xs text-muted-foreground ${wrapText}`}>{task.call_opener}</p>
               ) : null}
               {task.room ? (
-                <p className="font-mono text-xs text-muted-foreground">{task.room}</p>
+                <p className={`font-mono text-xs text-muted-foreground ${wrapText}`}>{task.room}</p>
               ) : null}
               {task.outcome ? <p>Outcome: {outcomeLabel(task.outcome)}</p> : null}
               {task.error ? <p className="text-destructive">{task.error}</p> : null}
               {editable && isDemo ? <DemoUnavailable className="pt-1 text-xs text-muted-foreground" /> : null}
               {editable && !isDemo ? (
-                <div className="flex flex-wrap gap-2 pt-1">
+                <div className="flex flex-col gap-2 pt-1 sm:flex-row sm:flex-wrap">
                   <Button
                     type="button"
                     size="sm"

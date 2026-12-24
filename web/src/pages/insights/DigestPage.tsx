@@ -89,13 +89,17 @@ export function DigestPage() {
           <Card className="reveal">
             <CardHeader>
               <CardTitle>Learnings</CardTitle>
-              <CardDescription>{data.atlasFeedbackHint}</CardDescription>
+              <CardDescription className="wrap-anywhere break-words">
+                {data.atlasFeedbackHint}
+              </CardDescription>
             </CardHeader>
             <CardContent>
               {(data.learnings || []).length ? (
                 <ul className="list-disc space-y-2 pl-5 text-sm text-foreground/80">
                   {(data.learnings || []).map((line) => (
-                    <li key={line}>{line}</li>
+                    <li key={line} className="wrap-anywhere break-words">
+                      {line}
+                    </li>
                   ))}
                 </ul>
               ) : (
@@ -155,7 +159,7 @@ export function DigestPage() {
                     key={a.angle}
                     className="flex flex-wrap items-baseline justify-between gap-2 border-b border-border/60 py-2 last:border-0"
                   >
-                    <span className="font-medium">{openingLabel(a.angle)}</span>
+                    <span className="min-w-0 font-medium wrap-anywhere break-words">{openingLabel(a.angle)}</span>
                     <span className="font-mono text-xs text-muted-foreground">{bits.join(" · ")}</span>
                   </div>
                 );
@@ -177,7 +181,7 @@ export function DigestPage() {
                     key={p.provider}
                     className="flex justify-between gap-2 border-b border-border/60 py-2 last:border-0"
                   >
-                    <span className="text-sm">{providerName(p.provider)}</span>
+                    <span className="min-w-0 text-sm wrap-anywhere break-words">{providerName(p.provider)}</span>
                     <span className="font-mono text-xs text-muted-foreground">
                       {formatUsd(p.cost_usd)}
                     </span>

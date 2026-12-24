@@ -6,6 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { api } from "@/lib/api";
 import { PageHeader } from "@/features/knowledge/PageHeader";
 import { ProfileSelect } from "@/features/knowledge/ProfileSelect";
+import { phoneFormButton, wrapText } from "@/features/phone/wrap";
 
 const NO_COMPANY_INFO = "NO_COMPANY_INFO";
 
@@ -119,6 +120,7 @@ export function SearchPage() {
               <Button
                 type="submit"
                 variant="accent"
+                className={phoneFormButton}
                 disabled={busy || !profileId || !question.trim()}
               >
                 {busy ? "Searching…" : "Search"}
@@ -138,7 +140,7 @@ export function SearchPage() {
             <CardContent>
               <ul className="space-y-3">
                 {snippets.map((snippet, i) => (
-                  <li key={i} className="border-l-2 border-primary/40 pl-3 text-sm whitespace-pre-wrap text-foreground/80">
+                  <li key={i} className={`border-l-2 border-primary/40 pl-3 text-sm whitespace-pre-wrap text-foreground/80 ${wrapText}`}>
                     {snippet}
                   </li>
                 ))}
@@ -157,7 +159,7 @@ export function SearchPage() {
                 {hits.map((hit, i) => (
                   <li key={hit.chunk_id || i} className="text-sm">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-medium text-foreground">
+                      <span className={`font-medium text-foreground ${wrapText}`}>
                         {hit.filename || `Match ${i + 1}`}
                       </span>
                       {typeof hit.score === "number" ? (
@@ -167,7 +169,7 @@ export function SearchPage() {
                       ) : null}
                     </div>
                     {hit.text ? (
-                      <p className="mt-1 line-clamp-4 text-muted-foreground">{hit.text}</p>
+                      <p className={`mt-1 text-muted-foreground ${wrapText}`}>{hit.text}</p>
                     ) : null}
                   </li>
                 ))}

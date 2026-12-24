@@ -50,7 +50,7 @@ export function PitchResult({
         <CardTitle id="pitch-heading">Pitch</CardTitle>
         <div className="flex flex-wrap items-center justify-between gap-2">
           {angleTitle ? (
-            <p className="text-sm text-muted-foreground">
+            <p className="min-w-0 text-sm text-muted-foreground wrap-anywhere break-words">
               Written for: {sentenceCase(angleTitle)}
             </p>
           ) : (

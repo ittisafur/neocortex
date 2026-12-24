@@ -27,6 +27,8 @@ import { JobStatusBanner } from "@/features/leads/JobStatusBanner";
 import type { CampaignStatsDto } from "@/features/leads/types";
 import { intlCountryName } from "@/features/location/geo";
 import { VerdictBadge } from "@/features/leads/brief/VerdictBadge";
+import { wrapTabsList } from "@/features/phone/tabs";
+import { tapLink, wrapText } from "@/features/phone/wrap";
 
 function jobTerminal(status: string | undefined): boolean {
   const s = (status || "").toLowerCase();
@@ -257,6 +259,7 @@ export function CampaignDetailPage() {
             <Button
               type="button"
               variant="accent"
+              className="w-full sm:w-auto"
               disabled={Boolean(busy) || running}
               onClick={() => findLeads()}
             >
@@ -269,6 +272,7 @@ export function CampaignDetailPage() {
             <Button
               type="button"
               variant="outline"
+              className="w-full sm:w-auto"
               disabled={Boolean(busy)}
               onClick={() => research.mutate()}
             >
@@ -290,13 +294,11 @@ export function CampaignDetailPage() {
       ) : null}
 
       <Tabs value={tab} onValueChange={setTab} className="gap-4">
-        <div className="-mx-1 overflow-x-auto px-1">
-          <TabsList variant="line" className="w-max">
-            <TabsTrigger value="leads">Leads</TabsTrigger>
-            <TabsTrigger value="progress">Progress</TabsTrigger>
-            <TabsTrigger value="settings">Settings</TabsTrigger>
-          </TabsList>
-        </div>
+        <TabsList variant="line" className={wrapTabsList}>
+          <TabsTrigger value="leads">Leads</TabsTrigger>
+          <TabsTrigger value="progress">Progress</TabsTrigger>
+          <TabsTrigger value="settings">Settings</TabsTrigger>
+        </TabsList>
 
         <TabsContent value="leads" className="space-y-4">
           {needsReview > 0 ? (
@@ -318,7 +320,7 @@ export function CampaignDetailPage() {
             <ListSkeleton rows={6} className="reveal reveal-delay-3" />
           ) : (
             <>
-              <div className="reveal reveal-delay-3 space-y-3 md:hidden">
+              <div className="reveal reveal-delay-3 space-y-3 sm:hidden">
                 {visibleRows.length ? (
                   visibleRows.map((biz) => {
                     const blocked = (biz.research_status || "") === "failed";
@@ -326,12 +328,12 @@ export function CampaignDetailPage() {
                       <Card key={biz.id}>
                         <CardContent className="p-4">
                           <Link
-                            className="font-semibold text-accent hover:underline"
+                            className={`${tapLink} font-semibold text-accent hover:underline`}
                             to={`/leads/businesses/${biz.id}`}
                           >
                             {biz.name}
                           </Link>
-                          <div className="mt-2 flex flex-nowrap items-center gap-2 overflow-x-auto">
+                          <div className="mt-2 flex flex-wrap items-center gap-2">
                             {biz.verdict ? (
                               <VerdictBadge verdict={biz.verdict} score={biz.verdict_score} />
                             ) : null}
@@ -343,10 +345,10 @@ export function CampaignDetailPage() {
                               </Badge>
                             )}
                           </div>
-                          <p className="mt-3 text-xs text-muted-foreground">
+                          <p className={`mt-3 text-xs text-muted-foreground ${wrapText}`}>
                             {formatLocation(biz)}
                           </p>
-                          <p className="mt-1 truncate text-xs text-muted-foreground">
+                          <p className={`mt-1 text-xs text-muted-foreground ${wrapText}`}>
                             {websiteDomain(biz.website_url)}
                           </p>
                         </CardContent>
@@ -377,7 +379,7 @@ export function CampaignDetailPage() {
                 )}
               </div>
 
-              <Card className="reveal reveal-delay-3 hidden overflow-hidden md:block">
+              <Card className="reveal reveal-delay-3 hidden overflow-hidden sm:block">
                 <Table>
                   <TableHeader>
                     <TableRow>
@@ -395,7 +397,7 @@ export function CampaignDetailPage() {
                         <TableRow key={biz.id}>
                           <TableCell>
                             <Link
-                              className="font-semibold text-accent hover:underline"
+                              className={`font-semibold text-accent hover:underline ${wrapText}`}
                               to={`/leads/businesses/${biz.id}`}
                             >
                               {biz.name}
@@ -409,7 +411,7 @@ export function CampaignDetailPage() {
                             )}
                           </TableCell>
                           <TableCell>{formatLocation(biz)}</TableCell>
-                          <TableCell className="max-w-xs truncate text-muted-foreground">
+                          <TableCell className={`max-w-xs text-muted-foreground ${wrapText}`}>
                             {websiteDomain(biz.website_url)}
                           </TableCell>
                           <TableCell>
@@ -517,7 +519,7 @@ export function CampaignDetailPage() {
                 <p className="text-xs font-semibold uppercase tracking-[0.12em] text-muted-foreground">
                   Name
                 </p>
-                <p className="mt-1 text-sm">{campaign.name}</p>
+                <p className={`mt-1 text-sm ${wrapText}`}>{campaign.name}</p>
               </div>
               <div>
                 <p className="text-xs font-semibold uppercase tracking-[0.12em] text-muted-foreground">
@@ -559,19 +561,19 @@ export function CampaignDetailPage() {
                 <p className="text-xs font-semibold uppercase tracking-[0.12em] text-muted-foreground">
                   States / regions
                 </p>
-                <p className="mt-1 text-sm">{geo.states?.join(", ") || "—"}</p>
+                <p className={`mt-1 text-sm ${wrapText}`}>{geo.states?.join(", ") || "—"}</p>
               </div>
               <div className="sm:col-span-2">
                 <p className="text-xs font-semibold uppercase tracking-[0.12em] text-muted-foreground">
                   Cities
                 </p>
-                <p className="mt-1 text-sm">{geo.cities?.join(", ") || "Any city in the selected area"}</p>
+                <p className={`mt-1 text-sm ${wrapText}`}>{geo.cities?.join(", ") || "Any city in the selected area"}</p>
               </div>
               <div className="sm:col-span-2">
                 <p className="text-xs font-semibold uppercase tracking-[0.12em] text-muted-foreground">
                   Description
                 </p>
-                <p className="mt-1 text-sm text-muted-foreground">
+                <p className={`mt-1 text-sm text-muted-foreground ${wrapText}`}>
                   {campaign.description || "No description."}
                 </p>
               </div>

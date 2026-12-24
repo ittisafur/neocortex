@@ -20,6 +20,8 @@ import {
 } from "@/features/leads/detail/DetailsCopy";
 import type { LeadTabProps } from "@/features/leads/detail/useLeadDetail";
 import type { LeadScoreDto, ResearchDto, SourceDto } from "@/features/leads/types";
+import { DesktopOnly, PhoneOnly, RecordCard } from "@/features/phone/RecordCards";
+import { wrapText } from "@/features/phone/wrap";
 
 type ResearchRecord = ResearchDto & {
   researched_at?: string;
@@ -71,7 +73,7 @@ function GeoCredit({ sources, businessSource }: { sources: SourceDto[]; business
         href="https://www.geoapify.com/"
         target="_blank"
         rel="noreferrer"
-        className="underline"
+        className="inline-flex min-h-10 items-center underline"
       >
         Geoapify
       </a>{" "}
@@ -80,7 +82,7 @@ function GeoCredit({ sources, businessSource }: { sources: SourceDto[]; business
         href="https://www.openstreetmap.org/copyright"
         target="_blank"
         rel="noreferrer"
-        className="underline"
+        className="inline-flex min-h-10 items-center underline"
       >
         © OpenStreetMap contributors
       </a>
@@ -153,7 +155,7 @@ export function DetailsTab({ lead, data, brief }: LeadTabProps) {
               </div>
               <div>
                 <dt className="font-medium text-muted-foreground">Title</dt>
-                <dd className="mt-0.5">{research.website_title || "No title recorded."}</dd>
+                <dd className={`mt-0.5 ${wrapText}`}>{research.website_title || "No title recorded."}</dd>
               </div>
               <div>
                 <dt className="font-medium text-muted-foreground">Summary</dt>
@@ -247,28 +249,50 @@ export function DetailsTab({ lead, data, brief }: LeadTabProps) {
         </CardHeader>
         <CardContent>
           {sources.length ? (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="normal-case tracking-normal">Source</TableHead>
-                  <TableHead className="normal-case tracking-normal">First seen</TableHead>
-                  <TableHead className="normal-case tracking-normal">Last seen</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
+            <>
+              <PhoneOnly>
                 {sources.map((source) => (
-                  <TableRow key={source.id}>
-                    <TableCell>{sourceName(source.provider)}</TableCell>
-                    <TableCell className="text-muted-foreground">
-                      {source.first_seen_at ? formatDay(source.first_seen_at) : "—"}
-                    </TableCell>
-                    <TableCell className="text-muted-foreground">
-                      {source.last_seen_at ? formatDay(source.last_seen_at) : "—"}
-                    </TableCell>
-                  </TableRow>
+                  <RecordCard
+                    key={source.id}
+                    title={sourceName(source.provider)}
+                    fields={[
+                      {
+                        label: "First seen",
+                        value: source.first_seen_at ? formatDay(source.first_seen_at) : "—",
+                      },
+                      {
+                        label: "Last seen",
+                        value: source.last_seen_at ? formatDay(source.last_seen_at) : "—",
+                      },
+                    ]}
+                  />
                 ))}
-              </TableBody>
-            </Table>
+              </PhoneOnly>
+              <DesktopOnly>
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead className="normal-case tracking-normal">Source</TableHead>
+                      <TableHead className="normal-case tracking-normal">First seen</TableHead>
+                      <TableHead className="normal-case tracking-normal">Last seen</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {sources.map((source) => (
+                      <TableRow key={source.id}>
+                        <TableCell>{sourceName(source.provider)}</TableCell>
+                        <TableCell className="text-muted-foreground">
+                          {source.first_seen_at ? formatDay(source.first_seen_at) : "—"}
+                        </TableCell>
+                        <TableCell className="text-muted-foreground">
+                          {source.last_seen_at ? formatDay(source.last_seen_at) : "—"}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </DesktopOnly>
+            </>
           ) : (
             <p className="text-sm text-muted-foreground">No sources recorded.</p>
           )}
@@ -307,11 +331,11 @@ export function DetailsTab({ lead, data, brief }: LeadTabProps) {
                 <span className="text-muted-foreground">Analysis date: </span>
                 {formatDay(brief.updated_at || brief.created_at)}
               </p>
-              <p>
+              <p className={wrapText}>
                 <span className="text-muted-foreground">Written by: </span>
                 {modelLabel(brief.models?.brief) || "Not recorded."}
               </p>
-              <p>
+              <p className={wrapText}>
                 <span className="text-muted-foreground">Checked by: </span>
                 {modelLabel(brief.models?.check) || "Not checked by a second model."}
               </p>

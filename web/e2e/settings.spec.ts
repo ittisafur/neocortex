@@ -1,4 +1,5 @@
 import { expect, test } from "./test";
+import { expectListedText } from "./helpers/page";
 import { openSignedIn } from "./helpers/session";
 import { adminUser, operatorUser } from "./fixtures/users";
 import { defaultVoiceSettings } from "./fixtures/voice";
@@ -41,8 +42,8 @@ test.describe("settings and users", () => {
     await page.getByLabel("Password").fill("long-enough");
     await page.getByRole("button", { name: "Create user" }).click();
 
-    await expect(page.getByRole("cell", { name: "sam.patel@example.test", exact: true })).toBeVisible();
-    await expect(page.getByRole("cell", { name: "Sam Patel" })).toBeVisible();
+    await expectListedText(page, "sam.patel@example.test");
+    await expectListedText(page, "Sam Patel");
     expect(api.requestsTo("POST", "/api/auth/users")).toHaveLength(1);
     expect(api.requestsTo("POST", "/api/auth/users")[0]?.body).toEqual({
       email: "sam.patel@example.test",
@@ -54,7 +55,7 @@ test.describe("settings and users", () => {
 
   test("delete asks first and only then removes the user", async ({ page, api }) => {
     await openSignedIn(page, api, "/settings/users", adminUser);
-    await expect(page.getByRole("cell", { name: operatorUser.email, exact: true })).toBeVisible();
+    await expectListedText(page, operatorUser.email);
 
     await page.getByRole("button", { name: `Delete ${operatorUser.email}` }).click();
     const dialog = page.getByRole("alertdialog");
@@ -64,11 +65,11 @@ test.describe("settings and users", () => {
 
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toHaveCount(0);
-    await expect(page.getByRole("cell", { name: operatorUser.email, exact: true })).toBeVisible();
+    await expectListedText(page, operatorUser.email);
 
     await page.getByRole("button", { name: `Delete ${operatorUser.email}` }).click();
     await page.getByRole("alertdialog").getByRole("button", { name: "Delete" }).click();
-    await expect(page.getByRole("cell", { name: operatorUser.email, exact: true })).toHaveCount(0);
+    await expect(page.getByText(operatorUser.email, { exact: true }).filter({ visible: true })).toHaveCount(0);
     expect(api.requestsTo("DELETE", `/api/auth/users/${operatorUser.id}`)).toHaveLength(1);
   });
 });

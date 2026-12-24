@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ApiError } from "@/lib/api";
 import { login, me } from "@/lib/auth";
+import { wrapText } from "@/features/phone/wrap";
 
 export function LoginPage() {
   const navigate = useNavigate();
@@ -69,7 +70,7 @@ export function LoginPage() {
           <h1 className="font-display text-2xl font-semibold tracking-tight text-foreground">
             Sign in
           </h1>
-          <CardDescription>Sign in to your Neocortex dashboard.</CardDescription>
+          <CardDescription className={wrapText}>Sign in to your Neocortex dashboard.</CardDescription>
         </CardHeader>
         <CardContent>
           <form className="space-y-4" onSubmit={onSubmit}>
@@ -96,7 +97,7 @@ export function LoginPage() {
               />
             </div>
             {errorMessage ? (
-              <p className="text-sm text-destructive" role="alert">
+              <p className={`text-sm text-destructive ${wrapText}`} role="alert">
                 {errorMessage}
               </p>
             ) : null}

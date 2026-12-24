@@ -2,6 +2,7 @@ import { Linkedin, Mail, Phone } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { outsideHref } from "@/features/leads/detail/LeadBits";
 import type { ContactDto } from "@/features/leads/types";
+import { tapLink, wrapText } from "@/features/phone/wrap";
 
 export type ContactRow = ContactDto & {
   email_status?: string;
@@ -149,7 +150,7 @@ export function ContactPerson({ contact }: { contact: ShownContact }) {
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="font-display text-sm font-semibold break-words">{contact.title}</h3>
+            <h3 className={`font-display text-sm font-semibold ${wrapText}`}>{contact.title}</h3>
             {contact.main ? (
               <Badge variant="accent" className="normal-case tracking-normal">
                 Main contact
@@ -183,7 +184,7 @@ export function ContactPerson({ contact }: { contact: ShownContact }) {
             <a
               href={`mailto:${contact.email}`}
               aria-label={`Email ${contact.title}: ${contact.email}`}
-              className="inline-flex max-w-full items-center gap-1 break-all underline decoration-border underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+              className={`${tapLink} max-w-full gap-1 break-all underline decoration-border underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40`}
             >
               <Mail className="size-3.5 shrink-0" aria-hidden="true" />
               {contact.email}
@@ -193,7 +194,7 @@ export function ContactPerson({ contact }: { contact: ShownContact }) {
             <a
               href={telHref(contact.phone)}
               aria-label={`Call ${contact.title}: ${contact.phone}`}
-              className="inline-flex items-center gap-1 underline decoration-border underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+              className={`${tapLink} gap-1 underline decoration-border underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40`}
             >
               <Phone className="size-3.5 shrink-0" aria-hidden="true" />
               {contact.phone}
@@ -205,7 +206,7 @@ export function ContactPerson({ contact }: { contact: ShownContact }) {
               target="_blank"
               rel="noreferrer"
               aria-label={`Open LinkedIn for ${contact.title}`}
-              className="inline-flex items-center gap-1 underline decoration-border underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+              className={`${tapLink} gap-1 underline decoration-border underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40`}
             >
               <Linkedin className="size-3.5 shrink-0" aria-hidden="true" />
               LinkedIn

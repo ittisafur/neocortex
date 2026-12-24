@@ -14,6 +14,8 @@ import {
 import { ListSkeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import type { Appointment } from "@/lib/types";
+import { DesktopOnly, EmptyRecord, PhoneOnly, RecordCard } from "@/features/phone/RecordCards";
+import { wrapText } from "@/features/phone/wrap";
 
 type AppointmentWithCall = Appointment & { call_id?: string | null };
 
@@ -48,50 +50,84 @@ export function BookingsPage() {
       {bookings.isPending ? (
         <ListSkeleton rows={8} />
       ) : (
-        <Card>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Name</TableHead>
-                <TableHead>Phone</TableHead>
-                <TableHead>Date</TableHead>
-                <TableHead>Time</TableHead>
-                <TableHead>Service</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead>From a call</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {(bookings.data || []).map((row) => (
-                <TableRow key={row.id}>
-                  <TableCell className="font-medium">{row.name}</TableCell>
-                  <TableCell className="font-mono text-xs">{row.phone}</TableCell>
-                  <TableCell className="font-mono text-xs">{row.date}</TableCell>
-                  <TableCell className="font-mono text-xs">
-                    {row.time}
-                    {row.timezone ? (
-                      <span className="ml-1 text-muted-foreground">{row.timezone}</span>
-                    ) : null}
-                  </TableCell>
-                  <TableCell>{row.service || "—"}</TableCell>
-                  <TableCell>
-                    <Badge variant={row.status === "booked" ? "ok" : "outline"}>
-                      {bookingStatusLabel(row.status || "")}
-                    </Badge>
-                  </TableCell>
-                  <TableCell className="text-sm text-muted-foreground">
-                    {row.call_id ? "Yes" : "—"}
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-          {!(bookings.data || []).length ? (
-            <p className="p-4 text-sm text-muted-foreground">
-              No bookings yet. When a call books a time, it shows up here.
-            </p>
-          ) : null}
-        </Card>
+        <>
+          <PhoneOnly>
+            {(bookings.data || []).length ? (
+              (bookings.data || []).map((row) => (
+                <RecordCard
+                  key={row.id}
+                  title={row.name}
+                  fields={[
+                    { label: "Phone", value: row.phone },
+                    { label: "Date", value: row.date },
+                    {
+                      label: "Time",
+                      value: `${row.time}${row.timezone ? ` ${row.timezone}` : ""}`,
+                    },
+                    { label: "Service", value: row.service || "—" },
+                    {
+                      label: "Status",
+                      value: (
+                        <Badge variant={row.status === "booked" ? "ok" : "outline"}>
+                          {bookingStatusLabel(row.status || "")}
+                        </Badge>
+                      ),
+                    },
+                    { label: "From a call", value: row.call_id ? "Yes" : "—" },
+                  ]}
+                />
+              ))
+            ) : (
+              <EmptyRecord>No bookings yet. When a call books a time, it shows up here.</EmptyRecord>
+            )}
+          </PhoneOnly>
+          <DesktopOnly>
+            <Card>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Name</TableHead>
+                    <TableHead>Phone</TableHead>
+                    <TableHead>Date</TableHead>
+                    <TableHead>Time</TableHead>
+                    <TableHead>Service</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead>From a call</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {(bookings.data || []).map((row) => (
+                    <TableRow key={row.id}>
+                      <TableCell className={`font-medium ${wrapText}`}>{row.name}</TableCell>
+                      <TableCell className={`font-mono text-xs ${wrapText}`}>{row.phone}</TableCell>
+                      <TableCell className="font-mono text-xs">{row.date}</TableCell>
+                      <TableCell className="font-mono text-xs">
+                        {row.time}
+                        {row.timezone ? (
+                          <span className="ml-1 text-muted-foreground">{row.timezone}</span>
+                        ) : null}
+                      </TableCell>
+                      <TableCell className={wrapText}>{row.service || "—"}</TableCell>
+                      <TableCell>
+                        <Badge variant={row.status === "booked" ? "ok" : "outline"}>
+                          {bookingStatusLabel(row.status || "")}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-sm text-muted-foreground">
+                        {row.call_id ? "Yes" : "—"}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+              {!(bookings.data || []).length ? (
+                <p className="p-4 text-sm text-muted-foreground">
+                  No bookings yet. When a call books a time, it shows up here.
+                </p>
+              ) : null}
+            </Card>
+          </DesktopOnly>
+        </>
       )}
     </div>
   );

@@ -12,6 +12,7 @@ import { PitchTab } from "@/features/leads/detail/PitchTab";
 import { QualificationTab } from "@/features/leads/detail/QualificationTab";
 import { ServicesTab } from "@/features/leads/detail/ServicesTab";
 import { type LeadTabProps, useLeadDetail } from "@/features/leads/detail/useLeadDetail";
+import { wrapTabsList } from "@/features/phone/tabs";
 
 /** In the order a lead is worked: decide, open, sell, write, reach, then background. */
 const TABS = [
@@ -40,15 +41,6 @@ export function BusinessDetailPage() {
       { replace: true },
     );
   }
-
-  // On a phone the tabs scroll sideways: keep the open one in view.
-  const tabBar = useRef<HTMLDivElement>(null);
-  const loaded = Boolean(lead.detail.data);
-  useEffect(() => {
-    tabBar.current
-      ?.querySelector('[data-state="active"]')
-      ?.scrollIntoView({ block: "nearest", inline: "center" });
-  }, [tab, loaded]);
 
   // A finished pitch opens where it can be read.
   const wasWriting = useRef<string | null>(null);
@@ -89,19 +81,17 @@ export function BusinessDetailPage() {
       ) : null}
 
       <Tabs value={tab} onValueChange={openTab} className="gap-4">
-        <div ref={tabBar} className="-mx-1 overflow-x-auto px-1">
-          <TabsList variant="line" className="w-max">
-            {TABS.map((t) => {
-              const count = "count" in t ? t.count(props) : undefined;
-              return (
-                <TabsTrigger key={t.value} value={t.value}>
-                  {t.label}
-                  {count ? <span className="text-xs text-muted-foreground">{count}</span> : null}
-                </TabsTrigger>
-              );
-            })}
-          </TabsList>
-        </div>
+        <TabsList variant="line" className={wrapTabsList}>
+          {TABS.map((t) => {
+            const count = "count" in t ? t.count(props) : undefined;
+            return (
+              <TabsTrigger key={t.value} value={t.value}>
+                {t.label}
+                {count ? <span className="text-xs text-muted-foreground">{count}</span> : null}
+              </TabsTrigger>
+            );
+          })}
+        </TabsList>
         {TABS.map(({ value, View }) => (
           <TabsContent key={value} value={value}>
             <View {...props} />

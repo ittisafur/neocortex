@@ -52,3 +52,19 @@ export async function chooseOption(page: Page, name: string, option: string) {
   await page.getByRole("combobox", { name }).click();
   await page.getByRole("option", { name: option }).click();
 }
+
+/** Phone layout hides Verdict, Service, and Campaign behind More filters. */
+export async function chooseLeadFilter(page: Page, name: string, option: string) {
+  const combo = page.getByRole("combobox", { name });
+  const openedSheet = !(await combo.isVisible());
+  if (openedSheet) {
+    await page.getByRole("button", { name: /More filters/ }).click();
+    await expect(page.getByRole("heading", { name: "More filters" })).toBeVisible();
+  }
+  await chooseOption(page, name, option);
+  if (openedSheet) await page.keyboard.press("Escape");
+}
+
+export async function expectListedText(page: Page, text: string) {
+  await expect(page.getByText(text, { exact: true }).filter({ visible: true })).toBeVisible();
+}

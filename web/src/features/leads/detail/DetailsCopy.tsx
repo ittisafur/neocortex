@@ -13,7 +13,9 @@ export function LongText({ text, empty = "—" }: { text: string; empty?: string
   const long = body.length > 280;
   return (
     <div>
-      <p className={`whitespace-pre-wrap text-sm text-foreground ${long && !open ? "line-clamp-4" : ""}`}>
+      <p
+        className={`whitespace-pre-wrap wrap-anywhere break-words text-sm text-foreground ${long && !open ? "sm:line-clamp-4" : ""}`}
+      >
         {body}
       </p>
       {long ? (
@@ -21,7 +23,7 @@ export function LongText({ text, empty = "—" }: { text: string; empty?: string
           type="button"
           variant="ghost"
           size="sm"
-          className="mt-1 h-8 px-0"
+          className="mt-1 hidden h-8 px-0 sm:inline-flex"
           onClick={() => setOpen((v) => !v)}
         >
           {open ? "Show less" : "Show more"}

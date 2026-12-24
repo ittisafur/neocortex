@@ -1,6 +1,6 @@
 import { expect, test } from "./test";
 import { openSignedIn } from "./helpers/session";
-import { chooseOption } from "./helpers/page";
+import { chooseLeadFilter, chooseOption } from "./helpers/page";
 import { businesses } from "./fixtures/businesses";
 import { portlandBakeries } from "./fixtures/campaigns";
 import { POSSIBLE_LEAD_NAME, STRONG_LEAD_NAME } from "./fixtures/catalog";
@@ -24,20 +24,20 @@ test.describe("businesses", () => {
   test("verdict, service, and campaign filters reach the API", async ({ page, api }) => {
     await openBusinesses(page, api);
 
-    await chooseOption(page, "Verdict", "Strong");
+    await chooseLeadFilter(page, "Verdict", "Strong");
     await expect(page).toHaveURL(/verdict=strong/);
     await expect.poll(() => api.lastBusinessesQuery().get("verdict")).toBe("strong");
     await expect(page.getByRole("link", { name: STRONG_LEAD_NAME })).toBeVisible();
     await expect(page.getByRole("link", { name: POSSIBLE_LEAD_NAME })).toHaveCount(0);
 
-    await chooseOption(page, "Verdict", "Any");
-    await chooseOption(page, "Service", "Website");
+    await chooseLeadFilter(page, "Verdict", "Any");
+    await chooseLeadFilter(page, "Service", "Website");
     await expect(page).toHaveURL(/service=website/);
     await expect.poll(() => api.lastBusinessesQuery().get("service")).toBe("website");
     await expect(page.getByRole("link", { name: STRONG_LEAD_NAME })).toBeVisible();
 
-    await chooseOption(page, "Service", "Any");
-    await chooseOption(page, "Campaign", portlandBakeries.name);
+    await chooseLeadFilter(page, "Service", "Any");
+    await chooseLeadFilter(page, "Campaign", portlandBakeries.name);
     await expect(page).toHaveURL(new RegExp(`campaign_id=${portlandBakeries.id}`));
     await expect.poll(() => api.lastBusinessesQuery().get("campaign_id")).toBe(portlandBakeries.id);
     await expect(page.getByRole("link", { name: STRONG_LEAD_NAME })).toBeVisible();
@@ -98,7 +98,7 @@ test.describe("businesses", () => {
     await expect(page).toHaveURL(/offset=50/);
     await expect.poll(() => api.lastBusinessesQuery().get("offset")).toBe("50");
 
-    await chooseOption(page, "Verdict", "Strong");
+    await chooseLeadFilter(page, "Verdict", "Strong");
     await expect(page).toHaveURL(/verdict=strong/);
     await expect(page).not.toHaveURL(/offset=/);
     await expect.poll(() => api.lastBusinessesQuery().get("offset")).toBe("0");

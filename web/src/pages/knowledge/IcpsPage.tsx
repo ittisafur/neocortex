@@ -9,12 +9,13 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { PanelSkeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Collapsible, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { NichePicker } from "@/features/leads/NichePicker";
 import { errMessage } from "@/features/voice/err";
 import { PageHeader } from "@/features/knowledge/PageHeader";
 import { ProfileSelect } from "@/features/knowledge/ProfileSelect";
 import { DemoUnavailable } from "@/components/DemoUnavailable";
+import { wrapTabsList } from "@/features/phone/tabs";
+import { phoneFormButton, wrapText } from "@/features/phone/wrap";
 import { api } from "@/lib/api";
 import { useIsDemo } from "@/lib/useCurrentUser";
 import type { Campaign, Icp, Job } from "@/lib/types";
@@ -28,24 +29,7 @@ type IcpRow = Icp & {
 };
 
 function IcpPrompt({ prompt }: { prompt: string }) {
-  const [open, setOpen] = useState(false);
-  const long = prompt.length > 140;
-  return (
-    <Collapsible open={open} onOpenChange={setOpen}>
-      <p
-        className={`mt-1 text-sm text-muted-foreground ${open || !long ? "" : "line-clamp-2"}`}
-      >
-        {prompt}
-      </p>
-      {long ? (
-        <CollapsibleTrigger asChild>
-          <Button type="button" variant="ghost" size="sm" className="mt-1 px-0">
-            {open ? "Show less" : "Show full description"}
-          </Button>
-        </CollapsibleTrigger>
-      ) : null}
-    </Collapsible>
-  );
+  return <p className="mt-1 text-sm text-muted-foreground wrap-anywhere break-words">{prompt}</p>;
 }
 
 function statusLabel(status: string): string {
@@ -107,11 +91,15 @@ function FindLeads({ icp, industries }: { icp: IcpRow; industries: string[] }) {
         type="button"
         size="sm"
         variant="outline"
-        disabled={create.isPending}
+        className="w-full sm:w-auto"
+        disabled={create.isPending || picked.length === 0}
         onClick={() => create.mutate()}
       >
         {create.isPending ? "Starting…" : "Find leads"}
       </Button>
+      {picked.length === 0 ? (
+        <p className="text-xs text-muted-foreground">Pick a niche first.</p>
+      ) : null}
       {create.isError ? (
         <p className="text-sm text-destructive">{errMessage(create.error)}</p>
       ) : null}
@@ -181,7 +169,7 @@ export function IcpsPage() {
       />
 
       <Tabs value={tab} onValueChange={setTab} className="gap-4">
-        <TabsList variant="line">
+        <TabsList variant="line" className={wrapTabsList}>
           <TabsTrigger value="saved">Saved</TabsTrigger>
           <TabsTrigger value="create">Create</TabsTrigger>
         </TabsList>
@@ -234,6 +222,7 @@ export function IcpsPage() {
                     <Button
                       type="submit"
                       variant="accent"
+                      className={phoneFormButton}
                       disabled={generate.isPending || !profileId || !prompt.trim()}
                     >
                       {generate.isPending ? "Creating…" : "Create"}
@@ -292,7 +281,7 @@ export function IcpsPage() {
                         <div className="flex flex-wrap items-start justify-between gap-3">
                           <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-2">
-                              <h2 className="font-medium text-foreground">
+                              <h2 className={`font-medium text-foreground ${wrapText}`}>
                                 {icp.title || "Untitled target customer"}
                               </h2>
                               <Badge variant={icp.status === "approved" ? "ok" : "outline"}>
@@ -303,10 +292,10 @@ export function IcpsPage() {
                               </span>
                             </div>
                             <IcpPrompt prompt={icp.prompt} />
-                            <p className="mt-2 text-sm text-muted-foreground">
+                            <p className={`mt-2 text-sm text-muted-foreground ${wrapText}`}>
                               {industries?.join(", ") || "No industries listed"}
                             </p>
-                            <p className="mt-1 text-sm text-foreground/80">
+                            <p className={`mt-1 text-sm text-foreground/80 ${wrapText}`}>
                               Searches in:{" "}
                               {(icp.icp?.geographies ?? [])
                                 .map((g) => [g.city, g.state, g.country].filter(Boolean).join(", "))
@@ -314,7 +303,7 @@ export function IcpsPage() {
                                 .join("; ") || "no location set"}
                             </p>
                           </div>
-                          <div className="flex flex-wrap gap-2">
+                          <div className="flex w-full flex-wrap gap-2 sm:w-auto">
                             {icp.status !== "approved" ? (
                               isDemo ? (
                                 <DemoUnavailable className="text-xs text-muted-foreground" />

@@ -1,12 +1,45 @@
 import * as React from "react"
+import { createPortal } from "react-dom"
 import { cn } from "@/lib/utils"
 import { CheckIcon, ChevronDownIcon, ChevronUpIcon } from "lucide-react"
 import { Select as SelectPrimitive } from "radix-ui"
+import { useIsPhone } from "@/lib/useIsPhone"
+import { useTapGesture } from "@/components/ui/tap-open"
+import { PhoneDim, useKeepOpenOnResize } from "@/components/ui/phone-panel"
+
+const SelectOpenContext = React.createContext<{
+  open: boolean
+  setOpen: (open: boolean) => void
+}>({ open: false, setOpen: () => {} })
 
 function Select({
+  open: openProp,
+  defaultOpen,
+  onOpenChange,
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Root>) {
-  return <SelectPrimitive.Root data-slot="select" {...props} />
+  const phone = useIsPhone()
+  const [uncontrolled, setUncontrolled] = React.useState(defaultOpen ?? false)
+  const open = openProp ?? uncontrolled
+  const setOpen = React.useCallback(
+    (next: boolean) => {
+      if (openProp === undefined) setUncontrolled(next)
+      onOpenChange?.(next)
+    },
+    [openProp, onOpenChange],
+  )
+  useKeepOpenOnResize(phone, open)
+
+  return (
+    <SelectOpenContext.Provider value={{ open, setOpen }}>
+      <SelectPrimitive.Root
+        data-slot="select"
+        open={open}
+        onOpenChange={setOpen}
+        {...props}
+      />
+    </SelectOpenContext.Provider>
+  )
 }
 
 function SelectGroup({
@@ -25,18 +58,50 @@ function SelectTrigger({
   className,
   size = "default",
   children,
+  onPointerDown,
+  onPointerMove,
+  onPointerUp,
+  onPointerCancel,
+  onClick,
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Trigger> & {
   size?: "sm" | "default"
 }) {
+  const tap = useTapGesture()
+
   return (
     <SelectPrimitive.Trigger
       data-slot="select-trigger"
       data-size={size}
       className={cn(
         "flex h-9 w-full min-w-0 max-w-full items-center justify-between gap-2 overflow-hidden rounded-md border border-input bg-transparent px-3 py-2 text-sm whitespace-nowrap shadow-xs transition-[color,box-shadow] outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 data-[placeholder]:text-muted-foreground data-[size=default]:h-9 data-[size=sm]:h-8 *:data-[slot=select-value]:min-w-0 *:data-[slot=select-value]:flex-1 *:data-[slot=select-value]:truncate *:data-[slot=select-value]:overflow-hidden *:data-[slot=select-value]:line-clamp-1 *:data-[slot=select-value]:flex *:data-[slot=select-value]:items-center *:data-[slot=select-value]:gap-2 dark:bg-input/30 dark:hover:bg-input/50 dark:aria-invalid:ring-destructive/40 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 [&_svg:not([class*='text-'])]:text-muted-foreground",
+        "max-sm:min-h-10 max-sm:active:bg-panel",
         className
       )}
+      onPointerDown={(event) => {
+        tap.onPointerDown(event)
+        onPointerDown?.(event)
+      }}
+      onPointerMove={(event) => {
+        tap.onPointerMove(event)
+        onPointerMove?.(event)
+      }}
+      onPointerUp={(event) => {
+        tap.onPointerUp()
+        onPointerUp?.(event)
+      }}
+      onPointerCancel={(event) => {
+        tap.onPointerCancel()
+        onPointerCancel?.(event)
+      }}
+      onClick={(event) => {
+        if (tap.consumeDrag()) {
+          event.preventDefault()
+          event.stopPropagation()
+          return
+        }
+        onClick?.(event)
+      }}
       {...props}
     >
       {children}
@@ -54,17 +119,28 @@ function SelectContent({
   align = "center",
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Content>) {
+  const phone = useIsPhone()
+  const { open, setOpen } = React.useContext(SelectOpenContext)
+  const resolvedPosition = phone ? "popper" : position
+
   return (
-    <SelectPrimitive.Portal>
+    <>
+      {phone && open && typeof document !== "undefined"
+        ? createPortal(<PhoneDim onClose={() => setOpen(false)} />, document.body)
+        : null}
+      <SelectPrimitive.Portal>
       <SelectPrimitive.Content
         data-slot="select-content"
         className={cn(
           "relative z-50 max-h-(--radix-select-content-available-height) min-w-[8rem] origin-(--radix-select-content-transform-origin) overflow-x-hidden overflow-y-auto rounded-md border bg-popover text-popover-foreground shadow-md data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95",
-          position === "popper" &&
+          resolvedPosition === "popper" &&
+            !phone &&
             "data-[side=bottom]:translate-y-1 data-[side=left]:-translate-x-1 data-[side=right]:translate-x-1 data-[side=top]:-translate-y-1",
+          phone &&
+            "max-h-[70dvh] w-full min-w-0 translate-x-0 translate-y-0 rounded-none border-x-0 border-b-0 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-md",
           className
         )}
-        position={position}
+        position={resolvedPosition}
         align={align}
         {...props}
       >
@@ -72,8 +148,9 @@ function SelectContent({
         <SelectPrimitive.Viewport
           className={cn(
             "p-1",
-            position === "popper" &&
-              "h-[var(--radix-select-trigger-height)] w-full min-w-[var(--radix-select-trigger-width)] scroll-my-1"
+            resolvedPosition === "popper" &&
+              "h-[var(--radix-select-trigger-height)] w-full min-w-[var(--radix-select-trigger-width)] scroll-my-1",
+            phone && "h-auto max-h-[calc(70dvh-1rem)] w-full min-w-0 overflow-y-auto overscroll-contain"
           )}
         >
           {children}
@@ -81,6 +158,7 @@ function SelectContent({
         <SelectScrollDownButton />
       </SelectPrimitive.Content>
     </SelectPrimitive.Portal>
+    </>
   )
 }
 
@@ -107,6 +185,7 @@ function SelectItem({
       data-slot="select-item"
       className={cn(
         "relative flex w-full cursor-default items-center gap-2 rounded-sm py-1.5 pr-8 pl-2 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 [&_svg:not([class*='text-'])]:text-muted-foreground *:[span]:last:flex *:[span]:last:items-center *:[span]:last:gap-2",
+        "max-sm:min-h-11 max-sm:rounded-none max-sm:py-2.5 max-sm:active:bg-accent/20",
         className
       )}
       {...props}

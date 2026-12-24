@@ -19,6 +19,9 @@ import { errMessage } from "@/features/voice/err";
 import { PageHeader } from "@/features/knowledge/PageHeader";
 import { ProfileSelect } from "@/features/knowledge/ProfileSelect";
 import { DemoUnavailable } from "@/components/DemoUnavailable";
+import { EmptyRecord, PhoneOnly, RecordCard } from "@/features/phone/RecordCards";
+import { useIsPhone } from "@/lib/useIsPhone";
+import { phoneFormButton, wrapText } from "@/features/phone/wrap";
 import { api } from "@/lib/api";
 import { useIsDemo } from "@/lib/useCurrentUser";
 import type { KnowledgeDocument, Job } from "@/lib/types";
@@ -69,6 +72,7 @@ type EditDraft = {
 export function DocumentsPage() {
   const qc = useQueryClient();
   const isDemo = useIsDemo();
+  const isPhone = useIsPhone();
   const [params, setParams] = useSearchParams();
   const profileId = params.get("profile_id") ?? "";
   const [file, setFile] = useState<File | null>(null);
@@ -189,6 +193,72 @@ export function DocumentsPage() {
 
   const tableColSpan = 6;
 
+  function statusBadge(doc: KnowledgeDocument) {
+    const label = documentStatusLabel(doc.status);
+    return (
+      <Badge variant={label === "Ready" ? "ok" : label === "Could not index" ? "danger" : "outline"}>
+        {label}
+      </Badge>
+    );
+  }
+
+  function editForm(doc: KnowledgeDocument) {
+    if (!editDraft || editDraft.documentId !== doc.id) return null;
+    return (
+      <form onSubmit={handleSaveEdit} className="grid gap-4 md:grid-cols-2">
+        <div className="space-y-1.5">
+          <Label htmlFor={`edit-filename-${doc.id}`}>Filename</Label>
+          <Input
+            id={`edit-filename-${doc.id}`}
+            value={editDraft.filename}
+            onChange={(e) => setEditDraft({ ...editDraft, filename: e.target.value })}
+            required
+          />
+        </div>
+        <ProfileSelect
+          id={`edit-profile-${doc.id}`}
+          value={editDraft.profileId}
+          onChange={(id) => setEditDraft({ ...editDraft, profileId: id })}
+        />
+        <div className="space-y-1.5 md:col-span-2">
+          <Label htmlFor={`edit-file-${doc.id}`}>Replace file (optional)</Label>
+          <Input
+            id={`edit-file-${doc.id}`}
+            type="file"
+            accept=".pdf,.txt,application/pdf,text/plain"
+            onChange={(e) =>
+              setEditDraft({
+                ...editDraft,
+                replaceFile: e.target.files?.[0] ?? null,
+              })
+            }
+          />
+        </div>
+        <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap md:col-span-2">
+          <Button
+            type="submit"
+            variant="accent"
+            className={phoneFormButton}
+            disabled={
+              patchDocument.isPending || !editDraft.filename.trim() || !editDraft.profileId
+            }
+          >
+            {patchDocument.isPending ? "Saving…" : "Save and re-index"}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            className={phoneFormButton}
+            disabled={patchDocument.isPending}
+            onClick={() => setEditDraft(null)}
+          >
+            Cancel
+          </Button>
+        </div>
+      </form>
+    );
+  }
+
   return (
     <div className="space-y-8">
       <PageHeader
@@ -215,6 +285,7 @@ export function DocumentsPage() {
               <Button
                 type="submit"
                 variant="accent"
+                className={phoneFormButton}
                 disabled={upload.isPending || !profileId || !file}
               >
                 {upload.isPending ? "Uploading…" : "Upload"}
@@ -242,6 +313,47 @@ export function DocumentsPage() {
 
       {profileId && documentsQuery.isPending ? (
         <ListSkeleton rows={5} className="reveal reveal-delay-2" />
+      ) : isPhone ? (
+        <PhoneOnly className="reveal reveal-delay-2">
+          {!profileId ? (
+            <EmptyRecord>Choose a profile to view documents.</EmptyRecord>
+          ) : documents.length === 0 ? (
+            <EmptyRecord>No documents yet. Upload a PDF or text file above.</EmptyRecord>
+          ) : (
+            documents.map((doc) => (
+              <div key={doc.id} className="space-y-3">
+                <RecordCard
+                  title={doc.filename}
+                  fields={[
+                    { label: "Type", value: doc.content_type || "—" },
+                    { label: "Size", value: `${doc.byte_size?.toLocaleString() ?? "—"} B` },
+                    { label: "Status", value: statusBadge(doc) },
+                    { label: "Uploaded", value: doc.uploaded_at?.slice(0, 19) || "—" },
+                  ]}
+                  actions={
+                    isDemo ? (
+                      <span className="text-xs text-muted-foreground">Not available in demo accounts</span>
+                    ) : (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={Boolean(editDraft && editDraft.documentId !== doc.id)}
+                        onClick={() => startEdit(doc)}
+                      >
+                        Edit
+                      </Button>
+                    )
+                  }
+                />
+                {editDraft?.documentId === doc.id ? (
+                  <Card>
+                    <CardContent className="bg-muted/40 p-4">{editForm(doc)}</CardContent>
+                  </Card>
+                ) : null}
+              </div>
+            ))
+          )}
+        </PhoneOnly>
       ) : (
         <Card className="reveal reveal-delay-2 overflow-hidden">
           <Table>
@@ -272,26 +384,14 @@ export function DocumentsPage() {
                 documents.map((doc) => (
                   <Fragment key={doc.id}>
                     <TableRow>
-                      <TableCell className="font-medium">{doc.filename}</TableCell>
-                      <TableCell className="font-mono text-xs text-muted-foreground">
+                      <TableCell className={`font-medium ${wrapText}`}>{doc.filename}</TableCell>
+                      <TableCell className={`font-mono text-xs text-muted-foreground ${wrapText}`}>
                         {doc.content_type || "—"}
                       </TableCell>
                       <TableCell className="font-mono text-xs">
                         {doc.byte_size?.toLocaleString() ?? "—"} B
                       </TableCell>
-                      <TableCell>
-                        <Badge
-                          variant={
-                            documentStatusLabel(doc.status) === "Ready"
-                              ? "ok"
-                              : documentStatusLabel(doc.status) === "Could not index"
-                                ? "danger"
-                                : "outline"
-                          }
-                        >
-                          {documentStatusLabel(doc.status)}
-                        </Badge>
-                      </TableCell>
+                      <TableCell>{statusBadge(doc)}</TableCell>
                       <TableCell className="font-mono text-xs text-muted-foreground">
                         {doc.uploaded_at?.slice(0, 19) || "—"}
                       </TableCell>
@@ -314,63 +414,7 @@ export function DocumentsPage() {
                     {editDraft?.documentId === doc.id ? (
                       <TableRow key={`${doc.id}-edit`}>
                         <TableCell colSpan={tableColSpan} className="bg-muted/40 p-4">
-                          <form onSubmit={handleSaveEdit} className="grid gap-4 md:grid-cols-2">
-                            <div className="space-y-1.5">
-                              <Label htmlFor={`edit-filename-${doc.id}`}>Filename</Label>
-                              <Input
-                                id={`edit-filename-${doc.id}`}
-                                value={editDraft.filename}
-                                onChange={(e) =>
-                                  setEditDraft({ ...editDraft, filename: e.target.value })
-                                }
-                                required
-                              />
-                            </div>
-                            <ProfileSelect
-                              id={`edit-profile-${doc.id}`}
-                              value={editDraft.profileId}
-                              onChange={(id) =>
-                                setEditDraft({ ...editDraft, profileId: id })
-                              }
-                            />
-                            <div className="space-y-1.5 md:col-span-2">
-                              <Label htmlFor={`edit-file-${doc.id}`}>
-                                Replace file (optional)
-                              </Label>
-                              <Input
-                                id={`edit-file-${doc.id}`}
-                                type="file"
-                                accept=".pdf,.txt,application/pdf,text/plain"
-                                onChange={(e) =>
-                                  setEditDraft({
-                                    ...editDraft,
-                                    replaceFile: e.target.files?.[0] ?? null,
-                                  })
-                                }
-                              />
-                            </div>
-                            <div className="flex flex-wrap gap-2 md:col-span-2">
-                              <Button
-                                type="submit"
-                                variant="accent"
-                                disabled={
-                                  patchDocument.isPending ||
-                                  !editDraft.filename.trim() ||
-                                  !editDraft.profileId
-                                }
-                              >
-                                {patchDocument.isPending ? "Saving…" : "Save and re-index"}
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="outline"
-                                disabled={patchDocument.isPending}
-                                onClick={() => setEditDraft(null)}
-                              >
-                                Cancel
-                              </Button>
-                            </div>
-                          </form>
+                          {editForm(doc)}
                         </TableCell>
                       </TableRow>
                     ) : null}

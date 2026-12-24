@@ -20,6 +20,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { api } from "@/lib/api";
+import { wrapTabsList } from "@/features/phone/tabs";
+import { phoneFormButton, wrapSelectTrigger } from "@/features/phone/wrap";
 
 type VoiceSettings = {
   persona_name: string;
@@ -85,16 +87,20 @@ function timezoneOptions(): ComboOption[] {
 const DEFAULT_TIMEZONE = "America/Chicago";
 const DEFAULT_MODEL = "google/gemini-4-live";
 const DEFAULT_MODELS: VoiceModelOption[] = [
-  { id: DEFAULT_MODEL, label: "Gemini 4 Live — smartest, lowest cost (default)", provider: "google" },
+  { id: DEFAULT_MODEL, label: "Gemini 4 Live", provider: "google" },
   { id: "google/gemini-3.8-live", label: "Gemini 3.8 Live", provider: "google" },
   {
     id: "google/gemini-3.8-live-extended-thinking",
-    label: "Gemini 3.8 Live Extended Thinking — thinks before answering, slower replies",
+    label: "Gemini 3.8 Live Extended Thinking",
     provider: "google",
   },
-  { id: "openai/gpt-realtime-2.1-mini", label: "OpenAI Mini — about 1.4× the cost", provider: "openai" },
-  { id: "openai/gpt-realtime-2.1", label: "OpenAI Standard — about 4× the cost", provider: "openai" },
+  { id: "openai/gpt-realtime-2.1-mini", label: "OpenAI Mini", provider: "openai" },
+  { id: "openai/gpt-realtime-2.1", label: "OpenAI Standard", provider: "openai" },
 ];
+
+function shortChoiceLabel(label: string): string {
+  return label.split("—")[0]?.trim() || label;
+}
 
 function modelProvider(models: VoiceModelOption[], id: string): VoiceProvider {
   const found = models.find((m) => m.id === id);
@@ -263,15 +269,13 @@ export function SettingsPage() {
         <form className="space-y-4" onSubmit={onSubmit}>
           {isDemo ? <DemoUnavailable /> : null}
           <Tabs value={tab} onValueChange={setTab} className="gap-4">
-              <div className="-mx-1 overflow-x-auto px-1">
-                <TabsList variant="line" className="w-max">
-                  <TabsTrigger value="voice">Voice</TabsTrigger>
-                  <TabsTrigger value="place">Language and place</TabsTrigger>
-                  <TabsTrigger value="timing">Call timing</TabsTrigger>
-                  <TabsTrigger value="value">Booking value</TabsTrigger>
-                  <TabsTrigger value="unlock">Bangla unlock</TabsTrigger>
-                </TabsList>
-              </div>
+              <TabsList variant="line" className={wrapTabsList}>
+                <TabsTrigger value="voice">Voice</TabsTrigger>
+                <TabsTrigger value="place">Language and place</TabsTrigger>
+                <TabsTrigger value="timing">Call timing</TabsTrigger>
+                <TabsTrigger value="value">Booking value</TabsTrigger>
+                <TabsTrigger value="unlock">Bangla unlock</TabsTrigger>
+              </TabsList>
 
               <TabsContent value="voice">
                 <Card className="reveal">
@@ -299,7 +303,7 @@ export function SettingsPage() {
                           onValueChange={(next) => setEngine(next as VoiceEngine)}
                           disabled={isDemo}
                         >
-                          <SelectTrigger id="voice_engine" className="w-full">
+                          <SelectTrigger id="voice_engine" className={wrapSelectTrigger}>
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -317,13 +321,13 @@ export function SettingsPage() {
                         <div className="min-w-0 space-y-1.5">
                           <Label htmlFor="voice_model">Model</Label>
                           <Select value={selectedModel} onValueChange={setModel} disabled={isDemo}>
-                            <SelectTrigger id="voice_model" className="w-full">
+                            <SelectTrigger id="voice_model" className={wrapSelectTrigger}>
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
                               {models.map((m) => (
                                 <SelectItem key={m.id} value={m.id}>
-                                  {m.label}
+                                  {shortChoiceLabel(m.label)}
                                 </SelectItem>
                               ))}
                             </SelectContent>
@@ -338,13 +342,13 @@ export function SettingsPage() {
                         onValueChange={setVoice}
                         disabled={isDemo || voiceDisabled}
                       >
-                        <SelectTrigger id="voice" className="w-full">
+                        <SelectTrigger id="voice" className={wrapSelectTrigger}>
                           <SelectValue placeholder="Choose a voice" />
                         </SelectTrigger>
                         <SelectContent>
                           {visibleVoices.map((v) => (
                             <SelectItem key={v.id} value={v.id}>
-                              {v.label}
+                              {shortChoiceLabel(v.label)}
                             </SelectItem>
                           ))}
                         </SelectContent>
@@ -377,7 +381,7 @@ export function SettingsPage() {
                             setTimezone(next === "bd" ? "Asia/Dhaka" : DEFAULT_TIMEZONE);
                           }}
                         >
-                          <SelectTrigger id="market" className="w-full">
+                          <SelectTrigger id="market" className={wrapSelectTrigger}>
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -391,7 +395,7 @@ export function SettingsPage() {
                       <div className="min-w-0 space-y-1.5">
                         <Label htmlFor="language">Language</Label>
                         <Select value={language} onValueChange={setLanguage} disabled={isDemo}>
-                          <SelectTrigger id="language" className="w-full">
+                          <SelectTrigger id="language" className={wrapSelectTrigger}>
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -418,7 +422,7 @@ export function SettingsPage() {
                       <div className="min-w-0 space-y-1.5">
                         <Label htmlFor="time_format">Clock</Label>
                         <Select value={timeFormat} onValueChange={setTimeFormat} disabled={isDemo}>
-                          <SelectTrigger id="time_format" className="w-full">
+                          <SelectTrigger id="time_format" className={wrapSelectTrigger}>
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -467,7 +471,7 @@ export function SettingsPage() {
                           onValueChange={setVadSensitivity}
                           disabled={isDemo}
                         >
-                          <SelectTrigger id="vad_end_sensitivity" className="w-full">
+                          <SelectTrigger id="vad_end_sensitivity" className={wrapSelectTrigger}>
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -546,7 +550,7 @@ export function SettingsPage() {
             </Tabs>
 
           <div className="flex flex-wrap items-center gap-3">
-            <Button type="submit" variant="accent" disabled={isDemo || save.isPending}>
+            <Button type="submit" variant="accent" className={phoneFormButton} disabled={isDemo || save.isPending}>
               {save.isPending ? "Saving…" : "Save for next call"}
             </Button>
             {message ? <span className="text-sm text-ok">{message}</span> : null}

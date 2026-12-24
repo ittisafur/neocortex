@@ -1,12 +1,48 @@
 import * as React from "react"
+import { createPortal } from "react-dom"
 import { cn } from "@/lib/utils"
 import { CheckIcon, ChevronRightIcon, CircleIcon } from "lucide-react"
 import { DropdownMenu as DropdownMenuPrimitive } from "radix-ui"
+import { useIsPhone } from "@/lib/useIsPhone"
+import { isTouchLikePointer, useTapGesture } from "@/components/ui/tap-open"
+import { PhoneDim } from "@/components/ui/phone-panel"
+
+type MenuTapContextValue = {
+  open: boolean
+  setOpen: (open: boolean) => void
+  holdTouchOpen: React.MutableRefObject<boolean>
+}
+
+const MenuTapContext = React.createContext<MenuTapContextValue | null>(null)
 
 function DropdownMenu({
+  open: openProp,
+  defaultOpen,
+  onOpenChange,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
-  return <DropdownMenuPrimitive.Root data-slot="dropdown-menu" {...props} />
+  const [uncontrolled, setUncontrolled] = React.useState(defaultOpen ?? false)
+  const open = openProp ?? uncontrolled
+  const holdTouchOpen = React.useRef(false)
+  const setOpen = React.useCallback(
+    (next: boolean) => {
+      if (next && holdTouchOpen.current) return
+      if (openProp === undefined) setUncontrolled(next)
+      onOpenChange?.(next)
+    },
+    [openProp, onOpenChange],
+  )
+
+  return (
+    <MenuTapContext.Provider value={{ open, setOpen, holdTouchOpen }}>
+      <DropdownMenuPrimitive.Root
+        data-slot="dropdown-menu"
+        open={open}
+        onOpenChange={setOpen}
+        {...props}
+      />
+    </MenuTapContext.Provider>
+  )
 }
 
 function DropdownMenuPortal({
@@ -18,11 +54,50 @@ function DropdownMenuPortal({
 }
 
 function DropdownMenuTrigger({
+  className,
+  onPointerDown,
+  onPointerMove,
+  onPointerUp,
+  onPointerCancel,
+  onClick,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Trigger>) {
+  const menu = React.useContext(MenuTapContext)
+  const tap = useTapGesture()
+
   return (
     <DropdownMenuPrimitive.Trigger
       data-slot="dropdown-menu-trigger"
+      className={cn("max-sm:active:bg-panel", className)}
+      onPointerDown={(event) => {
+        onPointerDown?.(event)
+        tap.onPointerDown(event)
+        if (isTouchLikePointer(event) && menu) {
+          menu.holdTouchOpen.current = true
+        }
+      }}
+      onPointerMove={(event) => {
+        tap.onPointerMove(event)
+        onPointerMove?.(event)
+      }}
+      onPointerUp={(event) => {
+        onPointerUp?.(event)
+        tap.onPointerUp()
+      }}
+      onClick={(event) => {
+        // Radix opens on touch start. Wait for the finished tap, so that scrolling
+        // past opens nothing and the same tap cannot land on the dimmed page.
+        const touched = menu?.holdTouchOpen.current ?? false
+        if (menu) menu.holdTouchOpen.current = false
+        const dragged = tap.consumeDrag()
+        onClick?.(event)
+        if (touched && !dragged) menu?.setOpen(!menu.open)
+      }}
+      onPointerCancel={(event) => {
+        if (menu) menu.holdTouchOpen.current = false
+        tap.onPointerCancel()
+        onPointerCancel?.(event)
+      }}
       {...props}
     />
   )
@@ -33,18 +108,32 @@ function DropdownMenuContent({
   sideOffset = 4,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Content>) {
+  const phone = useIsPhone()
+  const menu = React.useContext(MenuTapContext)
+  const open = Boolean(menu?.open)
+
   return (
-    <DropdownMenuPrimitive.Portal>
+    <>
+      {phone && open && typeof document !== "undefined"
+        ? createPortal(
+            <PhoneDim onClose={() => menu?.setOpen(false)} />,
+            document.body,
+          )
+        : null}
+      <DropdownMenuPrimitive.Portal>
       <DropdownMenuPrimitive.Content
         data-slot="dropdown-menu-content"
         sideOffset={sideOffset}
         className={cn(
           "z-50 max-h-(--radix-dropdown-menu-content-available-height) min-w-[8rem] origin-(--radix-dropdown-menu-content-transform-origin) overflow-x-hidden overflow-y-auto rounded-md border bg-popover p-1 text-popover-foreground shadow-md data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95",
+          phone &&
+            "max-h-[70dvh] w-full min-w-0 translate-x-0 translate-y-0 rounded-none border-x-0 border-b-0 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-md",
           className
         )}
         {...props}
       />
     </DropdownMenuPrimitive.Portal>
+    </>
   )
 }
 
@@ -72,6 +161,7 @@ function DropdownMenuItem({
       data-variant={variant}
       className={cn(
         "relative flex cursor-default items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50 data-[inset]:pl-8 data-[variant=destructive]:text-destructive data-[variant=destructive]:focus:bg-destructive/10 data-[variant=destructive]:focus:text-destructive dark:data-[variant=destructive]:focus:bg-destructive/20 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 [&_svg:not([class*='text-'])]:text-muted-foreground data-[variant=destructive]:*:[svg]:text-destructive!",
+        "max-sm:min-h-11 max-sm:rounded-none max-sm:px-3 max-sm:py-2.5 max-sm:active:bg-accent/20",
         className
       )}
       {...props}
@@ -90,6 +180,7 @@ function DropdownMenuCheckboxItem({
       data-slot="dropdown-menu-checkbox-item"
       className={cn(
         "relative flex cursor-default items-center gap-2 rounded-sm py-1.5 pr-2 pl-8 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+        "max-sm:min-h-11 max-sm:rounded-none max-sm:py-2.5 max-sm:active:bg-accent/20",
         className
       )}
       checked={checked}
@@ -126,6 +217,7 @@ function DropdownMenuRadioItem({
       data-slot="dropdown-menu-radio-item"
       className={cn(
         "relative flex cursor-default items-center gap-2 rounded-sm py-1.5 pr-2 pl-8 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+        "max-sm:min-h-11 max-sm:rounded-none max-sm:py-2.5 max-sm:active:bg-accent/20",
         className
       )}
       {...props}
@@ -209,6 +301,7 @@ function DropdownMenuSubTrigger({
       data-inset={inset}
       className={cn(
         "flex cursor-default items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground data-[inset]:pl-8 data-[state=open]:bg-accent data-[state=open]:text-accent-foreground [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 [&_svg:not([class*='text-'])]:text-muted-foreground",
+        "max-sm:min-h-11",
         className
       )}
       {...props}

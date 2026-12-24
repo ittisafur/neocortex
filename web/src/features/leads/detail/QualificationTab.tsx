@@ -103,7 +103,7 @@ function QualificationBody({
           There are no qualification answers to read yet.
         </p>
         {leadCanSpend ? (
-          <Button type="button" variant="outline" className="mt-3" disabled={leadBusy} onClick={onUpdate}>
+          <Button type="button" variant="outline" className="mt-3 w-full sm:w-auto" disabled={leadBusy} onClick={onUpdate}>
             {leadBusy ? "Working…" : "Update lead"}
           </Button>
         ) : null}

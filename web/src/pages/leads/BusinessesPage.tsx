@@ -33,6 +33,7 @@ import {
   leadFilterChips,
   readLeadFilters,
 } from "@/features/leads/LeadsFilters";
+import { tapLink, wrapText } from "@/features/phone/wrap";
 
 type Facets = {
   countries: { country: string; count: number }[];
@@ -194,7 +195,7 @@ export function BusinessesPage() {
         accessorKey: "name",
         header: "Name",
         cell: ({ row }) => (
-          <div className="min-w-40">
+          <div className={`min-w-40 ${wrapText}`}>
             <Link
               className="font-semibold text-accent hover:underline"
               to={`/leads/businesses/${row.original.id}`}
@@ -305,22 +306,22 @@ export function BusinessesPage() {
                 <Card key={biz.id}>
                   <CardContent className="p-4">
                     <Link
-                      className="font-semibold text-accent hover:underline"
+                      className={`${tapLink} font-semibold text-accent hover:underline`}
                       to={`/leads/businesses/${biz.id}`}
                     >
                       {biz.name}
                     </Link>
                     {biz.headline ? (
-                      <p className="mt-1 text-sm text-muted-foreground">{biz.headline}</p>
+                      <p className={`mt-1 text-sm text-muted-foreground ${wrapText}`}>{biz.headline}</p>
                     ) : null}
-                    <div className="mt-2 flex flex-nowrap items-center gap-2 overflow-x-auto">
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
                       <VerdictBadge verdict={biz.verdict} score={biz.verdict_score} />
                       <Badge variant="outline">{lifecycleLabel(biz.lifecycle_status)}</Badge>
                     </div>
-                    <div className="mt-3 overflow-x-auto">
+                    <div className="mt-3 min-w-0">
                       <ServiceTags services={biz.services} />
                     </div>
-                    <p className="mt-3 text-xs text-muted-foreground">
+                    <p className={`mt-3 text-xs text-muted-foreground ${wrapText}`}>
                       {[biz.industry, biz.city, biz.state, biz.country].filter(Boolean).join(" · ") ||
                         "—"}
                     </p>

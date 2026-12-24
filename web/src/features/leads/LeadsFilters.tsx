@@ -22,6 +22,8 @@ import {
   SheetTrigger,
 } from "@/components/ui/sheet";
 import { SERVICE_OPTIONS } from "@/features/leads/brief/types";
+import { useIsPhone } from "@/lib/useIsPhone";
+import { wrapSelectTrigger } from "@/features/phone/wrap";
 
 const ANY = "__any__";
 
@@ -209,7 +211,7 @@ function FilterSelect({
         value={value || ANY}
         onValueChange={(next) => onChange(next === ANY ? "" : next)}
       >
-        <SelectTrigger id={id} className="h-10 w-full min-w-0">
+        <SelectTrigger id={id} className={`${wrapSelectTrigger} h-10 min-h-10`}>
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -301,7 +303,12 @@ export function LeadsFilters({
   onChange: (key: string, value: string, clear?: string[]) => void;
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
-  const extraCount = moreFilterCount(filters);
+  const isPhone = useIsPhone();
+  const extraCount =
+    moreFilterCount(filters) +
+    (isPhone
+      ? (filters.verdict ? 1 : 0) + (filters.service ? 1 : 0) + (filters.campaignId ? 1 : 0)
+      : 0);
   const segments = useQuery({
     queryKey: ["insights", "segments"],
     queryFn: () => api<SegmentsInsight>("/api/insights/segments"),
@@ -331,6 +338,53 @@ export function LeadsFilters({
     campaignOptions.unshift({ value: filters.campaignId, label: filters.campaignId });
   }
 
+  const verdictFilter = (
+    <FilterSelect
+      id="biz-verdict"
+      label="Verdict"
+      value={filters.verdict}
+      anyLabel="Any"
+      onChange={(v) => onChange("verdict", v)}
+      options={[
+        { value: "strong", label: "Strong" },
+        { value: "possible", label: "Possible" },
+        { value: "skip", label: "Skip" },
+      ]}
+    />
+  );
+  const serviceFilter = (
+    <FilterSelect
+      id="biz-service"
+      label="Service"
+      value={filters.service}
+      anyLabel="Any"
+      onChange={(v) => onChange("service", v)}
+      options={SERVICE_OPTIONS.map((svc) => ({ value: svc.key, label: svc.label }))}
+    />
+  );
+  const campaignFilter = (
+    <div className="min-w-0 space-y-1.5">
+      <Label htmlFor="biz-campaign">Campaign</Label>
+      <Select
+        value={filters.campaignId || ANY}
+        onValueChange={(next) => onChange("campaign_id", next === ANY ? "" : next)}
+        disabled={campaignsPending && !filters.campaignId}
+      >
+        <SelectTrigger id="biz-campaign" className={`${wrapSelectTrigger} h-10 min-h-10`}>
+          <SelectValue placeholder="Any campaign" />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={ANY}>Any campaign</SelectItem>
+          {campaignOptions.map((opt) => (
+            <SelectItem key={opt.value} value={opt.value}>
+              {opt.label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
+  );
+
   return (
     <div className="reveal reveal-delay-1">
       <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-[minmax(12rem,1.5fr)_9.5rem_11rem_minmax(10rem,1.1fr)_auto] xl:items-end">
@@ -343,46 +397,13 @@ export function LeadsFilters({
             placeholder="Name, domain, city"
           />
         </div>
-        <FilterSelect
-          id="biz-verdict"
-          label="Verdict"
-          value={filters.verdict}
-          anyLabel="Any"
-          onChange={(v) => onChange("verdict", v)}
-          options={[
-            { value: "strong", label: "Strong" },
-            { value: "possible", label: "Possible" },
-            { value: "skip", label: "Skip" },
-          ]}
-        />
-        <FilterSelect
-          id="biz-service"
-          label="Service"
-          value={filters.service}
-          anyLabel="Any"
-          onChange={(v) => onChange("service", v)}
-          options={SERVICE_OPTIONS.map((svc) => ({ value: svc.key, label: svc.label }))}
-        />
-        <div className="min-w-0 space-y-1.5">
-          <Label htmlFor="biz-campaign">Campaign</Label>
-          <Select
-            value={filters.campaignId || ANY}
-            onValueChange={(next) => onChange("campaign_id", next === ANY ? "" : next)}
-            disabled={campaignsPending && !filters.campaignId}
-          >
-            <SelectTrigger id="biz-campaign" className="h-10 w-full min-w-0">
-              <SelectValue placeholder="Any campaign" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={ANY}>Any campaign</SelectItem>
-              {campaignOptions.map((opt) => (
-                <SelectItem key={opt.value} value={opt.value}>
-                  {opt.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
+        {isPhone ? null : (
+          <>
+            {verdictFilter}
+            {serviceFilter}
+            {campaignFilter}
+          </>
+        )}
         <div className="flex items-end sm:col-span-2 xl:col-span-1">
           <Sheet open={moreOpen} onOpenChange={setMoreOpen}>
             <SheetTrigger asChild>
@@ -401,6 +422,14 @@ export function LeadsFilters({
                 </SheetDescription>
               </SheetHeader>
               <div className="space-y-6 px-4 pb-6">
+                {isPhone ? (
+                  <section className="space-y-3">
+                    <h2 className="font-display text-sm font-semibold">List</h2>
+                    {verdictFilter}
+                    {serviceFilter}
+                    {campaignFilter}
+                  </section>
+                ) : null}
                 <section className="space-y-3">
                   <h2 className="font-display text-sm font-semibold">Place</h2>
                   <div className="space-y-1.5">
@@ -577,7 +606,7 @@ export function FilterChips({
           size="sm"
           onClick={() => onRemove(chip)}
         >
-          {chip.label}
+          <span className="max-w-full wrap-anywhere break-words">{chip.label}</span>
           <span aria-hidden>×</span>
           <span className="sr-only">Remove {chip.label}</span>
         </Button>

@@ -6,6 +6,7 @@ import { ListSkeleton, PanelSkeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import type { Appointment, Business, CallTask, Campaign } from "@/lib/types";
 import { VerdictBadge } from "@/features/leads/brief/VerdictBadge";
+import { tapLink, wrapText } from "@/features/phone/wrap";
 
 function todayStamp(): string {
   const now = new Date();
@@ -131,7 +132,7 @@ export function HomePage() {
         <p className="text-[0.7rem] font-semibold uppercase tracking-[0.14em] text-primary">
           Today
         </p>
-        <h1 className="font-display mt-1 text-3xl font-semibold tracking-tight text-foreground">
+        <h1 className="font-display mt-1 text-3xl font-semibold tracking-tight text-foreground wrap-anywhere break-words">
           Start of the day
         </h1>
         <p className="mt-2 max-w-xl text-sm text-muted-foreground">
@@ -209,7 +210,7 @@ export function HomePage() {
                       <li key={biz.id} className="min-w-0">
                         <Link
                           to={`/leads/businesses/${biz.id}`}
-                          className="font-medium text-accent hover:underline"
+                          className={`${tapLink} font-medium text-accent hover:underline`}
                         >
                           {biz.name}
                         </Link>
@@ -227,7 +228,7 @@ export function HomePage() {
                 {strongTotal > strongRows.length ? (
                   <Link
                     to="/leads/businesses?verdict=strong"
-                    className="text-sm text-accent hover:underline"
+                    className={`${tapLink} text-sm text-accent hover:underline`}
                   >
                     See all strong leads
                   </Link>
@@ -244,8 +245,8 @@ export function HomePage() {
                   <ul className="space-y-3">
                     {queued.slice(0, 6).map((task) => (
                       <li key={task.id}>
-                        <p className="font-medium">{task.lead_name || task.company_name || "Lead"}</p>
-                        <p className="font-mono text-xs text-muted-foreground">{task.phone}</p>
+                        <p className={`font-medium ${wrapText}`}>{task.lead_name || task.company_name || "Lead"}</p>
+                        <p className={`font-mono text-xs text-muted-foreground ${wrapText}`}>{task.phone}</p>
                       </li>
                     ))}
                   </ul>
@@ -255,7 +256,7 @@ export function HomePage() {
                   </p>
                 )}
                 {queued.length ? (
-                  <Link to="/voice/queue" className="text-sm text-accent hover:underline">
+                  <Link to="/voice/queue" className={`${tapLink} text-sm text-accent hover:underline`}>
                     Open the call queue
                   </Link>
                 ) : null}
@@ -271,8 +272,8 @@ export function HomePage() {
                   <ul className="space-y-3">
                     {todayBookings.map((row) => (
                       <li key={row.id}>
-                        <p className="font-medium">{row.name}</p>
-                        <p className="text-xs text-muted-foreground">
+                        <p className={`font-medium ${wrapText}`}>{row.name}</p>
+                        <p className={`text-xs text-muted-foreground ${wrapText}`}>
                           {row.time}
                           {row.timezone ? ` · ${row.timezone}` : ""}
                           {row.service ? ` · ${row.service}` : ""}
@@ -286,7 +287,7 @@ export function HomePage() {
                   </p>
                 )}
                 {todayBookings.length ? (
-                  <Link to="/voice/bookings" className="text-sm text-accent hover:underline">
+                  <Link to="/voice/bookings" className={`${tapLink} text-sm text-accent hover:underline`}>
                     See all bookings
                   </Link>
                 ) : null}

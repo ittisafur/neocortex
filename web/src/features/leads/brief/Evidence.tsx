@@ -17,7 +17,7 @@ export function Evidence({
 
   return (
     <Collapsible className="mt-1">
-      <CollapsibleTrigger className="group flex items-center gap-1 text-xs font-medium text-signal hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40">
+      <CollapsibleTrigger className="group flex items-center gap-1 text-xs max-sm:min-h-10 font-medium text-signal hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40">
         <ChevronRight className="size-3 transition-transform group-data-[state=open]:rotate-90" />
         {label} ({factIds.length})
       </CollapsibleTrigger>
@@ -27,9 +27,9 @@ export function Evidence({
             const fact = facts?.[id];
             return (
               <li key={id} className="text-sm">
-                <p className="font-medium">{fact?.label || id}</p>
-                <p className="text-foreground/80">{fact?.value || "This fact is no longer stored."}</p>
-                <p className="mt-0.5 text-xs text-muted-foreground">From: {fact?.source || "unknown"}</p>
+                <p className="font-medium wrap-anywhere break-words">{fact?.label || id}</p>
+                <p className="text-foreground/80 wrap-anywhere break-words">{fact?.value || "This fact is no longer stored."}</p>
+                <p className="mt-0.5 text-xs text-muted-foreground wrap-anywhere break-words">From: {fact?.source || "unknown"}</p>
               </li>
             );
           })}

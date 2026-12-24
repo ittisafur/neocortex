@@ -21,6 +21,7 @@ import {
 import { ListSkeleton, Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import type { Profile } from "@/lib/types";
+import { phoneFormButton, wrapSelectTrigger, wrapText } from "@/features/phone/wrap";
 
 type DialResult = {
   status: string;
@@ -233,7 +234,7 @@ export function DialPage() {
                       onValueChange={(value) => setProfileId(value === NONE ? "" : value)}
                       disabled={isDemo}
                     >
-                      <SelectTrigger id="company_profile_id" className="h-10 w-full">
+                      <SelectTrigger id="company_profile_id" className={`${wrapSelectTrigger} min-h-10`}>
                         <SelectValue placeholder="Select profile" />
                       </SelectTrigger>
                       <SelectContent>
@@ -280,7 +281,7 @@ export function DialPage() {
                   {formError}
                 </p>
               ) : null}
-              <Button type="submit" variant="accent" disabled={isDemo || dial.isPending}>
+              <Button type="submit" variant="accent" className={phoneFormButton} disabled={isDemo || dial.isPending}>
                 {dial.isPending ? "Dispatching…" : "Call now"}
               </Button>
             </form>
@@ -305,7 +306,7 @@ export function DialPage() {
                   <Badge variant="accent">{phaseLabel(st?.phase || "dialing")}</Badge>
                   {st?.retrying ? <Badge variant="warn">Retrying</Badge> : null}
                   {focused.operator_drop ? <Badge variant="danger">Dropping</Badge> : null}
-                  <span className="font-mono text-sm text-muted-foreground">{focused.phone || "—"}</span>
+                  <span className={`font-mono text-sm text-muted-foreground ${wrapText}`}>{focused.phone || "—"}</span>
                 </div>
                 <p className="font-display text-lg font-semibold text-foreground">
                   {st?.label || focused.reason || "Dialing"}
@@ -316,7 +317,7 @@ export function DialPage() {
                 {focused.lead_name ? (
                   <p className="text-sm text-muted-foreground">Lead: {focused.lead_name}</p>
                 ) : null}
-                <div className="font-mono text-xs text-muted-foreground">
+                <div className={`font-mono text-xs text-muted-foreground ${wrapText}`}>
                   Attempt {st?.attempt ?? focused.attempt}/{st?.max_attempts ?? 3} ·{" "}
                   {st?.participants ?? focused.participants} on the call
                   {focused.room ? ` · ${focused.room}` : ""}
@@ -327,6 +328,7 @@ export function DialPage() {
                   <Button
                     type="button"
                     variant="outline"
+                    className={phoneFormButton}
                     disabled={drop.isPending || focused.operator_drop}
                     onClick={() => setPendingDropRoom(focused.room)}
                   >
@@ -371,7 +373,7 @@ export function DialPage() {
                       >
                         <button
                           type="button"
-                          className="min-w-0 flex-1 text-left"
+                          className="min-h-10 min-w-0 flex-1 text-left"
                           onClick={() => setFocusRoom(row.room)}
                           aria-pressed={selected}
                           aria-label={`Show live status for ${row.lead_name || row.phone || "this call"}`}
@@ -380,12 +382,12 @@ export function DialPage() {
                             <Badge variant={row.operator_drop ? "danger" : "accent"}>
                               {row.operator_drop ? "Dropping" : "Live"}
                             </Badge>
-                            <span className="font-mono text-sm">{row.phone || "—"}</span>
+                            <span className={`font-mono text-sm ${wrapText}`}>{row.phone || "—"}</span>
                             {row.lead_name ? (
-                              <span className="text-sm text-muted-foreground">{row.lead_name}</span>
+                              <span className={`text-sm text-muted-foreground ${wrapText}`}>{row.lead_name}</span>
                             ) : null}
                           </div>
-                          <p className="mt-0.5 font-mono text-xs text-muted-foreground">
+                          <p className={`mt-0.5 font-mono text-xs text-muted-foreground ${wrapText}`}>
                             {row.room} · {row.participants} participant
                             {row.participants === 1 ? "" : "s"}
                           </p>

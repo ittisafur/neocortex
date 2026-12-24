@@ -9,6 +9,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import type { LeadDetail } from "@/features/leads/detail/useLeadDetail";
+import { phoneFormButton, tapLink, wrapSelectTrigger } from "@/features/phone/wrap";
 
 export function ContactJakeCall({
   lead,
@@ -42,7 +43,7 @@ export function ContactJakeCall({
               onValueChange={lead.setProfileId}
               disabled={lead.busy || !lead.canSpend}
             >
-              <SelectTrigger id="jake-profile" className="w-full max-w-sm" aria-label="Profile for the call">
+              <SelectTrigger id="jake-profile" className={`${wrapSelectTrigger} max-w-sm`} aria-label="Profile for the call">
                 <SelectValue placeholder="Pick a profile" />
               </SelectTrigger>
               <SelectContent>
@@ -78,6 +79,7 @@ export function ContactJakeCall({
           <Button
             type="button"
             variant="outline"
+            className={phoneFormButton}
             disabled={lead.busy || !lead.profileId || !phone}
             onClick={lead.callWithJake}
           >
@@ -90,7 +92,7 @@ export function ContactJakeCall({
         {lead.queuedForVoice ? (
           <p className="text-sm text-ok">
             Queued for a call.{" "}
-            <Link to="/voice/queue" className="underline decoration-border underline-offset-2">
+            <Link to="/voice/queue" className={`${tapLink} underline decoration-border underline-offset-2`}>
               Open the voice queue
             </Link>
           </p>

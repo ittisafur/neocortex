@@ -14,7 +14,7 @@ export function BusinessClaim({
   const text = (claim?.text || "").trim();
   return (
     <div>
-      <p className="text-sm text-foreground">{text ? sentenceCase(text) : empty}</p>
+      <p className="text-sm text-foreground wrap-anywhere break-words">{text ? sentenceCase(text) : empty}</p>
       {text ? <Evidence ids={claim?.evidence} facts={facts} /> : null}
     </div>
   );
@@ -37,7 +37,7 @@ export function BusinessClaimList({
     <ul className="space-y-3">
       {rows.map((claim, i) => (
         <li key={i}>
-          <p className="text-sm text-foreground">{sentenceCase(claim.text)}</p>
+          <p className="text-sm text-foreground wrap-anywhere break-words">{sentenceCase(claim.text)}</p>
           <Evidence ids={claim.evidence} facts={facts} />
         </li>
       ))}
@@ -59,7 +59,7 @@ export function BusinessUnknownList({
   return (
     <ul className="list-disc space-y-1 pl-5">
       {rows.map((item, i) => (
-        <li key={i} className="text-sm text-foreground">
+        <li key={i} className="text-sm text-foreground wrap-anywhere break-words">
           {sentenceCase(item)}
         </li>
       ))}

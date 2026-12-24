@@ -31,6 +31,8 @@ import {
 } from "@/components/ui/tooltip";
 import { errMessage } from "@/features/voice/err";
 import { PageHeader } from "@/features/voice/PageHeader";
+import { DesktopOnly, EmptyRecord, PhoneOnly, RecordCard } from "@/features/phone/RecordCards";
+import { phoneFormButton, wrapSelectTrigger, wrapText } from "@/features/phone/wrap";
 import { ApiError, api } from "@/lib/api";
 import type { User, UserRole } from "@/lib/types";
 
@@ -193,7 +195,7 @@ export function UsersPage() {
             <div className="space-y-1.5">
               <Label htmlFor="user-role">Role</Label>
               <Select value={role} onValueChange={(next) => setRole(next as UserRole)}>
-                <SelectTrigger id="user-role" className="w-full">
+                <SelectTrigger id="user-role" className={wrapSelectTrigger}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -208,6 +210,7 @@ export function UsersPage() {
               <Button
                 type="submit"
                 variant="accent"
+                className={phoneFormButton}
                 disabled={createUser.isPending || !email.trim() || !password}
               >
                 {createUser.isPending ? "Creating…" : "Create user"}
@@ -238,76 +241,136 @@ export function UsersPage() {
       {usersQuery.isPending ? (
         <ListSkeleton rows={6} className="reveal reveal-delay-2" />
       ) : (
-        <Card className="reveal reveal-delay-2 overflow-hidden">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Email</TableHead>
-                <TableHead>Name</TableHead>
-                <TableHead>Role</TableHead>
-                <TableHead>Expires</TableHead>
-                <TableHead>Created</TableHead>
-                <TableHead className="w-[1%]">Actions</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {users.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
-                    No users yet. Add one above.
-                  </TableCell>
-                </TableRow>
-              ) : (
-                users.map((row) => {
-                  const isSelf = row.id === me.id;
-                  const deleteButton = (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={isSelf}
-                      aria-label={
-                        isSelf
-                          ? "You cannot delete your own account"
-                          : `Delete ${row.email}`
-                      }
-                      onClick={() => setDeleteTarget(row)}
-                    >
-                      Delete
-                    </Button>
-                  );
-                  return (
-                    <TableRow key={row.id}>
-                      <TableCell className="font-medium text-foreground">{row.email}</TableCell>
-                      <TableCell>{row.name || "—"}</TableCell>
-                      <TableCell>
-                        <Badge variant={roleBadgeVariant(row.role)}>{roleLabel(row.role)}</Badge>
-                      </TableCell>
-                      <TableCell className="font-mono text-xs text-muted-foreground">
-                        {row.role === "demo" ? formatDay(row.expires_at) : "—"}
-                      </TableCell>
-                      <TableCell className="font-mono text-xs text-muted-foreground">
-                        {formatDay(row.created_at)}
-                      </TableCell>
-                      <TableCell>
-                        {isSelf ? (
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <span className="inline-flex">{deleteButton}</span>
-                            </TooltipTrigger>
-                            <TooltipContent>You cannot delete your own account</TooltipContent>
-                          </Tooltip>
-                        ) : (
-                          deleteButton
-                        )}
+        <>
+          <PhoneOnly className="reveal reveal-delay-2">
+            {users.length === 0 ? (
+              <EmptyRecord>No users yet. Add one above.</EmptyRecord>
+            ) : (
+              users.map((row) => {
+                const isSelf = row.id === me.id;
+                const deleteButton = (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={isSelf}
+                    aria-label={
+                      isSelf ? "You cannot delete your own account" : `Delete ${row.email}`
+                    }
+                    onClick={() => setDeleteTarget(row)}
+                  >
+                    Delete
+                  </Button>
+                );
+                return (
+                  <RecordCard
+                    key={row.id}
+                    title={row.email}
+                    fields={[
+                      { label: "Name", value: row.name || "—" },
+                      {
+                        label: "Role",
+                        value: (
+                          <Badge variant={roleBadgeVariant(row.role)}>{roleLabel(row.role)}</Badge>
+                        ),
+                      },
+                      {
+                        label: "Expires",
+                        value: row.role === "demo" ? formatDay(row.expires_at) : "—",
+                      },
+                      { label: "Created", value: formatDay(row.created_at) },
+                    ]}
+                    actions={
+                      isSelf ? (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <span className="inline-flex w-full">{deleteButton}</span>
+                          </TooltipTrigger>
+                          <TooltipContent>You cannot delete your own account</TooltipContent>
+                        </Tooltip>
+                      ) : (
+                        deleteButton
+                      )
+                    }
+                  />
+                );
+              })
+            )}
+          </PhoneOnly>
+          <DesktopOnly>
+            <Card className="reveal reveal-delay-2 overflow-hidden">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Email</TableHead>
+                    <TableHead>Name</TableHead>
+                    <TableHead>Role</TableHead>
+                    <TableHead>Expires</TableHead>
+                    <TableHead>Created</TableHead>
+                    <TableHead className="w-[1%]">Actions</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {users.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
+                        No users yet. Add one above.
                       </TableCell>
                     </TableRow>
-                  );
-                })
-              )}
-            </TableBody>
-          </Table>
-        </Card>
+                  ) : (
+                    users.map((row) => {
+                      const isSelf = row.id === me.id;
+                      const deleteButton = (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={isSelf}
+                          aria-label={
+                            isSelf
+                              ? "You cannot delete your own account"
+                              : `Delete ${row.email}`
+                          }
+                          onClick={() => setDeleteTarget(row)}
+                        >
+                          Delete
+                        </Button>
+                      );
+                      return (
+                        <TableRow key={row.id}>
+                          <TableCell className={`font-medium text-foreground ${wrapText}`}>
+                            {row.email}
+                          </TableCell>
+                          <TableCell className={wrapText}>{row.name || "—"}</TableCell>
+                          <TableCell>
+                            <Badge variant={roleBadgeVariant(row.role)}>{roleLabel(row.role)}</Badge>
+                          </TableCell>
+                          <TableCell className="font-mono text-xs text-muted-foreground">
+                            {row.role === "demo" ? formatDay(row.expires_at) : "—"}
+                          </TableCell>
+                          <TableCell className="font-mono text-xs text-muted-foreground">
+                            {formatDay(row.created_at)}
+                          </TableCell>
+                          <TableCell>
+                            {isSelf ? (
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span className="inline-flex">{deleteButton}</span>
+                                </TooltipTrigger>
+                                <TooltipContent>You cannot delete your own account</TooltipContent>
+                              </Tooltip>
+                            ) : (
+                              deleteButton
+                            )}
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })
+                  )}
+                </TableBody>
+              </Table>
+            </Card>
+          </DesktopOnly>
+        </>
       )}
 
       <ConfirmDialog

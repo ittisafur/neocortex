@@ -106,9 +106,9 @@ export function JobStatusBanner({
       role={failed ? "alert" : "status"}
       aria-live={failed ? "assertive" : "polite"}
       aria-atomic="true"
-      className="border border-border bg-card px-4 py-3"
+      className="min-w-0 border border-border bg-card px-4 py-3"
     >
-      <p className="font-display text-base font-semibold text-foreground">{progress}</p>
+      <p className="font-display text-base font-semibold text-foreground wrap-anywhere break-words">{progress}</p>
       {failed ? (
         <p className="mt-1 text-sm text-destructive">
           {rawError ? plainError(rawError) : "This did not finish. You can try again."}

@@ -1,6 +1,6 @@
 import { expect, test } from "./test";
 import { openSignedIn } from "./helpers/session";
-import { chooseOption } from "./helpers/page";
+import { chooseOption, expectListedText } from "./helpers/page";
 import { agencyProfile } from "./fixtures/profiles";
 import { finishedCall, laterBooking, queuedCall } from "./fixtures/voice";
 
@@ -71,22 +71,28 @@ test.describe("voice", () => {
   test("Calls shows rows and the empty state", async ({ page, api }) => {
     await openSignedIn(page, api, "/voice/calls");
     await expect(page.getByRole("heading", { name: "Call log" })).toBeVisible();
-    await expect(page.getByRole("cell", { name: finishedCall.lead_name })).toBeVisible();
-    await expect(page.getByText("Booked")).toBeVisible();
+    await expectListedText(page, finishedCall.lead_name);
+    await expectListedText(page, "Booked");
 
     api.calls = [];
     await page.reload();
-    await expect(page.getByText("No calls yet. Place a call from Dial.")).toBeVisible();
+    await expect(
+      page.getByText("No calls yet. Place a call from Dial.").filter({ visible: true }),
+    ).toBeVisible();
   });
 
   test("Bookings shows rows and the empty state", async ({ page, api }) => {
     await openSignedIn(page, api, "/voice/bookings");
     await expect(page.getByRole("heading", { name: "Bookings" })).toBeVisible();
-    await expect(page.getByRole("cell", { name: laterBooking.name })).toBeVisible();
-    await expect(page.getByRole("cell", { name: "Cake tasting" })).toBeVisible();
+    await expectListedText(page, laterBooking.name);
+    await expectListedText(page, "Cake tasting");
 
     api.appointments = [];
     await page.reload();
-    await expect(page.getByText("No bookings yet. When a call books a time, it shows up here.")).toBeVisible();
+    await expect(
+      page.getByText("No bookings yet. When a call books a time, it shows up here.").filter({
+        visible: true,
+      }),
+    ).toBeVisible();
   });
 });

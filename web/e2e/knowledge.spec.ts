@@ -1,6 +1,6 @@
 import { expect, test } from "./test";
 import { openSignedIn } from "./helpers/session";
-import { chooseOption } from "./helpers/page";
+import { chooseOption, expectListedText } from "./helpers/page";
 import { agencyProfile, studioProfile } from "./fixtures/profiles";
 import { agencyIcp, SEARCH_QUESTION, SEARCH_SNIPPET, studioIcp } from "./fixtures/knowledge";
 
@@ -9,7 +9,7 @@ test.describe("profiles, target customers, documents, and search", () => {
     await openSignedIn(page, api, "/knowledge/profiles");
     await expect(page.getByRole("heading", { name: "Company profiles" })).toBeVisible();
     await expect(page.getByRole("tab", { name: "Your profiles" })).toHaveAttribute("aria-selected", "true");
-    await expect(page.getByRole("cell", { name: studioProfile.name })).toBeVisible();
+    await expectListedText(page, studioProfile.name);
 
     await page.getByRole("tab", { name: "Add a profile" }).click();
     await page.getByLabel("Name").fill("Cedar Desk");
@@ -18,7 +18,7 @@ test.describe("profiles, target customers, documents, and search", () => {
     await page.getByRole("button", { name: "Create profile" }).click();
 
     await expect(page.getByRole("tab", { name: "Your profiles" })).toHaveAttribute("aria-selected", "true");
-    await expect(page.getByRole("cell", { name: "Cedar Desk" })).toBeVisible();
+    await expectListedText(page, "Cedar Desk");
     expect(api.requestsTo("POST", "/api/profiles")[0]?.body).toEqual({
       name: "Cedar Desk",
       kind: "freelancer",
@@ -88,7 +88,7 @@ test.describe("profiles, target customers, documents, and search", () => {
 
     api.releaseJobs("completed");
     await expect(page.getByText("File indexed.")).toBeVisible();
-    await expect(page.getByRole("cell", { name: "service-areas.txt" })).toBeVisible();
+    await expectListedText(page, "service-areas.txt");
 
     const upload = api.requestsTo("POST", `/api/profiles/${studioProfile.id}/documents`)[0];
     expect(upload?.body).toMatchObject({

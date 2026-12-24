@@ -75,7 +75,7 @@ function NavBody({
           onClick={onNavigate}
           className={({ isActive }) =>
             cn(
-              "mb-3 flex items-center gap-2 px-2.5 py-2 text-sm font-medium text-muted-foreground transition-colors hover:bg-primary/10 hover:text-primary",
+              "mb-3 flex items-center max-md:min-h-11 gap-2 px-2.5 py-2 text-sm font-medium text-muted-foreground transition-colors hover:bg-primary/10 hover:text-primary",
               isActive && "bg-primary/10 text-primary",
             )
           }
@@ -106,7 +106,7 @@ function NavBody({
                         onClick={onNavigate}
                         aria-current={active ? "page" : undefined}
                         className={cn(
-                          "flex items-center gap-2 px-2.5 py-1.5 text-sm text-muted-foreground transition-colors hover:bg-primary/10 hover:text-primary",
+                          "flex items-center gap-2 px-2.5 py-1.5 max-md:min-h-11 text-sm text-muted-foreground transition-colors hover:bg-primary/10 hover:text-primary",
                           active && "bg-primary/10 font-medium text-primary",
                         )}
                       >
@@ -159,7 +159,7 @@ export function AppSidebar({ user, onLogout, loggingOut }: AppSidebarProps) {
               Menu
             </Button>
           </SheetTrigger>
-          <SheetContent side="left" className="flex h-full w-72 flex-col gap-0 p-0">
+          <SheetContent side="left" className="flex h-dvh w-72 max-w-[85vw] flex-col gap-0 overflow-hidden p-0">
             <SheetHeader className="shrink-0 border-b border-border">
               <SheetTitle>Menu</SheetTitle>
               <SheetDescription>Go to a section of Neocortex.</SheetDescription>
@@ -174,7 +174,7 @@ export function AppSidebar({ user, onLogout, loggingOut }: AppSidebarProps) {
         </Sheet>
       </div>
 
-      <aside className="hidden h-svh min-h-0 w-60 shrink-0 flex-col overflow-hidden border-r border-border bg-card md:flex">
+      <aside className="hidden h-dvh min-h-0 w-60 shrink-0 flex-col overflow-hidden border-r border-border bg-card md:flex">
         <div className="flex shrink-0 items-center gap-2.5 px-4 py-5">
           <Brand />
         </div>
