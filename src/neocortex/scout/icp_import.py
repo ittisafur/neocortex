@@ -17,7 +17,7 @@ from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.db.repos.icps import IcpsRepo
 from neocortex.db.session import Database
 from neocortex.scout.geo import to_iso2
-from neocortex.scout.schemas import IcpBody, IcpGeographyHint
+from neocortex.scout.schemas import IcpBody, IcpGeographyHint, store_campaign_niches
 
 _DEFAULT_INDUSTRY = "Local Services"
 _DEFAULT_MAX_RESULTS = 40
@@ -86,6 +86,7 @@ async def create_campaign_from_icp(
     *,
     name: str | None = None,
     industry: str | None = None,
+    industries: list[str] | None = None,
     description: str | None = None,
     geography: dict[str, Any] | None = None,
     filters: dict[str, Any] | None = None,
@@ -118,10 +119,14 @@ async def create_campaign_from_icp(
 
     icp_raw = row.get("icp") if isinstance(row.get("icp"), dict) else {}
     icp_body = IcpBody.model_validate(icp_raw)
-    industries = _industries_from_icp(row)
-    chosen_industry = (industry or industries[0])[:120]
+    icp_industries = _industries_from_icp(row)
+    if industries:
+        chosen = list(industries)
+    else:
+        chosen = [(industry or icp_industries[0])[:120]]
     title = (row.get("title") or "Atlas ICP").strip() or "Atlas ICP"
-    campaign_name = (name or f"{title} — {chosen_industry}")[:200]
+    name_industry = ", ".join(chosen) if len(chosen) > 1 else chosen[0]
+    campaign_name = (name or f"{title} — {name_industry}")[:200]
     campaign_description = (
         description if description is not None else _description_from_icp(row)
     )[:2000]
@@ -136,6 +141,7 @@ async def create_campaign_from_icp(
             "max_results": resolved_max,
         }
     )
+    chosen_industry, campaign_filters = store_campaign_niches(chosen, campaign_filters)
 
     campaigns = CampaignsRepo(db)
     return await campaigns.create(

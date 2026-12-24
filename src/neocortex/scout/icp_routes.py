@@ -18,7 +18,7 @@ from neocortex.api.responses import json_response
 from neocortex.auth.roles import DEMO_CAMPAIGN_DAILY_LIMIT
 from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.scout.icp_import import create_campaign_from_icp
-from neocortex.scout.schemas import IcpImportBody
+from neocortex.scout.schemas import INDUSTRIES_ERROR, IcpImportBody, clean_industries
 
 router = domain_router(
     errors=ErrorStyle(shape="ok_error"),
@@ -50,14 +50,23 @@ async def create_from_icp(
     }
     if body.name is not None:
         overrides["name"] = body.name.strip()
-    industry = body.industry
-    if industry is not None:
-        if not isinstance(industry, str) or not 1 <= len(industry.strip()) <= 120:
+    if body.industries_given:
+        niches = clean_industries(body.industries)
+        if niches is None:
             return json_response(
-                {"ok": False, "error": "industry must be a non-empty string (1-120 chars)"},
+                {"ok": False, "error": INDUSTRIES_ERROR},
                 status=400,
             )
-        overrides["industry"] = industry.strip()
+        overrides["industries"] = niches
+    else:
+        industry = body.industry
+        if industry is not None:
+            if not isinstance(industry, str) or not 1 <= len(industry.strip()) <= 120:
+                return json_response(
+                    {"ok": False, "error": "industry must be a non-empty string (1-120 chars)"},
+                    status=400,
+                )
+            overrides["industry"] = industry.strip()
 
     try:
         campaign = await create_campaign_from_icp(get_env(request), body.icp_id, **overrides)

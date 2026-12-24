@@ -18,6 +18,7 @@ from neocortex.scout.geo_countries import COUNTRIES
 
 _MAX_RESULTS_CEILING = 200
 _BUSINESS_LIST_LIMIT_DEFAULT = 50
+INDUSTRIES_ERROR = "industries must be a list of 1-5 names (1-120 chars each)"
 
 # JSON TEXT columns and already-parsed ICP blobs.
 JSON_VALUE = TypeAdapter(Any)
@@ -78,6 +79,40 @@ def validate_geography(raw: Any) -> tuple[dict[str, Any] | None, str]:
     if city_states:
         geography["city_states"] = city_states
     return geography, ""
+
+
+def clean_industries(raw: Any) -> list[str] | None:
+    """Trim, collapse inner spaces, drop case-insensitive repeats. None if invalid."""
+    if not isinstance(raw, list):
+        return None
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            return None
+        name = " ".join(item.split())
+        if not name or len(name) > 120:
+            return None
+        key = name.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(name)
+    if not 1 <= len(cleaned) <= 5:
+        return None
+    return cleaned
+
+
+def store_campaign_niches(
+    niches: list[str], filters: dict[str, Any]
+) -> tuple[str, dict[str, Any]]:
+    """One niche stores as today; two or more keep the list in filters."""
+    stored = dict(filters)
+    stored.pop("industries", None)
+    if len(niches) >= 2:
+        stored["industries"] = list(niches)
+        return ", ".join(niches), stored
+    return niches[0], stored
 
 
 def validate_filters(raw: Any) -> tuple[dict[str, Any] | None, str]:
@@ -230,12 +265,14 @@ class CreateCampaignBody(StrictInput):
 
     name: Any = None
     industry: Any = None
+    industries: Any = None
     geography: Any = None
     filters: Any = None
     description: Any = None
     geography_parsed: dict[str, Any] | None = None
     filters_parsed: dict[str, Any] | None = None
     description_parsed: str = ""
+    industries_parsed: list[str] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -246,8 +283,14 @@ class CreateCampaignBody(StrictInput):
         industry = data.get("industry")
         if not name or not isinstance(name, str) or len(name) > 200:
             raise ValueError("name required (1-200 chars)")
-        if not industry or not isinstance(industry, str) or len(industry) > 120:
-            raise ValueError("industry required (1-120 chars)")
+        if "industries" in data:
+            niches = clean_industries(data.get("industries"))
+            if niches is None:
+                raise ValueError(INDUSTRIES_ERROR)
+        else:
+            if not industry or not isinstance(industry, str) or len(industry) > 120:
+                raise ValueError("industry required (1-120 chars)")
+            niches = [industry]
         geography, geo_error = validate_geography(data.get("geography"))
         if geography is None:
             raise ValueError(geo_error)
@@ -262,6 +305,7 @@ class CreateCampaignBody(StrictInput):
             "geography_parsed": geography,
             "filters_parsed": filters,
             "description_parsed": description,
+            "industries_parsed": niches,
         }
 
 
@@ -372,6 +416,8 @@ class IcpImportBody(StrictInput):
     icp_id: Any = None
     name: Any = None
     industry: Any = None
+    industries: Any = None
+    industries_given: bool = False
     allow_draft: Any = False
 
     @model_validator(mode="before")
@@ -387,7 +433,7 @@ class IcpImportBody(StrictInput):
             not isinstance(name, str) or not name.strip() or len(name) > 200
         ):
             raise ValueError("name must be a non-empty string (1-200 chars)")
-        return data
+        return {**data, "industries_given": "industries" in data}
 
 
 def _as_optional_str(value: Any) -> str | None:

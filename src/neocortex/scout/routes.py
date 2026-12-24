@@ -54,6 +54,7 @@ from neocortex.scout.schemas import (
     ForceBody,
     HandoffBody,
     PitchBody,
+    store_campaign_niches,
 )
 
 # Port of `BusinessListQuerySchema`'s `limit` bounds.
@@ -133,12 +134,16 @@ async def create_campaign(
             status=429,
         )
 
+    industry, filters = store_campaign_niches(
+        body.industries_parsed or [body.industry],
+        body.filters_parsed or {},
+    )
     created = await campaigns.create(
         name=body.name,
         description=body.description_parsed,
-        industry=body.industry,
+        industry=industry,
         geography=body.geography_parsed or {},
-        filters=body.filters_parsed or {},
+        filters=filters,
         created_by_user_id=user["id"] if user else "",
     )
     return json_response({"ok": True, "campaign": created}, status=201)

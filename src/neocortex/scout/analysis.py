@@ -34,6 +34,7 @@ from neocortex.scout.pipeline_schemas import (
     load_json_object,
     load_signals,
 )
+from neocortex.scout.schemas import load_campaign_json
 from neocortex.scout.scoring import compute_transparent_score
 
 
@@ -42,7 +43,12 @@ async def _target_customer(db: Database, business_id: str) -> dict[str, Any]:
     otherwise the industry and description typed on the campaign."""
     with db.session() as session:
         row = session.execute(
-            select(Campaign.industry, Campaign.description, Campaign.atlas_icp_json)
+            select(
+                Campaign.industry,
+                Campaign.description,
+                Campaign.atlas_icp_json,
+                Campaign.filters_json,
+            )
             .join(CampaignLead, Campaign.id == CampaignLead.campaign_id)
             .where(CampaignLead.business_id == business_id)
             .order_by(CampaignLead.added_at.desc())
@@ -51,8 +57,15 @@ async def _target_customer(db: Database, business_id: str) -> dict[str, Any]:
     if not row:
         return {}
     icp = AtlasIcpColumn.model_validate(load_json_object(row.atlas_icp_json or "{}"))
+    campaign_industry = row.industry or ""
+    filters = load_campaign_json(row.filters_json or "{}", {})
+    stored = filters.get("industries") if isinstance(filters, dict) else None
+    if isinstance(stored, list):
+        niches = [item for item in stored if isinstance(item, str) and item]
+        if len(niches) >= 2:
+            campaign_industry = " or ".join(niches)
     target: dict[str, Any] = {
-        "campaign_industry": row.industry or "",
+        "campaign_industry": campaign_industry,
         "campaign_description": str(row.description or "")[:600],
     }
     for key in (

@@ -47,7 +47,19 @@ def _map_row(row: dict[str, Any]) -> dict[str, Any]:
     (D1 stores it as 0/1)."""
     mapped = dict(row)
     mapped["geography"] = load_campaign_json(mapped.pop("geography_json", "{}"), {})
-    mapped["filters"] = load_campaign_json(mapped.pop("filters_json", "{}"), {})
+    filters = load_campaign_json(mapped.pop("filters_json", "{}"), {})
+    if not isinstance(filters, dict):
+        filters = {}
+    stored = filters.get("industries")
+    niches: list[str] = []
+    if isinstance(stored, list):
+        niches = [item for item in stored if isinstance(item, str) and item]
+    industry = mapped.get("industry") or ""
+    if len(niches) < 2:
+        niches = [industry] if industry else []
+    mapped["filters"] = {key: value for key, value in filters.items() if key != "industries"}
+    mapped["industries"] = niches
+    mapped["industry"] = ", ".join(niches) if niches else ""
     mapped["atlas_icp_json"] = load_campaign_json(mapped.get("atlas_icp_json", ""), {})
     mapped["autopilot_enabled"] = bool(mapped.get("autopilot_enabled", 0))
     return mapped

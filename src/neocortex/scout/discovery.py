@@ -40,6 +40,7 @@ here surfaces as the Workflow instance's own `errored` status and
 from __future__ import annotations
 
 import asyncio
+import math
 from typing import Any
 
 from neocortex.db.repos.business_sources import BusinessSourcesRepo
@@ -47,7 +48,7 @@ from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.campaign_leads import CampaignLeadsRepo
 from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.db.session import Database
-from neocortex.obs import error_text, log_error
+from neocortex.obs import error_text, log_error, log_event
 from neocortex.scout.pipeline_schemas import DISCOVERY_CANDIDATE_ADAPTER
 from neocortex.scout.dedupe import find_duplicate_business_id
 from neocortex.scout.free_tier import FREE_TIERS, REFUSED, secret, void_rejected
@@ -84,7 +85,13 @@ def _sources(env: Any) -> list[Any]:
 
 
 async def _find_businesses(
-    env: Any, *, industry: str, geography: dict, max_results: int
+    env: Any,
+    *,
+    industry: str,
+    geography: dict,
+    max_results: int,
+    skip_apify: bool = False,
+    sources_used: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Ask each source in turn until `max_results` distinct businesses are
     found, keeping up to that many extras as spares. Search still asks for
@@ -102,7 +109,11 @@ async def _find_businesses(
         # Apify reads the same Google Maps listings, at a higher price.
         if source.name == "apify" and "google_places" in answered:
             continue
+        if skip_apify and source.name == "apify":
+            continue
         try:
+            if sources_used is not None:
+                sources_used.add(source.name)
             items = await source.search_businesses(
                 industry=industry, geography=geography, max_results=max_results
             )
@@ -133,6 +144,176 @@ async def _find_businesses(
     if failures and not found:
         raise RuntimeError("No business source could answer: " + "; ".join(failures))
     return found
+
+
+def _campaign_niches(campaign: dict[str, Any] | None) -> list[str]:
+    niches = (campaign or {}).get("industries")
+    if isinstance(niches, list):
+        names = [item for item in niches if isinstance(item, str) and item]
+        if names:
+            return names
+    industry = (campaign or {}).get("industry") or ""
+    return [industry] if industry else []
+
+
+def _fallback_industry(campaign: dict[str, Any] | None) -> str:
+    """One stored niche, never the joined campaign.industry text."""
+    niches = _campaign_niches(campaign)
+    if niches:
+        return niches[0]
+    return ""
+
+
+def _item_industry(item: dict[str, Any], campaign: dict[str, Any] | None) -> str:
+    return item.get("industry") or _fallback_industry(campaign)
+
+
+def _round_robin_niches(buckets: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Take one unused business from each niche in turn. First niche wins ties."""
+    merged: list[dict[str, Any]] = []
+    known: list[dict[str, Any]] = []
+    indexes = [0] * len(buckets)
+    progressed = True
+    while progressed:
+        progressed = False
+        for i, rows in enumerate(buckets):
+            while indexes[i] < len(rows):
+                item = rows[indexes[i]]
+                indexes[i] += 1
+                if find_duplicate_business_id(item, known):
+                    continue
+                merged.append(item)
+                known.append(
+                    _dedupe_row(item.get("provider_record_id") or item.get("name") or "?", item)
+                )
+                progressed = True
+                break
+    return merged
+
+
+def _rotate_geography(geography: dict, start: int) -> dict:
+    """Copy geography with cities starting at `start`. Stored geography stays put."""
+    cities = geography.get("cities")
+    if not isinstance(cities, list) or not cities:
+        return geography
+    start = start % len(cities)
+    if start == 0:
+        return geography
+    return {**geography, "cities": cities[start:] + cities[:start]}
+
+
+def _tag_niche(items: list[dict[str, Any]], niche: str) -> list[dict[str, Any]]:
+    tagged: list[dict[str, Any]] = []
+    for item in items:
+        row = dict(item)
+        row["industry"] = niche
+        tagged.append(row)
+    return tagged
+
+
+def _take_new_unique(
+    items: list[dict[str, Any]], known: list[dict[str, Any]]
+) -> int:
+    added = 0
+    for item in items:
+        if find_duplicate_business_id(item, known):
+            continue
+        known.append(
+            _dedupe_row(item.get("provider_record_id") or item.get("name") or "?", item)
+        )
+        added += 1
+    return added
+
+
+def _extend_bucket(
+    bucket: list[dict[str, Any]], items: list[dict[str, Any]]
+) -> None:
+    known = [
+        _dedupe_row(item.get("provider_record_id") or item.get("name") or "?", item)
+        for item in bucket
+    ]
+    for item in items:
+        if find_duplicate_business_id(item, known):
+            continue
+        bucket.append(item)
+        known.append(
+            _dedupe_row(item.get("provider_record_id") or item.get("name") or "?", item)
+        )
+
+
+async def _find_across_niches(
+    env: Any, *, niches: list[str], geography: dict, max_results: int
+) -> list[dict[str, Any]]:
+    """Search niches in order, carrying shortage forward, then interleave."""
+    remaining = max_results
+    buckets: list[list[dict[str, Any]]] = [[] for _ in niches]
+    geos: list[dict] = [geography for _ in niches]
+    asked_for = [0] * len(niches)
+    filled = [False] * len(niches)
+    known: list[dict[str, Any]] = []
+    failures: list[str] = []
+    failed = False
+    apify_used = False
+    cities = geography.get("cities") if isinstance(geography.get("cities"), list) else []
+    next_city = 0
+
+    async def _search(niche: str, geo: dict, asked: int) -> list[dict[str, Any]]:
+        nonlocal apify_used, failed
+        used: set[str] = set()
+        try:
+            items = await _find_businesses(
+                env,
+                industry=niche,
+                geography=geo,
+                max_results=asked,
+                skip_apify=apify_used,
+                sources_used=used,
+            )
+        except Exception as exc:  # noqa: BLE001 - the other niches may still answer
+            if "apify" in used:
+                apify_used = True
+            log_error("discovery_niche_failed", exc, industry=niche)
+            failed = True
+            failures.append(error_text(exc))
+            return []
+        if "apify" in used:
+            apify_used = True
+        tagged = _tag_niche(items, niche)
+        if not tagged:
+            log_event("discovery_niche_empty", industry=niche)
+        return tagged
+
+    for i, niche in enumerate(niches):
+        if remaining <= 0:
+            break
+        asked = math.ceil(remaining / (len(niches) - i))
+        geo = geography
+        if cities and asked < len(cities):
+            geo = _rotate_geography(geography, next_city)
+            next_city = (next_city + asked) % len(cities)
+        geos[i] = geo
+        asked_for[i] = asked
+        tagged = await _search(niche, geo, asked)
+        buckets[i] = tagged
+        new_unique = _take_new_unique(tagged, known)
+        filled[i] = new_unique >= asked
+        remaining -= min(new_unique, asked)
+
+    merged = _round_robin_niches(buckets)
+    if len(merged) < max_results:
+        for i, niche in enumerate(niches):
+            if len(merged) >= max_results:
+                break
+            if not filled[i]:
+                continue
+            missing = max_results - len(merged)
+            tagged = await _search(niche, geos[i], asked_for[i] + missing)
+            _extend_bucket(buckets[i], tagged)
+            merged = _round_robin_niches(buckets)
+
+    if failed and not merged:
+        raise RuntimeError("No business source could answer: " + "; ".join(failures))
+    return merged
 
 
 def _google_place_id(item: dict[str, Any]) -> str:
@@ -357,7 +538,7 @@ async def attach_spare_candidate(
 ) -> dict[str, Any]:
     """Create, link and attach one spare. Safe if the workflow step retries."""
     campaign = await CampaignsRepo(Database(env.DB)).get(campaign_id)
-    industry = (campaign or {}).get("industry") or ""
+    industry = _item_industry(item, campaign)
     return await ingest_candidate(env, campaign_id, item, industry=industry)
 
 
@@ -395,12 +576,21 @@ async def run_campaign_discovery(
 
     max_results = max_results_override or campaign["filters"].get("max_results") or 40
 
-    discovered = await _find_businesses(
-        env,
-        industry=campaign["industry"],
-        geography=campaign["geography"],
-        max_results=max_results,
-    )
+    niches = _campaign_niches(campaign)
+    if len(niches) <= 1:
+        discovered = await _find_businesses(
+            env,
+            industry=campaign["industry"],
+            geography=campaign["geography"],
+            max_results=max_results,
+        )
+    else:
+        discovered = await _find_across_niches(
+            env,
+            niches=niches,
+            geography=campaign["geography"],
+            max_results=max_results,
+        )
 
     existing_rows = await businesses.list_existing_for_dedupe()
     gbp_state = {"rate_limited": False}
@@ -430,7 +620,7 @@ async def run_campaign_discovery(
             env,
             campaign_id,
             item,
-            industry=campaign["industry"],
+            industry=_item_industry(item, campaign),
             existing_rows=existing_rows,
             gbp_state=gbp_state,
         )
@@ -513,7 +703,7 @@ async def run_campaign_discovery(
                 env,
                 campaign_id,
                 spare,
-                industry=campaign["industry"],
+                industry=_item_industry(spare, campaign),
                 existing_rows=existing_rows,
                 gbp_state=gbp_state,
             )
