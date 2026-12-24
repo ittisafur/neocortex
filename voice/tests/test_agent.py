@@ -84,7 +84,7 @@ class PromptTests(unittest.TestCase):
             lead_name="Rahim",
             business_name="Acme Studio",
             service_type="tax review",
-            phone_number="+8801790919955",
+            phone_number="+8801700000001",
             language="bn-IN",
             market="bd",
             timezone="Asia/Dhaka",
@@ -94,10 +94,10 @@ class PromptTests(unittest.TestCase):
         self.assertIn("call kortesi", text)
         self.assertIn("Asia/Dhaka", text)
         self.assertIn("sokal 10", text)
-        self.assertIn("880 17 9091 9955", text)
+        self.assertIn("880 17 0000 0001", text)
         self.assertNotIn("Eastern, Central, Pacific", text)
         self.assertNotIn("Silence ~5s", text)
-        self.assertEqual(spoken_phone("+8801790919955"), "880 17 9091 9955")
+        self.assertEqual(spoken_phone("+8801700000001"), "880 17 0000 0001")
         bn = opening_line("Jake", "Acme Studio", "demo consult", "bn-IN")
         self.assertIn("Assalamu alaikum", bn)
         self.assertIn("Acme Studio theke", bn)
@@ -767,20 +767,20 @@ class PhoneNormalizeTests(unittest.TestCase):
         from phone import to_e164
 
         cases = {
-            "+8801790919955": "+8801790919955",
-            "+880 1790919955": "+8801790919955",
-            "+880 17 9091 9955": "+8801790919955",
-            "+880-1790-919955": "+8801790919955",
-            "+880–1790–919955": "+8801790919955",
-            "+1 (409) 916-8588": "+14099168588",
-            "+1-409-916-8588": "+14099168588",
-            "+880.1790.919955": "+8801790919955",
-            "tel:+8801790919955": "+8801790919955",
-            "TEL:+880 17 9091 9955": "+8801790919955",
-            "008801790919955": "+8801790919955",
-            "00 880 1790 919955": "+8801790919955",
-            "+880\u00a01790919955": "+8801790919955",
-            "+880\u200917 9091 9955": "+8801790919955",
+            "+8801700000001": "+8801700000001",
+            "+880 1700000001": "+8801700000001",
+            "+880 17 0000 0001": "+8801700000001",
+            "+880-1700-000001": "+8801700000001",
+            "+880–1700–000001": "+8801700000001",
+            "+1 (555) 010-0123": "+15550100123",
+            "+1-555-010-0123": "+15550100123",
+            "+880.1700.000001": "+8801700000001",
+            "tel:+8801700000001": "+8801700000001",
+            "TEL:+880 17 0000 0001": "+8801700000001",
+            "008801700000001": "+8801700000001",
+            "00 880 1700 000001": "+8801700000001",
+            "+880\u00a01700000001": "+8801700000001",
+            "+880\u200917 0000 0001": "+8801700000001",
         }
         for raw, expected in cases.items():
             with self.subTest(raw=raw):
@@ -790,10 +790,10 @@ class PhoneNormalizeTests(unittest.TestCase):
         from phone import COUNTRY_CODE_ERROR, to_e164
 
         with self.assertRaises(ValueError) as err:
-            to_e164("(409) 916-8588")
+            to_e164("(555) 010-0123")
         self.assertEqual(str(err.exception), COUNTRY_CODE_ERROR)
         with self.assertRaises(ValueError):
-            to_e164("1790919955")
+            to_e164("1700000001")
 
     def test_rejects_empty_and_length(self):
         from phone import to_e164
