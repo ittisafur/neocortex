@@ -51,6 +51,7 @@ class _FakeEnv:
         self.ANALYZE_WORKFLOW = None
         self.ENRICH_WORKFLOW = None
         self.DOSSIER_WORKFLOW = None
+        self.LEAD_BRIEF = None
 
 
 async def _session_cookie(env: _FakeEnv, *, user_id: str, email: str, role: str) -> str:
@@ -377,6 +378,9 @@ _ID_ROUTES = (
     ("GET", "/api/businesses/{biz_id}/opportunities", None),
     ("GET", "/api/businesses/{biz_id}/pain-points", None),
     ("POST", "/api/businesses/{biz_id}/handoff", {}),
+    ("GET", "/api/businesses/{biz_id}/brief", None),
+    ("POST", "/api/businesses/{biz_id}/brief", {}),
+    ("POST", "/api/businesses/{biz_id}/pitch", {"angle_id": "a1"}),
 )
 
 
@@ -438,6 +442,7 @@ async def test_cross_user_id_routes_hide_another_owners_rows(method, path, body)
     env.ANALYZE_WORKFLOW = _FakeWorkflowBinding()
     env.ENRICH_WORKFLOW = _FakeWorkflowBinding()
     env.DOSSIER_WORKFLOW = _FakeWorkflowBinding()
+    env.LEAD_BRIEF = _FakeWorkflowBinding()
     token_b, camp, business = await _seed_owned_lead(env)
     jobs_before = _job_count(env.DB._conn)
     tasks_before = _task_count(env.DB._conn)
@@ -457,6 +462,7 @@ async def test_cross_user_id_routes_hide_another_owners_rows(method, path, body)
     assert env.ANALYZE_WORKFLOW.calls == []
     assert env.ENRICH_WORKFLOW.calls == []
     assert env.DOSSIER_WORKFLOW.calls == []
+    assert env.LEAD_BRIEF.calls == []
     still = await CampaignsRepo(FakeD1(env.DB._conn)).get(camp["id"])
     assert still["created_by_user_id"] == "user_a"
     assert still["status"] == "draft"

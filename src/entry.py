@@ -19,7 +19,7 @@ from workers import Response, WorkerEntrypoint, WorkflowEntrypoint, asgi
 
 from neocortex.api.app import app
 from neocortex.db.session import Database
-from neocortex.jobs.schemas import JobWorkflowPayload
+from neocortex.jobs.schemas import JobWorkflowPayload, LeadBriefWorkflowPayload
 from neocortex.knowledge.schemas import parse_knowledge_index_payload
 from neocortex.scout.pipeline_schemas import (
     BusinessWorkflowPayload,
@@ -449,6 +449,28 @@ class EnrichWorkflow(WorkflowEntrypoint):
             return await run_business_enrichment(self.env, business_id, force)
 
         return await _run_job(self.env, event, step, "run-enrich", work)
+
+
+class LeadBriefWorkflow(WorkflowEntrypoint):
+    async def run(self, event, step):
+        payload = LeadBriefWorkflowPayload.model_validate(_event_payload_dict(event))
+        business_id = payload.business_id
+        force = bool(payload.force)
+        mode = str(payload.mode or "brief")
+        angle_id = str(payload.angle_id or "")
+
+        async def work():
+            from neocortex.scout.brief_runner import run_lead_brief
+
+            return await run_lead_brief(
+                self.env,
+                business_id,
+                force=force,
+                mode=mode,
+                angle_id=angle_id,
+            )
+
+        return await _run_job(self.env, event, step, "run-lead-brief", work)
 
 
 class DossierWorkflow(WorkflowEntrypoint):

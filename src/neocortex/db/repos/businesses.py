@@ -18,10 +18,23 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import exists, func, or_, select, update
+from pydantic import TypeAdapter
+from sqlalchemy import and_, exists, func, or_, select, update
 
-from neocortex.db.models import Business, BusinessResearch, Campaign, CampaignLead
+from neocortex.db.models import (
+    Business,
+    BusinessResearch,
+    Campaign,
+    CampaignLead,
+    Contact,
+    LeadBrief,
+    LeadScore,
+)
+from neocortex.db.repos.lead_briefs import list_service_summaries
 from neocortex.db.session import Database, row_to_dict
+from neocortex.schemas import load_json_column
+
+_EXPLANATION = TypeAdapter(list[Any])
 
 
 def _owned_by(user_id: str):
@@ -36,6 +49,15 @@ def _owned_by(user_id: str):
     )
 
 
+def _has_email_exists():
+    return exists(
+        select(Contact.id).where(
+            Contact.business_id == Business.id,
+            Contact.email != "",
+        )
+    )
+
+
 def _list_filters(
     *,
     campaign_id: str,
@@ -44,6 +66,20 @@ def _list_filters(
     state: str,
     q: str,
     owner_user_id: str | None,
+    verdict: str = "",
+    service: str = "",
+    has_website: bool | None = None,
+    has_phone: bool | None = None,
+    has_email: bool | None = None,
+    claimed: bool | None = None,
+    rating_min: float | None = None,
+    rating_max: float | None = None,
+    reviews_min: int | None = None,
+    reviews_max: int | None = None,
+    photos_min: int | None = None,
+    photos_max: int | None = None,
+    score_min: float | None = None,
+    score_max: float | None = None,
 ) -> list[Any]:
     clauses: list[Any] = []
     if owner_user_id:
@@ -72,7 +108,93 @@ def _list_filters(
                 Business.city.like(pattern),
             )
         )
+    if verdict:
+        clauses.append(
+            exists(
+                select(LeadBrief.business_id).where(
+                    LeadBrief.business_id == Business.id,
+                    LeadBrief.verdict == verdict,
+                    LeadBrief.status != "failed",
+                )
+            ).correlate(Business)
+        )
+    if service:
+        clauses.append(
+            exists(
+                select(LeadBrief.business_id).where(
+                    LeadBrief.business_id == Business.id,
+                    LeadBrief.service_keys.like(f"%,{service},%"),
+                    LeadBrief.status != "failed",
+                )
+            ).correlate(Business)
+        )
+    if has_website is True:
+        clauses.append(Business.website_url != "")
+    elif has_website is False:
+        clauses.append(Business.website_url == "")
+    if has_phone is True:
+        clauses.append(Business.phone != "")
+    elif has_phone is False:
+        clauses.append(Business.phone == "")
+    if has_email is True:
+        clauses.append(_has_email_exists())
+    elif has_email is False:
+        clauses.append(~_has_email_exists())
+    if claimed is True:
+        clauses.append(Business.gbp_claim_status == "claimed")
+    elif claimed is False:
+        clauses.append(Business.gbp_claim_status == "unclaimed")
+    if rating_min is not None:
+        clauses.append(Business.rating > 0)
+        clauses.append(Business.rating >= rating_min)
+    if rating_max is not None:
+        clauses.append(Business.rating > 0)
+        clauses.append(Business.rating <= rating_max)
+    if reviews_min is not None:
+        clauses.append(Business.review_count > 0)
+        clauses.append(Business.review_count >= reviews_min)
+    if reviews_max is not None:
+        clauses.append(Business.review_count > 0)
+        clauses.append(Business.review_count <= reviews_max)
+    if photos_min is not None:
+        clauses.append(Business.photo_count > 0)
+        clauses.append(Business.photo_count >= photos_min)
+    if photos_max is not None:
+        clauses.append(Business.photo_count > 0)
+        clauses.append(Business.photo_count <= photos_max)
+    if score_min is not None:
+        clauses.append(
+            exists(
+                select(LeadScore.business_id).where(
+                    LeadScore.business_id == Business.id,
+                    LeadScore.overall_score >= score_min,
+                )
+            ).correlate(Business)
+        )
+    if score_max is not None:
+        clauses.append(
+            exists(
+                select(LeadScore.business_id).where(
+                    LeadScore.business_id == Business.id,
+                    LeadScore.overall_score <= score_max,
+                )
+            ).correlate(Business)
+        )
     return clauses
+
+
+def _parse_explanation(raw: Any) -> list[Any]:
+    if not raw:
+        return []
+    parsed = load_json_column(_EXPLANATION, raw, [])
+    return parsed if isinstance(parsed, list) else []
+
+
+def _parse_services(raw: Any) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    parsed = load_json_column(TypeAdapter(list[Any]), raw, [])
+    return list_service_summaries(parsed if isinstance(parsed, list) else [])
 
 
 class BusinessesRepo:
@@ -90,6 +212,20 @@ class BusinessesRepo:
         owner_user_id: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        verdict: str = "",
+        service: str = "",
+        has_website: bool | None = None,
+        has_phone: bool | None = None,
+        has_email: bool | None = None,
+        claimed: bool | None = None,
+        rating_min: float | None = None,
+        rating_max: float | None = None,
+        reviews_min: int | None = None,
+        reviews_max: int | None = None,
+        photos_min: int | None = None,
+        photos_max: int | None = None,
+        score_min: float | None = None,
+        score_max: float | None = None,
     ) -> dict[str, Any]:
         """Port of `BusinessService.list`'s filter-building: an `EXISTS`
         subquery against `campaign_leads` for `campaign_id`, plain equality
@@ -110,6 +246,20 @@ class BusinessesRepo:
             state=state,
             q=q,
             owner_user_id=owner_user_id,
+            verdict=verdict,
+            service=service,
+            has_website=has_website,
+            has_phone=has_phone,
+            has_email=has_email,
+            claimed=claimed,
+            rating_min=rating_min,
+            rating_max=rating_max,
+            reviews_min=reviews_min,
+            reviews_max=reviews_max,
+            photos_min=photos_min,
+            photos_max=photos_max,
+            score_min=score_min,
+            score_max=score_max,
         )
         with self._db.session() as session:
             count_stmt = select(func.count()).select_from(Business)
@@ -118,10 +268,25 @@ class BusinessesRepo:
             total = int(session.scalar(count_stmt) or 0)
 
             stmt = (
-                select(Business, BusinessResearch.research_status)
+                select(
+                    Business,
+                    BusinessResearch.research_status,
+                    LeadBrief.verdict,
+                    LeadBrief.verdict_score,
+                    LeadBrief.headline,
+                    LeadBrief.services_json,
+                    LeadScore.overall_score,
+                    LeadScore.explanation_json,
+                    _has_email_exists().label("has_email"),
+                )
                 .outerjoin(
                     BusinessResearch, BusinessResearch.business_id == Business.id
                 )
+                .outerjoin(
+                    LeadBrief,
+                    and_(LeadBrief.business_id == Business.id, LeadBrief.status != "failed"),
+                )
+                .outerjoin(LeadScore, LeadScore.business_id == Business.id)
                 .order_by(Business.created_at.desc())
                 .limit(limit)
                 .offset(offset)
@@ -129,9 +294,26 @@ class BusinessesRepo:
             if clauses:
                 stmt = stmt.where(*clauses)
             items: list[dict[str, Any]] = []
-            for business, research_status in session.execute(stmt).all():
+            for (
+                business,
+                research_status,
+                brief_verdict,
+                brief_score,
+                headline,
+                services_json,
+                overall_score,
+                explanation_json,
+                email_flag,
+            ) in session.execute(stmt).all():
                 row = row_to_dict(business)
                 row["research_status"] = research_status or ""
+                row["verdict"] = brief_verdict or ""
+                row["verdict_score"] = int(brief_score or 0)
+                row["headline"] = headline or ""
+                row["services"] = _parse_services(services_json)
+                row["overall_score"] = float(overall_score or 0)
+                row["score_explanation"] = _parse_explanation(explanation_json)
+                row["has_email"] = bool(email_flag)
                 items.append(row)
         return {"items": items, "total": total}
 

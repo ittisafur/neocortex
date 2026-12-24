@@ -19,6 +19,8 @@ their own test files elsewhere in this package).
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from scout_fakes import FakeD1, FakeRawD1Binding, _new_sqlite_conn
@@ -100,7 +102,7 @@ def _patch_research_internals(monkeypatch):
 
     # Phase 2b side effects are best-effort inline; stub them so research
     # tests stay focused on research.py's own orchestration (not AI/enrich).
-    async def _noop_analysis(env, business_id, force=False):
+    async def _noop_analysis(env, business_id, force=False, start_brief=True):
         return {"ok": True, "stubbed": True}
 
     async def _noop_enrichment(env, business_id, force=False):
@@ -155,6 +157,10 @@ async def test_run_business_research_completes_and_sets_lifecycle_status():
     assert row["has_booking"] == 1
     assert row["content_hash"] != ""
     assert row["researched_at"] != ""
+    stored = json.loads(row["signals_json"])
+    assert stored["detector_version"] == research_module.DETECTOR_VERSION
+    assert "page_text" in stored
+    assert "Contact us" in (stored["page_text"].get("/") or "")
 
     refreshed = await businesses.get(biz["id"])
     assert refreshed["lifecycle_status"] == "discovered"

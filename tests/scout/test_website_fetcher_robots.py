@@ -35,6 +35,45 @@ async def test_plain_text_robots_is_read_and_obeyed(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_about_us_is_tried_when_about_is_missing(monkeypatch):
+    fetched_paths: list[str] = []
+
+    async def fetch(url, **_kw):
+        fetched_paths.append(url)
+        if url.endswith("/robots.txt"):
+            return _Res("", "text/plain")
+        if url.endswith("/about"):
+            missing = _Res("", "text/html")
+            missing.status = 404
+            return missing
+        if url.endswith("/about-us"):
+            return _Res("<html><body>About us</body></html>", "text/html")
+        return _Res("<html><body>Hi</body></html>", "text/html")
+
+    monkeypatch.setattr(website_fetcher, "fetch", fetch)
+    fetched = await website_fetcher.fetch_website("https://acme.example.com")
+    paths = [p["path"] for p in fetched["pages"]]
+    assert "/about-us" in paths
+    about_us = next(p for p in fetched["pages"] if p["path"] == "/about-us")
+    assert "About us" in about_us["html"]
+    assert any(url.endswith("/about-us") for url in fetched_paths)
+
+
+@pytest.mark.asyncio
+async def test_about_us_is_not_fetched_when_about_succeeds(monkeypatch):
+    async def fetch(url, **_kw):
+        if url.endswith("/robots.txt"):
+            return _Res("", "text/plain")
+        return _Res("<html><body>Hi</body></html>", "text/html")
+
+    monkeypatch.setattr(website_fetcher, "fetch", fetch)
+    fetched = await website_fetcher.fetch_website("https://acme.example.com")
+    paths = [p["path"] for p in fetched["pages"]]
+    assert "/about" in paths
+    assert "/about-us" not in paths
+
+
+@pytest.mark.asyncio
 async def test_ssl_follows_homepage_final_url_when_it_answers(monkeypatch):
     class _Redirect:
         def __init__(self):

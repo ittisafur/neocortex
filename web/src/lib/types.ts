@@ -82,6 +82,13 @@ export type Business = {
   created_at: string;
   updated_at: string;
   research_status?: string;
+  verdict?: string;
+  verdict_score?: number;
+  headline?: string;
+  services?: Array<{ key: string; label: string; reason: string; offered: boolean }>;
+  overall_score?: number;
+  score_explanation?: Array<{ label: string; delta: number }>;
+  has_email?: boolean;
 };
 
 /** company_profiles row (Atlas knowledge profile). */

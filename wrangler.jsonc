@@ -122,6 +122,11 @@
       "name": "neocortex-dossier",
       "binding": "DOSSIER_WORKFLOW",
       "class_name": "DossierWorkflow"
+    },
+    {
+      "name": "neocortex-lead-brief",
+      "binding": "LEAD_BRIEF",
+      "class_name": "LeadBriefWorkflow"
     }
   ],
   "placement": {

@@ -378,7 +378,7 @@ async def test_unsafe_social_and_unconfigured_send_nothing(monkeypatch):
 def research(monkeypatch):
     """Run research on a site our own fetcher reads as `fetched`."""
 
-    async def _noop(env, business_id, force=False):
+    async def _noop(env, business_id, force=False, start_brief=True):
         return {"ok": True}
 
     monkeypatch.setattr("neocortex.scout.analysis.run_business_analysis", _noop)

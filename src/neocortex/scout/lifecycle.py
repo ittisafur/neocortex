@@ -33,6 +33,11 @@ def after_analysis(previous: str, qualified: bool) -> str:
     return "contact_found" if previous == "contact_found" else "discovered"
 
 
+def after_brief(previous: str, verdict: str) -> str:
+    """After a brief: only `strong` auto-qualifies. Acted leads stay put."""
+    return after_analysis(previous, (verdict or "") == "strong")
+
+
 def after_enrichment(previous: str, has_contacts: bool) -> str:
     previous = (previous or "").lower()
     if previous in _EARLY or previous == "contact_found":

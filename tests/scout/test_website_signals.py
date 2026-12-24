@@ -112,7 +112,14 @@ def test_booking_vendors_match_raw_html_including_scripts():
 
 def test_booking_phrases_and_book_links_in_stripped_html():
     assert extract_signals([_page('<a href="/book-now">Go</a>')])["has_booking"] is True
-    assert extract_signals([_page("<p>Book_Online today</p>")])["has_booking"] is True
+    assert extract_signals([_page("<p>Book_Online today</p>")])["has_booking"] is False
+    assert extract_signals([_page("<p>Schedule online</p><form></form>")])["has_booking"] is False
+    assert extract_signals([_page('<a href="/contact">Schedule online</a><form></form>')])[
+        "has_booking"
+    ] is False
+    assert extract_signals([_page('<a href="https://calendly.com/abc">Schedule online</a>')])[
+        "has_booking"
+    ] is True
     assert extract_signals([_page('<a href="/booking">Schedule</a>')])["has_booking"] is True
     # Script bodies are stripped, so a phrase that only appears there is ignored.
     html = "<script>var cta = 'book now';</script><p>Hello</p>"

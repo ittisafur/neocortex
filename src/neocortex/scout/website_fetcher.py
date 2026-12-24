@@ -214,6 +214,16 @@ async def fetch_website(website_url: str) -> dict:
             continue
         pages.append(await _fetch_with_redirects(target))
 
+    about = next((p for p in pages if p.get("path") == "/about"), None)
+    about_ok = bool(
+        about
+        and 200 <= int(about.get("status") or 0) < 300
+        and (about.get("html") or "").strip()
+        and not (about.get("error") or "")
+    )
+    if not about_ok and robots_allow(robots_txt, _BOT_NAME, "/about-us"):
+        pages.append(await _fetch_with_redirects(f"{origin}/about-us"))
+
     homepage = pages[0] if pages else None
     # After redirects the listed URL's scheme can be wrong.
     if homepage and 200 <= int(homepage.get("status") or 0) < 300:

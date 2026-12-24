@@ -81,6 +81,25 @@ def test_next_tier_degradation_order():
     assert next_tier(Tier.CHEAP) is None
 
 
+def test_lead_brief_pitch_and_fact_check_chains():
+    brief = route("lead_brief")
+    pitch = route("pitch")
+    check = route("fact_check")
+    assert [plan.model for plan in brief] == [
+        "deepseek/deepseek-v4.1-flash",
+        "anthropic/claude-haiku-5.5",
+        "@cf/zai-org/glm-4.7-flash",
+    ]
+    assert [plan.model for plan in pitch] == [plan.model for plan in brief]
+    assert check[0].model == "anthropic/claude-haiku-5.5"
+    assert check[1].model == "deepseek/deepseek-v4.1-flash"
+    assert check[2].provider == "workers-ai"
+    assert check[2].model == "@cf/zai-org/glm-4.7-flash"
+    assert route("analysis")[2].model == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    analysis = route("analysis")
+    assert analysis[1].model == "deepseek/deepseek-chat-v3"
+
+
 def test_known_providers_excludes_rules():
     providers = known_providers()
 

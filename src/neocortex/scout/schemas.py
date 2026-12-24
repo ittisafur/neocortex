@@ -11,6 +11,7 @@ from typing import Any
 from pydantic import BaseModel, TypeAdapter, model_validator
 
 from neocortex.api.deps import query_int
+from neocortex.db.repos.lead_briefs import SERVICE_KEYS
 from neocortex.schemas import StrictInput, TolerantModel, load_json_column
 from neocortex.scout.geo import MAX_CAMPAIGN_CITIES
 from neocortex.scout.geo_countries import COUNTRIES
@@ -121,6 +122,42 @@ class CampaignListQuery(BaseModel):
     limit: query_int(_BUSINESS_LIST_LIMIT_DEFAULT) = _BUSINESS_LIST_LIMIT_DEFAULT
 
 
+_VERDICTS = frozenset({"strong", "possible", "skip"})
+_TRUE_FALSE = frozenset({"true", "false"})
+
+
+def _optional_bool(raw: str, name: str) -> bool | None:
+    if not raw:
+        return None
+    value = raw.strip().lower()
+    if value not in _TRUE_FALSE:
+        raise ValueError(f"{name} must be true or false")
+    return value == "true"
+
+
+def _optional_float(raw: str, name: str) -> float | None:
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number") from None
+    if value != value:  # NaN
+        raise ValueError(f"{name} must be a number")
+    return value
+
+
+def _optional_int(raw: str, name: str) -> int | None:
+    if not raw:
+        return None
+    try:
+        if "." in raw:
+            raise ValueError
+        return int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be an integer") from None
+
+
 class BusinessListQuery(BaseModel):
     campaign_id: str = ""
     industry: str = ""
@@ -129,6 +166,63 @@ class BusinessListQuery(BaseModel):
     q: str = ""
     limit: query_int(_BUSINESS_LIST_LIMIT_DEFAULT) = _BUSINESS_LIST_LIMIT_DEFAULT
     offset: query_int(0) = 0
+    verdict: str = ""
+    service: str = ""
+    has_website: str = ""
+    has_phone: str = ""
+    has_email: str = ""
+    claimed: str = ""
+    rating_min: str = ""
+    rating_max: str = ""
+    reviews_min: str = ""
+    reviews_max: str = ""
+    photos_min: str = ""
+    photos_max: str = ""
+    score_min: str = ""
+    score_max: str = ""
+    verdict_parsed: str = ""
+    service_parsed: str = ""
+    has_website_parsed: bool | None = None
+    has_phone_parsed: bool | None = None
+    has_email_parsed: bool | None = None
+    claimed_parsed: bool | None = None
+    rating_min_parsed: float | None = None
+    rating_max_parsed: float | None = None
+    reviews_min_parsed: int | None = None
+    reviews_max_parsed: int | None = None
+    photos_min_parsed: int | None = None
+    photos_max_parsed: int | None = None
+    score_min_parsed: float | None = None
+    score_max_parsed: float | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def parse_filters(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        verdict = str(data.get("verdict") or "").strip().lower()
+        if verdict and verdict not in _VERDICTS:
+            raise ValueError("verdict must be strong, possible or skip")
+        service = str(data.get("service") or "").strip().lower()
+        if service and service not in SERVICE_KEYS:
+            raise ValueError("service must be a known service key")
+        return {
+            **data,
+            "verdict_parsed": verdict,
+            "service_parsed": service,
+            "has_website_parsed": _optional_bool(str(data.get("has_website") or ""), "has_website"),
+            "has_phone_parsed": _optional_bool(str(data.get("has_phone") or ""), "has_phone"),
+            "has_email_parsed": _optional_bool(str(data.get("has_email") or ""), "has_email"),
+            "claimed_parsed": _optional_bool(str(data.get("claimed") or ""), "claimed"),
+            "rating_min_parsed": _optional_float(str(data.get("rating_min") or ""), "rating_min"),
+            "rating_max_parsed": _optional_float(str(data.get("rating_max") or ""), "rating_max"),
+            "reviews_min_parsed": _optional_int(str(data.get("reviews_min") or ""), "reviews_min"),
+            "reviews_max_parsed": _optional_int(str(data.get("reviews_max") or ""), "reviews_max"),
+            "photos_min_parsed": _optional_int(str(data.get("photos_min") or ""), "photos_min"),
+            "photos_max_parsed": _optional_int(str(data.get("photos_max") or ""), "photos_max"),
+            "score_min_parsed": _optional_float(str(data.get("score_min") or ""), "score_min"),
+            "score_max_parsed": _optional_float(str(data.get("score_max") or ""), "score_max"),
+        }
 
 
 class CreateCampaignBody(StrictInput):
@@ -206,6 +300,26 @@ class ForceBody(StrictInput):
     @property
     def force_flag(self) -> bool:
         return bool(self.force)
+
+
+class PitchBody(StrictInput):
+    """POST /api/businesses/{id}/pitch."""
+
+    angle_id: Any = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def require_angle(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        angle_id = data.get("angle_id")
+        if not angle_id or not isinstance(angle_id, str) or not angle_id.strip():
+            raise ValueError("angle_id required")
+        return {**data, "angle_id": angle_id.strip()}
+
+    @property
+    def angle_id_str(self) -> str:
+        return str(self.angle_id or "")
 
 
 class DossierBody(StrictInput):

@@ -44,11 +44,17 @@ _BOOKING_VENDOR_RE = re.compile(
     r"|nexhealth|localmed|scheduler\.netic\.ai|neticscheduler",
     re.IGNORECASE,
 )
-# Visible copy and /book links; separators may be space, hyphen, underscore
-# or nothing so `/book-now` counts. Bounded so a hostile page stays linear.
-_BOOKING_TEXT_RE = re.compile(
-    r"book[\s_-]*now|book[\s_-]*online|schedule[\s_-]*online"
-    r"""|href=["'][^"']{0,500}/book(?:ing)?(?:["'/?#]|$)""",
+# Real booking pages: /book, /booking, /book-now. Phrase-only CTAs such as
+# "schedule online" do not count unless they point at one of these or a vendor.
+_BOOKING_HREF_RE = re.compile(
+    r"""(?:href|action)=["'][^"']{0,500}(?:"""
+    r"""/book(?:ing|-now)?(?:["'/?#]|$)|"""
+    r"""scheduler\.servicetitan\.com|scheduleengine\.net|"""
+    r"""book\.housecallpro\.com|client\.housecallpro\.com|"""
+    r"""clienthub\.getjobber\.com|calendly\.com|acuityscheduling|"""
+    r"""booksy\.com|setmore|squareup\.com/appointments|square\.site/book|"""
+    r"""vagaro\.com|fresha\.com|schedulicity\.com|zocdoc\.com|"""
+    r"""nexhealth|localmed|scheduler\.netic\.ai|neticscheduler)""",
     re.IGNORECASE,
 )
 _CHAT_RE = re.compile(
@@ -227,7 +233,7 @@ def extract_signals(pages: list[dict]) -> dict:
             has_contact_form = True
             evidence.append(f"form detected on {path}")
 
-        if _BOOKING_VENDOR_RE.search(raw_lower) or _BOOKING_TEXT_RE.search(lower):
+        if _BOOKING_VENDOR_RE.search(raw_lower) or _BOOKING_HREF_RE.search(raw_lower):
             has_booking = True
             evidence.append(f"booking signal on {path}")
 

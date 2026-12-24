@@ -62,11 +62,12 @@ from neocortex.scout.free_tier import REFUSED, is_configured, void_rejected
 from neocortex.scout.lifecycle import ACTED, after_analysis, after_research
 from neocortex.scout.website_fetcher import fetch_website, looks_like_html
 from neocortex.scout.website_signals import extract_signals
+from neocortex.scout.website_text import extract_page_text
 
 # Port of `RESEARCH_TTL_MS` (7 days) in `research.ts`.
 RESEARCH_TTL_SECONDS = 7 * 24 * 60 * 60
-# Bump when detection changes.
-DETECTOR_VERSION = 2
+# Bump when detection changes. Version 3 stores visible page text.
+DETECTOR_VERSION = 3
 
 
 def _age_seconds(iso_timestamp: str) -> float | None:
@@ -175,7 +176,9 @@ async def _analyze_and_enrich(
         try:
             from neocortex.scout.analysis import run_business_analysis
 
-            await run_business_analysis(env, business_id, force=force)
+            await run_business_analysis(
+                env, business_id, force=force, start_brief=False
+            )
         except Exception as exc:  # noqa: BLE001
             log_error("lead_analysis_failed", exc, business_id=business_id)
     try:
@@ -205,6 +208,9 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
     if business is None:
         raise ValueError("Business not found")
     if not business.get("website_url"):
+        from neocortex.scout.brief_runner import maybe_run_lead_brief
+
+        await maybe_run_lead_brief(env, business_id)
         raise ValueError("business has no website url")
 
     existing = await research_repo.get_by_business_id(business_id)
@@ -217,6 +223,9 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
                 business_id,
                 analyze=await _needs_scoring(db, business_id),
             )
+            from neocortex.scout.brief_runner import maybe_run_lead_brief
+
+            await maybe_run_lead_brief(env, business_id)
             return {"skipped": True, "reason": "fresh_cache", "research": existing}
 
     try:
@@ -260,6 +269,7 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
             raise RuntimeError(f"Website returned no readable page ({detail}){note}")
         signals = extract_signals(pages)
         signals["detector_version"] = DETECTOR_VERSION
+        signals["page_text"] = extract_page_text(pages)
         scores = compute_deterministic_scores(signals, bool(fetched.get("ssl_enabled")))
     except Exception as exc:  # noqa: BLE001 - recorded on the research row, not raised
         error_message = error_text(exc)
@@ -273,6 +283,9 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
         await _retire_failed_read(
             db, refreshed, not_a_website="Not HTML" in error_message
         )
+        from neocortex.scout.brief_runner import maybe_run_lead_brief
+
+        await maybe_run_lead_brief(env, business_id)
         return {"ok": False, "status": "failed", "error": error_message}
 
     homepage = next((p for p in pages if p.get("path") == "/"), pages[0] if pages else None)
@@ -340,6 +353,10 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
     # Every researched lead is scored: qualification is an ICP decision, so a
     # good website is no reason to leave the lead unscored.
     await _analyze_and_enrich(env, business_id, analyze=True, force=force)
+
+    from neocortex.scout.brief_runner import maybe_run_lead_brief
+
+    await maybe_run_lead_brief(env, business_id)
 
     return {"ok": True, "status": "completed", "should_analyze": should_analyze_with_ai(scores)}
 

@@ -112,6 +112,7 @@ class SignalsColumn(TolerantModel):
     evidence: LooseList | None = None
     contact_hits: LooseList | None = None
     detector_version: int | float | str | None = None
+    page_text: dict[str, Any] | None = None
 
 
 class AtlasIcpColumn(TolerantModel):

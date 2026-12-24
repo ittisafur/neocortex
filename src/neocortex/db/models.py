@@ -473,6 +473,38 @@ class LatencyMetric(Base):
     recorded_at: Mapped[str] = mapped_column(Text, nullable=False)
 
 
+class LeadBrief(Base):
+    __tablename__ = 'lead_briefs'
+    __table_args__ = (
+        UniqueConstraint('business_id'),
+        Index('idx_lead_briefs_business_id', 'business_id'),
+        Index('idx_lead_briefs_verdict', 'verdict'),
+        Index('idx_lead_briefs_verdict_score', 'verdict_score'),
+        Index('idx_lead_briefs_service_keys', 'service_keys'),
+        Index('idx_lead_briefs_status', 'status'),
+    )
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True, nullable=False)
+    business_id: Mapped[str] = mapped_column(Text, ForeignKey('businesses.id', ondelete='CASCADE'), nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    verdict: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    verdict_score: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text('0'))
+    headline: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    service_keys: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    analysis_json: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'{}'"))
+    qualification_json: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'{}'"))
+    services_json: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'[]'"))
+    angles_json: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'[]'"))
+    pitch_json: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    facts_json: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'{}'"))
+    models_json: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'{}'"))
+    input_hash: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    error: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    run_token: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    created_at: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 class LeadDossier(Base):
     __tablename__ = 'lead_dossiers'
     __table_args__ = (

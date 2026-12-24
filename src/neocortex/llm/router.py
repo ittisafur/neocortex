@@ -39,6 +39,14 @@ _WORKERS_AI_SMALL = ProviderPlan(
     daily_cap_credits=1000.0,
 )
 
+# Cheaper Workers AI backup for brief tasks (~150 neurons a lead vs ~800).
+_WORKERS_AI_GLM_FLASH = ProviderPlan(
+    tier=Tier.FREE,
+    provider="workers-ai",
+    model="@cf/zai-org/glm-4.7-flash",
+    daily_cap_credits=1000.0,
+)
+
 _WORKERS_AI_EMBEDDING = ProviderPlan(
     tier=Tier.FREE,
     provider="workers-ai",
@@ -68,6 +76,37 @@ _GEMINI_FLASH_CHEAP = ProviderPlan(
     provider="gemini",
     model="gemini-2.0-flash",
     daily_cap_credits=5.0,
+)
+
+_OPENROUTER_HAIKU = ProviderPlan(
+    tier=Tier.CHEAP,
+    provider="openrouter",
+    model="anthropic/claude-haiku-5.5",
+    daily_cap_credits=200.0,
+)
+
+_OPENROUTER_DEEPSEEK_V4 = ProviderPlan(
+    tier=Tier.CHEAP,
+    provider="openrouter",
+    model="deepseek/deepseek-v4.1-flash",
+    daily_cap_credits=200.0,
+)
+
+# OPENROUTER_MODEL still overrides the original text tasks only.
+OPENROUTER_MODEL_OVERRIDE_TASKS = frozenset(
+    {"classification", "analysis", "dossier", "icp_generation"}
+)
+
+_BRIEF_CHAIN = (
+    _OPENROUTER_DEEPSEEK_V4,
+    _OPENROUTER_HAIKU,
+    _WORKERS_AI_GLM_FLASH,
+)
+# A different model checks the claims than the one that wrote them.
+_FACT_CHECK_CHAIN = (
+    _OPENROUTER_HAIKU,
+    _OPENROUTER_DEEPSEEK_V4,
+    _WORKERS_AI_GLM_FLASH,
 )
 
 # --- Task registry -----------------------------------------------------------
@@ -105,6 +144,9 @@ _REGISTRY: dict[str, tuple[ProviderPlan, ...]] = {
         _WORKERS_AI_LARGE,
         _DEEPSEEK_CHEAP,
     ),
+    "lead_brief": _BRIEF_CHAIN,
+    "pitch": _BRIEF_CHAIN,
+    "fact_check": _FACT_CHECK_CHAIN,
 }
 
 

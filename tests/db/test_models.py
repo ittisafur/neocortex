@@ -116,7 +116,7 @@ def test_models_match_migrated_schema_both_directions():
         f"table drift: schema-only={sorted(set(schema_tables) - set(model_tables))} "
         f"model-only={sorted(set(model_tables) - set(schema_tables))}"
     )
-    assert len(schema_tables) == 37
+    assert len(schema_tables) == 38
 
     for table in schema_tables:
         mig_cols = _table_info(mig, table)

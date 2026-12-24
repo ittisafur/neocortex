@@ -29,7 +29,7 @@ from neocortex.api.deps import (
 )
 from neocortex.api.errors import ApiError, ErrorStyle, domain_router
 from neocortex.api.responses import json_response
-from neocortex.auth.roles import DEMO_CAMPAIGN_DAILY_LIMIT
+from neocortex.auth.roles import DEMO_CAMPAIGN_DAILY_LIMIT, is_demo
 from neocortex.db.repos.business_enrichment import BusinessEnrichmentRepo
 from neocortex.db.repos.business_research import BusinessResearchRepo
 from neocortex.db.repos.business_sources import BusinessSourcesRepo
@@ -37,6 +37,7 @@ from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.db.repos.contacts import ContactsRepo
 from neocortex.db.repos.jobs import JobsRepo
+from neocortex.db.repos.lead_briefs import LeadBriefsRepo
 from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
 from neocortex.db.repos.lead_scores import LeadScoresRepo
 from neocortex.db.repos.opportunities import OpportunitiesRepo
@@ -52,6 +53,7 @@ from neocortex.scout.schemas import (
     DossierBody,
     ForceBody,
     HandoffBody,
+    PitchBody,
 )
 
 # Port of `BusinessListQuerySchema`'s `limit` bounds.
@@ -231,6 +233,20 @@ async def list_businesses(
         owner_user_id=None if unrestricted else user_id,
         limit=limit,
         offset=offset,
+        verdict=query.verdict_parsed,
+        service=query.service_parsed,
+        has_website=query.has_website_parsed,
+        has_phone=query.has_phone_parsed,
+        has_email=query.has_email_parsed,
+        claimed=query.claimed_parsed,
+        rating_min=query.rating_min_parsed,
+        rating_max=query.rating_max_parsed,
+        reviews_min=query.reviews_min_parsed,
+        reviews_max=query.reviews_max_parsed,
+        photos_min=query.photos_min_parsed,
+        photos_max=query.photos_max_parsed,
+        score_min=query.score_min_parsed,
+        score_max=query.score_max_parsed,
     )
     return json_response({"ok": True, **result})
 
@@ -421,6 +437,89 @@ async def get_business_contacts(
     enrichment = await BusinessEnrichmentRepo(db).get_by_business_id(business["id"])
     contacts = await ContactsRepo(db).list_for_business(business["id"])
     return json_response({"ok": True, "enrichment": enrichment, "contacts": contacts})
+
+
+def _demo_cannot_spend(user: dict | None) -> Response | None:
+    if user and is_demo(user.get("role")):
+        return json_response({"ok": False, "error": "demo_forbidden"}, status=403)
+    return None
+
+
+@router.get("/api/businesses/{business_id}/brief")
+async def get_business_brief(
+    business: dict = Depends(load_business),
+    db: Any = Depends(get_db),
+) -> Response:
+    brief = await LeadBriefsRepo(db).get_by_business_id(business["id"])
+    if brief is not None and not brief.get("status"):
+        brief = None
+    return json_response({"ok": True, "brief": brief})
+
+
+@router.post("/api/businesses/{business_id}/brief")
+async def post_business_brief(
+    request: Request,
+    business: dict = Depends(load_business),
+    db: Any = Depends(get_db),
+    user: dict | None = Depends(session_user),
+    body: ForceBody = json_body(ForceBody, style=_EMPTY_BODY),
+) -> Response:
+    denied = _demo_cannot_spend(user)
+    if denied is not None:
+        return denied
+    jobs = JobsRepo(db)
+    active_job = await jobs.find_active(
+        type="lead_brief", entity_type="business", entity_id=business["id"]
+    )
+    if active_job is not None:
+        return json_response(
+            {"ok": True, "job": active_job, "message": "brief already in progress"},
+            status=202,
+        )
+    if await jobs.find_active(type="lead_pitch", entity_type="business", entity_id=business["id"]):
+        return json_response({"error": "A pitch is being written. Try again in a minute."}, status=409)
+    return await _start_business_workflow(
+        request,
+        db,
+        business_id=business["id"],
+        job_type="lead_brief",
+        binding_attr="LEAD_BRIEF",
+        force=body.force_flag,
+        extra_params={"mode": "brief", "angle_id": ""},
+    )
+
+
+@router.post("/api/businesses/{business_id}/pitch")
+async def post_business_pitch(
+    request: Request,
+    business: dict = Depends(load_business),
+    db: Any = Depends(get_db),
+    user: dict | None = Depends(session_user),
+    body: PitchBody = json_body(PitchBody, style=_EMPTY_BODY),
+) -> Response:
+    denied = _demo_cannot_spend(user)
+    if denied is not None:
+        return denied
+    jobs = JobsRepo(db)
+    active_job = await jobs.find_active(
+        type="lead_pitch", entity_type="business", entity_id=business["id"]
+    )
+    if active_job is not None:
+        return json_response(
+            {"ok": True, "job": active_job, "message": "pitch already in progress"},
+            status=202,
+        )
+    if await jobs.find_active(type="lead_brief", entity_type="business", entity_id=business["id"]):
+        return json_response({"error": "The analysis is being refreshed. Try again in a minute."}, status=409)
+    return await _start_business_workflow(
+        request,
+        db,
+        business_id=business["id"],
+        job_type="lead_pitch",
+        binding_attr="LEAD_BRIEF",
+        force=False,
+        extra_params={"mode": "pitch", "angle_id": body.angle_id_str},
+    )
 
 
 @router.get("/api/businesses/{business_id}/dossier")

@@ -1,13 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { useParams, useSearchParams } from "react-router-dom";
+import { useOutletContext, useParams, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { DetailGridSkeleton, Skeleton } from "@/components/ui/skeleton";
+import type { AuthOutletContext } from "@/components/layout/AppShell";
 import { api } from "@/lib/api";
 import type { Business, Job, Profile } from "@/lib/types";
 import { PageHeader } from "@/features/leads/PageHeader";
 import { JobStatusBanner } from "@/features/leads/JobStatusBanner";
+import { LeadBriefPanel } from "@/features/leads/brief/LeadBriefPanel";
+import type { LeadBrief } from "@/features/leads/brief/types";
 import type {
   ContactDto,
   DossierDto,
@@ -58,12 +61,15 @@ export function BusinessDetailPage() {
   const [searchParams] = useSearchParams();
   const campaignId = searchParams.get("campaign_id") ?? "";
   const qc = useQueryClient();
+  const { user } = useOutletContext<AuthOutletContext>();
+  const canSpend = user.role !== "demo";
 
   const [actionError, setActionError] = useState<string | null>(null);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [jobSeed, setJobSeed] = useState<Job | null>(null);
   const [jobLabel, setJobLabel] = useState("Job");
   const [profileId, setProfileId] = useState("");
+  const [writingAngleId, setWritingAngleId] = useState<string | null>(null);
 
   const profiles = useQuery({
     queryKey: ["profiles"],
@@ -118,6 +124,17 @@ export function BusinessDetailPage() {
     },
   });
 
+  const briefQuery = useQuery({
+    queryKey: ["business-brief", id],
+    enabled: Boolean(id),
+    queryFn: async () => {
+      const res = await api.get<{ ok: boolean; brief: LeadBrief | null }>(
+        `/api/businesses/${id}/brief`,
+      );
+      return res.brief ?? null;
+    },
+  });
+
   const jobQuery = useQuery({
     queryKey: ["job", activeJobId],
     enabled: Boolean(activeJobId),
@@ -141,8 +158,10 @@ export function BusinessDetailPage() {
       setActionError(job.error || `${jobLabel} failed`);
     }
     void qc.invalidateQueries({ queryKey: ["business-detail", id] });
+    void qc.invalidateQueries({ queryKey: ["business-brief", id] });
     setActiveJobId(null);
     setJobSeed(null);
+    setWritingAngleId(null);
   }, [jobQuery.data?.job, activeJobId, jobLabel, id, qc]);
 
   function onJobStarted(job: Job, label: string) {
@@ -155,6 +174,8 @@ export function BusinessDetailPage() {
   async function handleActionResult(res: ActionResponse, label: string) {
     if (res.skipped) {
       await qc.invalidateQueries({ queryKey: ["business-detail", id] });
+      await qc.invalidateQueries({ queryKey: ["business-brief", id] });
+      setWritingAngleId(null);
       return;
     }
     if (res.job) {
@@ -162,6 +183,8 @@ export function BusinessDetailPage() {
       return;
     }
     await qc.invalidateQueries({ queryKey: ["business-detail", id] });
+    await qc.invalidateQueries({ queryKey: ["business-brief", id] });
+    setWritingAngleId(null);
   }
 
   const researchMutation = useMutation({
@@ -195,6 +218,23 @@ export function BusinessDetailPage() {
     onError: (err) => setActionError(errMessage(err)),
   });
 
+  const briefMutation = useMutation({
+    mutationFn: () =>
+      api.post<ActionResponse>(`/api/businesses/${id}/brief`, { force: true }),
+    onSuccess: (res) => void handleActionResult(res, "AI analysis"),
+    onError: (err) => setActionError(errMessage(err)),
+  });
+
+  const pitchMutation = useMutation({
+    mutationFn: (angleId: string) =>
+      api.post<ActionResponse>(`/api/businesses/${id}/pitch`, { angle_id: angleId }),
+    onSuccess: (res) => void handleActionResult(res, "Pitch"),
+    onError: (err) => {
+      setWritingAngleId(null);
+      setActionError(errMessage(err));
+    },
+  });
+
   const handoffMutation = useMutation({
     mutationFn: (payload: Record<string, unknown>) =>
       api.post(`/api/businesses/${id}/handoff`, payload),
@@ -210,7 +250,10 @@ export function BusinessDetailPage() {
     analyzeMutation.isPending ||
     enrichMutation.isPending ||
     dossierMutation.isPending ||
-    handoffMutation.isPending;
+    handoffMutation.isPending ||
+    briefMutation.isPending ||
+    pitchMutation.isPending ||
+    Boolean(activeJobId);
 
   const busy = researchMutation.isPending
     ? "research"
@@ -222,7 +265,11 @@ export function BusinessDetailPage() {
           ? "dossier"
           : handoffMutation.isPending
             ? "handoff"
-            : null;
+            : briefMutation.isPending
+              ? "brief"
+              : pitchMutation.isPending
+                ? "pitch"
+                : null;
 
   if (detail.isPending) {
     return (
@@ -306,63 +353,67 @@ export function BusinessDetailPage() {
           </span>
         }
         actions={
-          <>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={actionPending}
-              onClick={() => researchMutation.mutate()}
-            >
-              {busy === "research" ? "Researching…" : "Research"}
-            </Button>
-            <Button
-              type="button"
-              disabled={actionPending}
-              onClick={() => analyzeMutation.mutate()}
-            >
-              {busy === "analyze" ? "Analyzing…" : "Analyze"}
-            </Button>
-            <Button
-              type="button"
-              variant="accent"
-              disabled={actionPending || (!business.domain && !business.website_url)}
-              onClick={() => enrichMutation.mutate()}
-            >
-              {busy === "enrich" ? "Enriching…" : "Enrich"}
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={actionPending}
-              onClick={() => dossierMutation.mutate()}
-            >
-              {busy === "dossier" ? "Generating…" : "Dossier"}
-            </Button>
-            <select
-              aria-label="Knowledge profile for handoff"
-              className="h-9 border border-line bg-panel px-2 text-sm text-ink"
-              value={profileId}
-              disabled={profiles.isPending || actionPending}
-              onChange={(e) => setProfileId(e.target.value)}
-            >
-              <option value="" disabled>
-                Voice profile…
-              </option>
-              {(profiles.data || []).map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
+          canSpend ? (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={actionPending}
+                onClick={() => researchMutation.mutate()}
+              >
+                {busy === "research" ? "Researching…" : "Research"}
+              </Button>
+              <Button
+                type="button"
+                disabled={actionPending}
+                onClick={() => analyzeMutation.mutate()}
+              >
+                {busy === "analyze" ? "Analyzing…" : "Analyze"}
+              </Button>
+              <Button
+                type="button"
+                variant="accent"
+                disabled={actionPending || (!business.domain && !business.website_url)}
+                onClick={() => enrichMutation.mutate()}
+              >
+                {busy === "enrich" ? "Enriching…" : "Enrich"}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={actionPending}
+                onClick={() => dossierMutation.mutate()}
+              >
+                {busy === "dossier" ? "Generating…" : "Dossier"}
+              </Button>
+              <select
+                aria-label="Knowledge profile for handoff"
+                className="h-9 border border-line bg-panel px-2 text-sm text-ink"
+                value={profileId}
+                disabled={profiles.isPending || actionPending}
+                onChange={(e) => setProfileId(e.target.value)}
+              >
+                <option value="" disabled>
+                  Voice profile…
                 </option>
-              ))}
-            </select>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={actionPending || !profileId}
-              onClick={() => handoff()}
-            >
-              {busy === "handoff" ? "Handing off…" : "Handoff to voice"}
-            </Button>
-          </>
+                {(profiles.data || []).map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={actionPending || !profileId}
+                onClick={() => handoff()}
+              >
+                {busy === "handoff" ? "Handing off…" : "Handoff to voice"}
+              </Button>
+            </>
+          ) : (
+            <p className="text-sm text-ink/50">Demo accounts can read results only.</p>
+          )
         }
       />
 
@@ -381,6 +432,24 @@ export function BusinessDetailPage() {
       {activeJob ? (
         <JobStatusBanner title={jobLabel} job={activeJob} />
       ) : null}
+
+      <LeadBriefPanel
+        brief={briefQuery.data}
+        loading={briefQuery.isPending}
+        error={
+          briefQuery.isError
+            ? errMessage(briefQuery.error)
+            : null
+        }
+        canSpend={canSpend}
+        busy={actionPending}
+        writingAngleId={writingAngleId}
+        onRefresh={() => briefMutation.mutate()}
+        onWritePitch={(angleId) => {
+          setWritingAngleId(angleId);
+          pitchMutation.mutate(angleId);
+        }}
+      />
 
       <div className="grid gap-4 lg:grid-cols-2">
         <section className="border border-line bg-panel p-4">
@@ -508,6 +577,23 @@ export function BusinessDetailPage() {
               <p className="text-ink/80">
                 <span className="text-ink/45">Opener:</span> {dossier.call_opener || "—"}
               </p>
+              <p className="text-ink/80">
+                <span className="text-ink/45">Email:</span> {dossier.email_snippet || "—"}
+              </p>
+              {Array.isArray(dossier.talk_track) && dossier.talk_track.length ? (
+                <div>
+                  <p className="text-ink/45">Talk track</p>
+                  <ul className="mt-1 list-disc pl-5 text-ink/70">
+                    {dossier.talk_track.map((line, i) => (
+                      <li key={i}>{line}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <p className="text-ink/80">
+                  <span className="text-ink/45">Talk track:</span> —
+                </p>
+              )}
               {dossier.pain_summary?.length ? (
                 <ul className="list-disc pl-5 text-ink/70">
                   {dossier.pain_summary.map((p, i) => (

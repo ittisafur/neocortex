@@ -54,7 +54,7 @@ export function AppShell({ user }: AppShellProps) {
   });
 
   return (
-    <div className="flex min-h-svh">
+    <div className="flex min-h-svh flex-col md:flex-row">
       <AppSidebar
         user={user}
         onLogout={() => logoutMutation.mutate()}
@@ -62,12 +62,12 @@ export function AppShell({ user }: AppShellProps) {
       />
       <main className="min-w-0 flex-1 overflow-auto">
         {user.role === "demo" ? (
-          <div className="border-b border-warn/30 bg-warn/10 px-6 py-2.5 text-sm text-ink">
+          <div className="border-b border-warn/30 bg-warn/10 px-4 py-2.5 text-sm text-ink md:px-6">
             Demo account — up to 5 new campaigns per day. Access ends{" "}
             {formatDemoEnds(user)}.
           </div>
         ) : null}
-        <div className="mx-auto max-w-6xl px-6 py-8">
+        <div className="mx-auto max-w-6xl px-4 py-6 md:px-6 md:py-8">
           <Outlet context={{ user } satisfies AuthOutletContext} />
         </div>
       </main>

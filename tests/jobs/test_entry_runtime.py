@@ -139,6 +139,15 @@ async def test_workflow_payload_fields_and_step_names(monkeypatch):
         seen["analyze"] = {"business_id": business_id, "force": force}
         return {"ok": True}
 
+    async def lead_brief(_env, business_id, force=False, mode="brief", angle_id=""):
+        seen["lead_brief"] = {
+            "business_id": business_id,
+            "force": force,
+            "mode": mode,
+            "angle_id": angle_id,
+        }
+        return {"ok": True}
+
     async def dossier(_env, business_id, campaign_id="", force=False):
         seen["dossier"] = {
             "business_id": business_id,
@@ -168,6 +177,7 @@ async def test_workflow_payload_fields_and_step_names(monkeypatch):
 
     monkeypatch.setattr("neocortex.scout.research.run_business_research", research)
     monkeypatch.setattr("neocortex.scout.analysis.run_business_analysis", analyze)
+    monkeypatch.setattr("neocortex.scout.brief_runner.run_lead_brief", lead_brief)
     monkeypatch.setattr("neocortex.scout.dossier.run_generate_dossier", dossier)
     monkeypatch.setattr("neocortex.scout.discovery.run_campaign_discovery", discover)
     monkeypatch.setattr("neocortex.knowledge.ingestion.process_document", process_document)
@@ -176,6 +186,7 @@ async def test_workflow_payload_fields_and_step_names(monkeypatch):
     research_job = await jobs.create(id="jr", type="research_business")
     analyze_job = await jobs.create(id="ja", type="analyze_business")
     dossier_job = await jobs.create(id="jd", type="generate_dossier")
+    brief_job = await jobs.create(id="jb", type="lead_brief")
     knowledge_job = await jobs.create(id="jk", type="knowledge_index")
     discover_job = await jobs.create(id="jc", type="discover_campaign")
 
@@ -192,6 +203,19 @@ async def test_workflow_payload_fields_and_step_names(monkeypatch):
             payload={"business_id": "b2", "force": True, "job_id": analyze_job}
         ),
         analyze_step,
+    )
+    brief_step = _CrossingStep()
+    await entry.LeadBriefWorkflow(env).run(
+        SimpleNamespace(
+            payload={
+                "business_id": "b4",
+                "force": True,
+                "mode": "pitch",
+                "angle_id": "a1",
+                "job_id": brief_job,
+            }
+        ),
+        brief_step,
     )
     dossier_step = _CrossingStep()
     await entry.DossierWorkflow(env).run(
@@ -224,6 +248,13 @@ async def test_workflow_payload_fields_and_step_names(monkeypatch):
 
     assert seen["research"] == {"business_id": "b1", "force": True}
     assert seen["analyze"] == {"business_id": "b2", "force": True}
+    assert seen["lead_brief"] == {
+        "business_id": "b4",
+        "force": True,
+        "mode": "pitch",
+        "angle_id": "a1",
+    }
+    assert brief_step.names[0] == "run-lead-brief"
     assert seen["dossier"] == {
         "business_id": "b3",
         "campaign_id": "camp-9",

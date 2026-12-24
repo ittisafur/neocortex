@@ -15,15 +15,8 @@ same integer outputs, not just "close enough" ones.
 from __future__ import annotations
 
 import math
-import re
 
 from neocortex.scout.lifecycle import QUALIFY_THRESHOLD
-
-# "under 500 Google reviews" and the same idea in nearby wording.
-_REVIEW_CAP_RE = re.compile(
-    r"(?:under|below|fewer than|less than|at most)\s+(\d[\d,]*)\s+(?:google\s+)?reviews?",
-    re.IGNORECASE,
-)
 
 # Below this ICP match a lead cannot qualify, however weak its website is.
 MIN_ICP_FIT = 50
@@ -52,39 +45,17 @@ def _clamp(n: float) -> int:
 
 
 def google_review_cap(size_signals: object) -> int | None:
-    """Lowest Google-review maximum named in the ICP size signals, or None."""
-    if not size_signals:
-        return None
-    items = size_signals if isinstance(size_signals, (list, tuple)) else [size_signals]
-    caps = [
-        int(match.group(1).replace(",", ""))
-        for item in items
-        for match in _REVIEW_CAP_RE.finditer(str(item))
-    ]
-    return min(caps) if caps else None
+    """No upper Google-review cap. Kept so callers can drop the old gate."""
+    del size_signals
+    return None
 
 
 def icp_fit_with_review_cap(
     icp_fit: dict | None, review_count: object, size_signals: object
 ) -> dict | None:
-    """A shop more than twice the ICP review cap cannot qualify."""
-    cap = google_review_cap(size_signals)
-    if cap is None:
-        return icp_fit
-    try:
-        reviews = int(review_count or 0)
-    except (TypeError, ValueError):
-        reviews = 0
-    if reviews <= cap * 2:
-        return icp_fit
-    reason = f"over {cap * 2} Google reviews"
-    if isinstance(icp_fit, dict):
-        try:
-            score = min(float(icp_fit.get("score") or 0), float(MIN_ICP_FIT - 1))
-        except (TypeError, ValueError):
-            score = 0.0
-        return {**icp_fit, "score": score, "disqualified": True, "reason": reason}
-    return {"score": 0, "disqualified": True, "reason": reason}
+    """Review counts have no upper limit; the ICP fit is unchanged."""
+    del review_count, size_signals
+    return icp_fit
 
 
 def compute_transparent_score(

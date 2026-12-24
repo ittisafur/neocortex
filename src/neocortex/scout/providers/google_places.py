@@ -77,9 +77,6 @@ DETAILS_FIELD_MASK = ",".join(
     ]
 )
 
-# Google ranks the biggest firms first; above this a listing is a chain,
-# not a local shop we can sell to.
-_SMALL_REVIEW_MAX = 1000
 _PAGE_SIZE = 20
 _MAX_PAGES = 3
 
@@ -233,9 +230,8 @@ class GooglePlacesProvider:
                 "languageCode": "en",
             }
             city_rows: list[dict] = []
-            small = 0
 
-            # Another page only while this city is short of small shops.
+            # Another page only while this city is short of listings.
             for _page in range(_MAX_PAGES):
                 try:
                     if self._env is not None:
@@ -259,10 +255,8 @@ class GooglePlacesProvider:
                         continue
                     seen.add(place_id)
                     city_rows.append(mapped)
-                    if int(mapped.get("review_count") or 0) <= _SMALL_REVIEW_MAX:
-                        small += 1
                 next_token = data.nextPageToken or ""
-                if not next_token or small >= share:
+                if not next_token or len(city_rows) >= share:
                     break
                 body = {**body, "pageToken": next_token}
 
@@ -316,7 +310,7 @@ class GooglePlacesProvider:
 
 
 def _pick_businesses(by_city: list[list[dict]], max_results: int) -> list[dict]:
-    """Round-robin small shops, then fill with the least-reviewed bigger ones."""
+    """Round-robin cities. Review count has no upper limit."""
     picked: list[dict] = []
     taken: set[str] = set()
     indexes = [0] * len(by_city)
@@ -330,31 +324,12 @@ def _pick_businesses(by_city: list[list[dict]], max_results: int) -> list[dict]:
                 place_id = row.get("provider_record_id") or ""
                 if place_id in taken:
                     continue
-                if int(row.get("review_count") or 0) > _SMALL_REVIEW_MAX:
-                    continue
                 taken.add(place_id)
                 picked.append(row)
                 progressed = True
                 break
             if len(picked) >= max_results:
                 return picked
-
-    bigger = [
-        row
-        for rows in by_city
-        for row in rows
-        if (row.get("provider_record_id") or "") not in taken
-        and int(row.get("review_count") or 0) > _SMALL_REVIEW_MAX
-    ]
-    bigger.sort(key=lambda row: int(row.get("review_count") or 0))
-    for row in bigger:
-        place_id = row.get("provider_record_id") or ""
-        if place_id in taken:
-            continue
-        taken.add(place_id)
-        picked.append(row)
-        if len(picked) >= max_results:
-            break
     return picked
 
 

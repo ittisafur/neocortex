@@ -242,7 +242,7 @@ async def test_places_drops_closed_and_pages_until_share(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_places_fills_with_smallest_big_firms(monkeypatch):
+async def test_places_keeps_high_review_listings_in_search_order(monkeypatch):
     query = "HVAC United States"
     fetch = _PlacesFetch(
         {
@@ -264,7 +264,8 @@ async def test_places_fills_with_smallest_big_firms(monkeypatch):
         max_results=2,
     )
     # Same page also keeps the leftover as a spare for a blocked site.
-    assert [row["provider_record_id"] for row in found] == ["small", "big", "huge"]
+    # Review count has no upper limit, so search order is kept.
+    assert [row["provider_record_id"] for row in found] == ["huge", "big", "small"]
 
 
 class _Finder:
@@ -384,8 +385,8 @@ def test_analysis_and_icp_prompts_carry_the_new_rules():
     assert "Check each listed disqualifier against website_signals" in SYSTEM_PROMPT
     assert "Report a pain point only if a signal shows it." in SYSTEM_PROMPT
     assert "I didn't see" in SYSTEM_PROMPT
-    assert "under 500 Google reviews" in ICP_SYSTEM
-    assert "never below 100" in ICP_SYSTEM
+    assert "under 50" in ICP_SYSTEM
+    assert "no upper review limit" in ICP_SYSTEM
     assert "Never judge design or age" in ICP_SYSTEM
     assert "make no claim about the reader" in ICP_SYSTEM
     assert "parts store" in SYSTEM_PROMPT
@@ -1153,7 +1154,7 @@ async def test_invented_note_numbers_retry_then_drop():
 
 
 def test_review_cap_blocks_twice_the_icp_maximum():
-    assert google_review_cap(["under 500 Google reviews"]) == 500
+    assert google_review_cap(["under 500 Google reviews"]) is None
     assert google_review_cap(["small business"]) is None
     kept = icp_fit_with_review_cap(
         {"score": 90, "disqualified": False, "reason": "match"},
@@ -1161,13 +1162,13 @@ def test_review_cap_blocks_twice_the_icp_maximum():
         ["under 500 Google reviews"],
     )
     assert kept["score"] == 90
-    blocked = icp_fit_with_review_cap(
+    still = icp_fit_with_review_cap(
         {"score": 90, "disqualified": False, "reason": "match"},
         1001,
         ["under 500 Google reviews"],
     )
-    assert blocked["disqualified"] is True
-    assert blocked["score"] < 50
+    assert still["disqualified"] is False
+    assert still["score"] == 90
     assert icp_fit_with_review_cap({"score": 90}, 5000, ["owner-run"])["score"] == 90
 
 
@@ -1220,8 +1221,8 @@ async def test_analysis_rejects_reviews_over_twice_the_icp_cap(monkeypatch):
 
     monkeypatch.setattr(analysis_module, "analyze_website", _fit)
     result = await run_business_analysis(env, biz["id"])
-    assert result["qualified"] is False
-    assert result["score"]["overall_score"] < 60
+    assert result["score"]["fit_score"] == 90
+    assert result["qualified"] is True
 
 
 def test_icp_openers_drop_noticed_sentences():
@@ -1249,6 +1250,6 @@ def test_numbers_with_thousands_commas():
     from neocortex.scout.dossier import _has_unsupported_claim
     from neocortex.scout.scoring import google_review_cap
 
-    assert google_review_cap(["under 1,000 Google reviews"]) == 1000
+    assert google_review_cap(["under 1,000 Google reviews"]) is None
     assert not _has_unsupported_claim("You have 1,023 reviews.", '{"reviews": 1023}', "")
     assert _has_unsupported_claim("You have 1,024 reviews.", '{"reviews": 1023}', "")

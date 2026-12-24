@@ -1,5 +1,6 @@
+import { useState } from "react";
 import { NavLink } from "react-router-dom";
-import { LayoutDashboard, LogOut } from "lucide-react";
+import { LayoutDashboard, LogOut, Menu } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { navGroups } from "@/components/layout/nav";
@@ -17,28 +18,46 @@ function canManageUsers(role: string | undefined): boolean {
 }
 
 export function AppSidebar({ user, onLogout, loggingOut }: AppSidebarProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+
   return (
-    <aside className="flex h-svh w-60 shrink-0 flex-col border-r border-line bg-panel">
-      <div className="flex items-center gap-2.5 px-4 py-5">
-        <div className="flex size-8 items-center justify-center bg-accent text-xs font-bold text-white">
-          N
+    <aside className="flex w-full shrink-0 flex-col border-b border-line bg-panel md:h-svh md:w-60 md:border-b-0 md:border-r">
+      <div className="flex items-center justify-between gap-2.5 px-4 py-4 md:py-5">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex size-8 items-center justify-center bg-accent text-xs font-bold text-white">
+            N
+          </div>
+          <div className="min-w-0 leading-tight">
+            <p className="font-display truncate text-sm font-semibold tracking-tight text-ink">
+              Neocortex
+            </p>
+            <p className="truncate text-[0.65rem] uppercase tracking-[0.12em] text-ink/55">
+              GTM for freelancers
+            </p>
+          </div>
         </div>
-        <div className="min-w-0 leading-tight">
-          <p className="font-display truncate text-sm font-semibold tracking-tight text-ink">
-            Neocortex
-          </p>
-          <p className="truncate text-[0.65rem] uppercase tracking-[0.12em] text-ink/55">
-            GTM for freelancers
-          </p>
-        </div>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="md:hidden"
+          aria-expanded={menuOpen}
+          aria-controls="app-nav"
+          onClick={() => setMenuOpen((open) => !open)}
+        >
+          <Menu className="size-4" />
+          Menu
+        </Button>
       </div>
 
+      <div className={cn("md:flex md:min-h-0 md:flex-1 md:flex-col", menuOpen ? "flex flex-col" : "hidden")}>
       <Separator />
 
-      <nav className="flex-1 overflow-y-auto px-2 py-3">
+      <nav id="app-nav" className="flex-1 overflow-y-auto px-2 py-3">
         <NavLink
           to="/"
           end
+          onClick={() => setMenuOpen(false)}
           className={({ isActive }) =>
             cn(
               "mb-3 flex items-center gap-2 rounded-sm px-2.5 py-2 text-sm font-medium text-ink/70 transition-colors hover:bg-accent/8 hover:text-accent",
@@ -67,6 +86,7 @@ export function AppSidebar({ user, onLogout, loggingOut }: AppSidebarProps) {
                     <li key={item.href}>
                       <NavLink
                         to={item.href}
+                        onClick={() => setMenuOpen(false)}
                         className={({ isActive }) =>
                           cn(
                             "flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-sm text-ink/70 transition-colors hover:bg-accent/8 hover:text-accent",
@@ -104,6 +124,7 @@ export function AppSidebar({ user, onLogout, loggingOut }: AppSidebarProps) {
           <LogOut className="size-4" />
           Sign out
         </Button>
+      </div>
       </div>
     </aside>
   );

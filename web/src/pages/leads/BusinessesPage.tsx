@@ -7,9 +7,7 @@ import {
   useReactTable,
   type ColumnDef,
 } from "@tanstack/react-table";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { ListSkeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -22,33 +20,78 @@ import {
 import { api } from "@/lib/api";
 import type { Business } from "@/lib/types";
 import { PageHeader } from "@/features/leads/PageHeader";
-import { Combobox, type ComboOption } from "@/components/ui/combobox";
+import { type ComboOption } from "@/components/ui/combobox";
 import { intlCountryName, useCountries } from "@/features/location/geo";
+import { VerdictBadge } from "@/features/leads/brief/VerdictBadge";
+import { ServiceTags } from "@/features/leads/ServiceTags";
+import { ScoreBar } from "@/features/leads/ScoreBar";
+import {
+  FilterChips,
+  LeadsFilters,
+  chipClearKeys,
+  leadFilterChips,
+  readLeadFilters,
+} from "@/features/leads/LeadsFilters";
 
 type Facets = {
   countries: { country: string; count: number }[];
   states: Record<string, { state: string; count: number }[]>;
 };
 
+const PAGE_SIZE = 50;
+
+const FILTER_KEYS = [
+  "q",
+  "campaign_id",
+  "industry",
+  "country",
+  "state",
+  "verdict",
+  "service",
+  "has_website",
+  "has_phone",
+  "has_email",
+  "claimed",
+  "rating_min",
+  "rating_max",
+  "reviews_min",
+  "reviews_max",
+  "photos_min",
+  "photos_max",
+  "score_min",
+  "score_max",
+] as const;
+
 export function BusinessesPage() {
   const [params, setParams] = useSearchParams();
-
-  const q = params.get("q") ?? "";
-  const campaignId = params.get("campaign_id") ?? "";
-  const industry = params.get("industry") ?? "";
-  const country = params.get("country") ?? "";
-  const state = params.get("state") ?? "";
+  const filters = readLeadFilters(params);
+  const offset = Math.max(0, Number(params.get("offset") || 0) || 0);
 
   const businesses = useQuery({
-    queryKey: ["businesses", { campaignId, industry, country, state, q }],
+    queryKey: ["businesses", { ...filters, offset }],
     queryFn: async () => {
       const qs = new URLSearchParams();
-      if (campaignId) qs.set("campaign_id", campaignId);
-      if (industry) qs.set("industry", industry);
-      if (country) qs.set("country", country);
-      if (state) qs.set("state", state);
-      if (q) qs.set("q", q);
-      qs.set("limit", "100");
+      if (filters.campaignId) qs.set("campaign_id", filters.campaignId);
+      if (filters.industry) qs.set("industry", filters.industry);
+      if (filters.country) qs.set("country", filters.country);
+      if (filters.state) qs.set("state", filters.state);
+      if (filters.q) qs.set("q", filters.q);
+      if (filters.verdict) qs.set("verdict", filters.verdict);
+      if (filters.service) qs.set("service", filters.service);
+      if (filters.hasWebsite) qs.set("has_website", filters.hasWebsite);
+      if (filters.hasPhone) qs.set("has_phone", filters.hasPhone);
+      if (filters.hasEmail) qs.set("has_email", filters.hasEmail);
+      if (filters.claimed) qs.set("claimed", filters.claimed);
+      if (filters.ratingMin) qs.set("rating_min", filters.ratingMin);
+      if (filters.ratingMax) qs.set("rating_max", filters.ratingMax);
+      if (filters.reviewsMin) qs.set("reviews_min", filters.reviewsMin);
+      if (filters.reviewsMax) qs.set("reviews_max", filters.reviewsMax);
+      if (filters.photosMin) qs.set("photos_min", filters.photosMin);
+      if (filters.photosMax) qs.set("photos_max", filters.photosMax);
+      if (filters.scoreMin) qs.set("score_min", filters.scoreMin);
+      if (filters.scoreMax) qs.set("score_max", filters.scoreMax);
+      qs.set("limit", String(PAGE_SIZE));
+      qs.set("offset", String(offset));
 
       const res = await api.get<{ ok: boolean; items: Business[]; total: number }>(
         `/api/businesses?${qs.toString()}`,
@@ -75,12 +118,12 @@ export function BusinessesPage() {
 
   const stateOptions = useMemo<ComboOption[]>(
     () =>
-      (facets.data?.states?.[country] ?? []).map(({ state: name, count }) => ({
+      (facets.data?.states?.[filters.country] ?? []).map(({ state: name, count }) => ({
         value: name,
         label: name,
         hint: String(count),
       })),
-    [facets.data, country],
+    [facets.data, filters.country],
   );
 
   const items = businesses.data?.items ?? [];
@@ -97,8 +140,22 @@ export function BusinessesPage() {
     if (value) next.set(key, value);
     else next.delete(key);
     for (const k of clear) next.delete(k);
+    next.delete("offset");
     setParams(next, { replace: true });
   }
+
+  function setOffset(nextOffset: number) {
+    const next = new URLSearchParams(params);
+    if (nextOffset > 0) next.set("offset", String(nextOffset));
+    else next.delete("offset");
+    setParams(next, { replace: true });
+  }
+
+  const chips = leadFilterChips(filters);
+  const pageStart = total === 0 ? 0 : offset + 1;
+  const pageEnd = Math.min(offset + items.length, total);
+  const canPrev = offset > 0;
+  const canNext = offset + PAGE_SIZE < total;
 
   const columns = useMemo<ColumnDef<Business>[]>(
     () => [
@@ -106,12 +163,39 @@ export function BusinessesPage() {
         accessorKey: "name",
         header: "Name",
         cell: ({ row }) => (
-          <Link
-            className="font-semibold text-accent hover:underline"
-            to={`/leads/businesses/${row.original.id}`}
-          >
-            {row.original.name}
-          </Link>
+          <div className="min-w-40">
+            <Link
+              className="font-semibold text-accent hover:underline"
+              to={`/leads/businesses/${row.original.id}`}
+            >
+              {row.original.name}
+            </Link>
+            {row.original.headline ? (
+              <p className="mt-0.5 max-w-xs text-xs text-ink/55">{row.original.headline}</p>
+            ) : null}
+          </div>
+        ),
+      },
+      {
+        id: "verdict",
+        header: "Verdict",
+        cell: ({ row }) => (
+          <VerdictBadge verdict={row.original.verdict} score={row.original.verdict_score} />
+        ),
+      },
+      {
+        id: "services",
+        header: "Services",
+        cell: ({ row }) => <ServiceTags services={row.original.services} />,
+      },
+      {
+        id: "score",
+        header: "Score",
+        cell: ({ row }) => (
+          <ScoreBar
+            score={row.original.overall_score}
+            explanation={row.original.score_explanation}
+          />
         ),
       },
       {
@@ -126,20 +210,6 @@ export function BusinessesPage() {
           [row.original.city, row.original.state, row.original.country]
             .filter(Boolean)
             .join(", ") || "—",
-      },
-      {
-        accessorKey: "gbp_claim_status",
-        header: "GBP",
-        cell: ({ getValue }) => (
-          <Badge variant="outline">{String(getValue() || "—")}</Badge>
-        ),
-      },
-      {
-        accessorKey: "source",
-        header: "Source",
-        cell: ({ getValue }) => (
-          <span className="font-mono text-xs">{String(getValue() || "—")}</span>
-        ),
       },
       {
         accessorKey: "lifecycle_status",
@@ -166,111 +236,156 @@ export function BusinessesPage() {
         title="Businesses"
         subtitle={
           <span className="font-mono text-xs">
-            {businesses.isPending ? "…" : total} total
+            {businesses.isPending ? "…" : total.toLocaleString()} total
           </span>
         }
       />
 
-      <div className="reveal reveal-delay-1 grid gap-3 border border-line bg-panel p-4 md:grid-cols-6">
-        <div className="space-y-1.5 md:col-span-2">
-          <Label htmlFor="biz-q">Search</Label>
-          <Input
-            id="biz-q"
-            value={q}
-            onChange={(e) => updateFilter("q", e.target.value)}
-            placeholder="Name, domain, city"
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="biz-campaign">Campaign ID</Label>
-          <Input
-            id="biz-campaign"
-            value={campaignId}
-            onChange={(e) => updateFilter("campaign_id", e.target.value)}
-            placeholder="camp_…"
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="biz-industry">Industry</Label>
-          <Input
-            id="biz-industry"
-            value={industry}
-            onChange={(e) => updateFilter("industry", e.target.value)}
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="biz-country">Country</Label>
-          <Combobox
-            id="biz-country"
-            value={country}
-            onChange={(v) => updateFilter("country", v, v === country ? [] : ["state"])}
-            options={countryOptions}
-            loading={facets.isPending}
-            clearLabel="All countries"
-            placeholder="All countries"
-            searchPlaceholder="Search countries…"
-            fallbackLabel={country ? intlCountryName(country) : undefined}
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="biz-state">State</Label>
-          <Combobox
-            id="biz-state"
-            value={state}
-            onChange={(v) => updateFilter("state", v)}
-            options={stateOptions}
-            loading={facets.isPending}
-            clearLabel="All states"
-            placeholder={country ? "All states" : "Pick a country"}
-            searchPlaceholder="Search states…"
-            emptyText="No states recorded."
-            disabled={!country && !state}
-          />
-        </div>
-      </div>
+      <LeadsFilters
+        filters={filters}
+        countryOptions={countryOptions}
+        stateOptions={stateOptions}
+        facetsPending={facets.isPending}
+        countryFallback={filters.country ? intlCountryName(filters.country) : undefined}
+        onChange={updateFilter}
+      />
+
+      <FilterChips
+        chips={chips}
+        onRemove={(chip) => {
+          const next = new URLSearchParams(params);
+          for (const key of chipClearKeys(chip.key)) next.delete(key);
+          next.delete("offset");
+          setParams(next, { replace: true });
+        }}
+        onClear={() => {
+          const next = new URLSearchParams(params);
+          for (const key of FILTER_KEYS) next.delete(key);
+          next.delete("offset");
+          setParams(next, { replace: true });
+        }}
+      />
 
       {error ? <p className="text-sm text-danger">{error}</p> : null}
 
       {businesses.isPending ? (
         <ListSkeleton rows={8} className="reveal reveal-delay-2" />
       ) : (
-        <div className="reveal reveal-delay-2 overflow-hidden border border-line bg-panel">
-          <Table>
-            <TableHeader>
-              {table.getHeaderGroups().map((hg) => (
-                <TableRow key={hg.id}>
-                  {hg.headers.map((header) => (
-                    <TableHead key={header.id}>
-                      {header.isPlaceholder
-                        ? null
-                        : flexRender(header.column.columnDef.header, header.getContext())}
-                    </TableHead>
-                  ))}
-                </TableRow>
-              ))}
-            </TableHeader>
-            <TableBody>
-              {table.getRowModel().rows.length ? (
-                table.getRowModel().rows.map((row) => (
-                  <TableRow key={row.id}>
-                    {row.getVisibleCells().map((cell) => (
-                      <TableCell key={cell.id}>
-                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                      </TableCell>
+        <>
+          <div className="reveal reveal-delay-2 space-y-3 md:hidden">
+            {items.length ? (
+              items.map((biz) => (
+                <article key={biz.id} className="border border-line bg-panel p-4">
+                  <Link
+                    className="font-semibold text-accent hover:underline"
+                    to={`/leads/businesses/${biz.id}`}
+                  >
+                    {biz.name}
+                  </Link>
+                  {biz.headline ? (
+                    <p className="mt-1 text-sm text-ink/60">{biz.headline}</p>
+                  ) : null}
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <VerdictBadge verdict={biz.verdict} score={biz.verdict_score} />
+                    <span className="font-mono text-xs text-accent">
+                      {biz.lifecycle_status || "—"}
+                    </span>
+                  </div>
+                  <div className="mt-3">
+                    <p className="text-[0.65rem] font-semibold uppercase tracking-[0.12em] text-ink/45">
+                      Services
+                    </p>
+                    <div className="mt-1">
+                      <ServiceTags services={biz.services} />
+                    </div>
+                  </div>
+                  <div className="mt-3">
+                    <p className="text-[0.65rem] font-semibold uppercase tracking-[0.12em] text-ink/45">
+                      Score
+                    </p>
+                    <div className="mt-1">
+                      <ScoreBar score={biz.overall_score} explanation={biz.score_explanation} />
+                    </div>
+                  </div>
+                  <p className="mt-3 text-xs text-ink/50">
+                    {[biz.industry, biz.city, biz.state, biz.country].filter(Boolean).join(" · ") ||
+                      "—"}
+                  </p>
+                </article>
+              ))
+            ) : (
+              <p className="border border-line bg-panel px-4 py-6 text-sm text-ink/50">
+                No businesses found.
+              </p>
+            )}
+          </div>
+
+          <div className="reveal reveal-delay-2 hidden overflow-hidden border border-line bg-panel md:block">
+            <Table>
+              <TableHeader>
+                {table.getHeaderGroups().map((hg) => (
+                  <TableRow key={hg.id}>
+                    {hg.headers.map((header) => (
+                      <TableHead key={header.id}>
+                        {header.isPlaceholder
+                          ? null
+                          : flexRender(header.column.columnDef.header, header.getContext())}
+                      </TableHead>
                     ))}
                   </TableRow>
-                ))
-              ) : (
-                <TableRow>
-                  <TableCell colSpan={columns.length} className="py-6 text-ink/50">
-                    No businesses found.
-                  </TableCell>
-                </TableRow>
-              )}
-            </TableBody>
-          </Table>
-        </div>
+                ))}
+              </TableHeader>
+              <TableBody>
+                {table.getRowModel().rows.length ? (
+                  table.getRowModel().rows.map((row) => (
+                    <TableRow key={row.id}>
+                      {row.getVisibleCells().map((cell) => (
+                        <TableCell key={cell.id}>
+                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                        </TableCell>
+                      ))}
+                    </TableRow>
+                  ))
+                ) : (
+                  <TableRow>
+                    <TableCell colSpan={columns.length} className="py-6 text-ink/50">
+                      No businesses found.
+                    </TableCell>
+                  </TableRow>
+                )}
+              </TableBody>
+            </Table>
+          </div>
+        </>
       )}
+
+      {!businesses.isPending && total > 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="font-mono text-xs text-ink/55">
+            {pageStart.toLocaleString()}–{pageEnd.toLocaleString()} of {total.toLocaleString()}
+          </p>
+          <div className="flex gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={!canPrev}
+              onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+            >
+              Previous
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={!canNext}
+              onClick={() => setOffset(offset + PAGE_SIZE)}
+            >
+              Next
+            </Button>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

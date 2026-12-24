@@ -5,9 +5,9 @@ Ported from `AnalysisService.runAnalyze` in
 `workspace_id`, no job progress writes (Workflow + generic `jobs` harness
 own status, same as `discovery.py` / `research.py`).
 
-Lifecycle: `analyzing` while running; on success `qualified` if overall
-score >= 60 else `discovered` (matches TS — not a separate disqualified
-status).
+Lifecycle: `analyzing` while running. After a brief exists, the verdict
+decides status. The old score may qualify a lead only when the brief
+model failed. Research starts the brief, so analysis skips it then.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from sqlalchemy import select
 from neocortex.db.models import Campaign, CampaignLead
 from neocortex.db.repos.business_research import BusinessResearchRepo
 from neocortex.db.repos.businesses import BusinessesRepo
+from neocortex.db.repos.lead_briefs import LeadBriefsRepo
 from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
 from neocortex.db.repos.lead_scores import LeadScoresRepo
 from neocortex.db.repos.opportunities import OpportunitiesRepo
@@ -26,14 +27,14 @@ from neocortex.db.repos.pain_points import PainPointsRepo
 from neocortex.db.session import Database
 from neocortex.llm.router import route
 from neocortex.scout.ai_analysis import analyze_website
-from neocortex.scout.lifecycle import QUALIFY_THRESHOLD, after_analysis
+from neocortex.scout.lifecycle import QUALIFY_THRESHOLD, after_analysis, after_brief
 from neocortex.scout.pipeline_schemas import (
     AtlasIcpColumn,
     load_json_list,
     load_json_object,
     load_signals,
 )
-from neocortex.scout.scoring import compute_transparent_score, icp_fit_with_review_cap
+from neocortex.scout.scoring import compute_transparent_score
 
 
 async def _target_customer(db: Database, business_id: str) -> dict[str, Any]:
@@ -80,7 +81,7 @@ def _evidence_from_research(research: dict[str, Any], signals: dict[str, Any]) -
 
 
 async def run_business_analysis(
-    env: Any, business_id: str, force: bool = False
+    env: Any, business_id: str, force: bool = False, *, start_brief: bool = True
 ) -> dict[str, Any]:
     """Port of `AnalysisService.runAnalyze` core logic.
 
@@ -175,11 +176,7 @@ async def run_business_analysis(
             scores=det_scores,
             opportunity_count=len(opportunities),
             avg_opportunity_confidence=avg_conf,
-            icp_fit=icp_fit_with_review_cap(
-                analysis.get("icp_fit"),
-                business.get("review_count") or 0,
-                target.get("company_size_signals"),
-            ),
+            icp_fit=analysis.get("icp_fit"),
         )
 
         model_version = ""
@@ -201,9 +198,6 @@ async def run_business_analysis(
         )
 
         qualified = score["overall"] >= QUALIFY_THRESHOLD
-        await businesses.set_lifecycle_status(
-            business_id, after_analysis(previous_lifecycle, qualified)
-        )
         if not qualified:
             # An old note must not stay ready after the lead is rejected.
             dossier = await LeadDossiersRepo(db).get_by_business_id(business_id)
@@ -213,6 +207,31 @@ async def run_business_analysis(
         await research_repo.upsert(
             business_id, research_summary=str(analysis.get("summary") or "")
         )
+
+        # Restore the pre-analysis status so a later brief sees outreach_ready
+        # and acted leads, not `analyzing`.
+        await businesses.set_lifecycle_status(business_id, previous_lifecycle)
+
+        brief_row = None
+        if start_brief:
+            from neocortex.scout.brief_runner import maybe_run_lead_brief
+
+            # Re-analysis with changed input marks a ready brief stale inside
+            # maybe_run_lead_brief before regenerating. A brief failure stays here.
+            await maybe_run_lead_brief(env, business_id, force=False)
+            brief_row = await LeadBriefsRepo(db).get_by_business_id(business_id)
+            status = str((brief_row or {}).get("status") or "")
+            if status == "ready":
+                await businesses.set_lifecycle_status(
+                    business_id,
+                    after_brief(
+                        previous_lifecycle, str((brief_row or {}).get("verdict") or "")
+                    ),
+                )
+            elif status == "failed":
+                await businesses.set_lifecycle_status(
+                    business_id, after_analysis(previous_lifecycle, qualified)
+                )
 
         return {
             "ok": True,

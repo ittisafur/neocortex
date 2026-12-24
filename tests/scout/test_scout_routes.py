@@ -64,6 +64,7 @@ class _FakeEnv:
         self.ANALYZE_WORKFLOW = _FakeWorkflowBinding()
         self.ENRICH_WORKFLOW = _FakeWorkflowBinding()
         self.DOSSIER_WORKFLOW = _FakeWorkflowBinding()
+        self.LEAD_BRIEF = _FakeWorkflowBinding()
         self.AGENT_API_TOKEN = "test-agent-token"
 
 

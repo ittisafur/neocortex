@@ -78,6 +78,7 @@ _MIGRATION_PATHS = (
     _ROOT / "infra" / "migrations" / "0007_rbac_demo.sql",
     _ROOT / "infra" / "migrations" / "0013_profile_kind.sql",
     _ROOT / "infra" / "migrations" / "0015_contacts_merge.sql",
+    _ROOT / "infra" / "migrations" / "0018_lead_briefs.sql",
 )
 
 # ---------------------------------------------------------------------------

@@ -445,6 +445,10 @@ async def run_campaign_discovery(
                 item.get("city") or "",
             )
         )
+        if not attached["website_url"]:
+            from neocortex.scout.brief_runner import maybe_run_lead_brief
+
+            await maybe_run_lead_brief(env, attached["business_id"])
 
     # Only a draft becomes active: rewriting any other status (paused, or the
     # imported `ACTIVE`) would switch autopilot's recurring paid searches on.
