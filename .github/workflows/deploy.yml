@@ -56,7 +56,11 @@ jobs:
   deploy:
     needs: [verify, voice-tests]
     runs-on: ubuntu-latest
-    environment: production
+    # Needed for the Cloudflare secrets. `deployment: false` keeps this testing
+    # phase from showing up as a production deployment on the repo page.
+    environment:
+      name: production
+      deployment: false
     steps:
       - uses: actions/checkout@v7
 
