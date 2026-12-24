@@ -16,7 +16,7 @@ export interface PanelSkeletonProps {
 
 function PanelSkeleton({ className, lines = 4 }: PanelSkeletonProps) {
   return (
-    <section className={cn("border border-line bg-panel p-4", className)}>
+    <section className={cn("border border-border bg-card p-4", className)}>
       <Skeleton className="h-5 w-28" />
       <div className="mt-4 space-y-2">
         {Array.from({ length: lines }, (_, i) => (
@@ -37,7 +37,7 @@ export interface ListSkeletonProps {
 
 function ListSkeleton({ rows = 5, className }: ListSkeletonProps) {
   return (
-    <div className={cn("border border-line bg-panel p-4", className)}>
+    <div className={cn("border border-border bg-card p-4", className)}>
       <div className="space-y-3">
         {Array.from({ length: rows }, (_, i) => (
           <Skeleton key={i} className="h-4 w-full" />

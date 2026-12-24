@@ -699,4 +699,4 @@ async def test_insights_digest_is_scoped_to_owner():
     assert [row["industry"] for row in body["segments"]["byIndustry"]] == ["hvac"]
     assert [row["angle"] for row in body["angles"]["angles"]] == ["b_angle"]
     assert body["costs"]["qualifiedLeads"] == 1
-    assert "Qualified leads: 1" in body["learnings"][0]
+    assert body["learnings"][0] == "1 qualified lead so far."

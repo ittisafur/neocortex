@@ -1,11 +1,27 @@
+import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Combobox, type ComboOption } from "@/components/ui/combobox";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+  SheetTrigger,
+} from "@/components/ui/sheet";
 import { SERVICE_OPTIONS } from "@/features/leads/brief/types";
+import type { Campaign } from "@/lib/types";
 
-export const selectClass =
-  "flex h-10 w-full border border-line bg-panel px-3 py-2 text-sm text-ink outline-none transition focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20";
+const ANY = "__any__";
 
 export type LeadFilterState = {
   q: string;
@@ -33,6 +49,12 @@ export type FilterChip = { key: string; label: string };
 
 const BOOL_LABEL: Record<string, string> = { true: "Yes", false: "No" };
 
+const VERDICT_LABEL: Record<string, string> = {
+  strong: "Strong",
+  possible: "Possible",
+  skip: "Skip",
+};
+
 export function readLeadFilters(params: URLSearchParams): LeadFilterState {
   return {
     q: params.get("q") ?? "",
@@ -57,26 +79,76 @@ export function readLeadFilters(params: URLSearchParams): LeadFilterState {
   };
 }
 
-export function leadFilterChips(filters: LeadFilterState): FilterChip[] {
+export function moreFilterCount(filters: LeadFilterState): number {
+  let n = 0;
+  if (filters.industry) n += 1;
+  if (filters.country) n += 1;
+  if (filters.state) n += 1;
+  if (filters.hasWebsite) n += 1;
+  if (filters.hasPhone) n += 1;
+  if (filters.hasEmail) n += 1;
+  if (filters.claimed) n += 1;
+  if (filters.ratingMin || filters.ratingMax) n += 1;
+  if (filters.reviewsMin || filters.reviewsMax) n += 1;
+  if (filters.photosMin || filters.photosMax) n += 1;
+  if (filters.scoreMin || filters.scoreMax) n += 1;
+  return n;
+}
+
+export function leadFilterChips(
+  filters: LeadFilterState,
+  extras?: {
+    campaigns?: Pick<Campaign, "id" | "name">[];
+    countryLabel?: string;
+  },
+): FilterChip[] {
   const chips: FilterChip[] = [];
   if (filters.q) chips.push({ key: "q", label: `Search: ${filters.q}` });
-  if (filters.campaignId) chips.push({ key: "campaign_id", label: `Campaign: ${filters.campaignId}` });
+  if (filters.campaignId) {
+    const campaign = extras?.campaigns?.find((c) => c.id === filters.campaignId);
+    chips.push({
+      key: "campaign_id",
+      label: `Campaign: ${campaign?.name || filters.campaignId}`,
+    });
+  }
   if (filters.industry) chips.push({ key: "industry", label: `Industry: ${filters.industry}` });
-  if (filters.country) chips.push({ key: "country", label: `Country: ${filters.country}` });
+  if (filters.country) {
+    chips.push({
+      key: "country",
+      label: `Country: ${extras?.countryLabel || filters.country}`,
+    });
+  }
   if (filters.state) chips.push({ key: "state", label: `State: ${filters.state}` });
-  if (filters.verdict) chips.push({ key: "verdict", label: `Verdict: ${filters.verdict}` });
+  if (filters.verdict) {
+    chips.push({
+      key: "verdict",
+      label: `Verdict: ${VERDICT_LABEL[filters.verdict] ?? filters.verdict}`,
+    });
+  }
   if (filters.service) {
     const svc = SERVICE_OPTIONS.find((s) => s.key === filters.service);
     chips.push({ key: "service", label: `Service: ${svc?.label ?? filters.service}` });
   }
   if (filters.hasWebsite)
-    chips.push({ key: "has_website", label: `Website: ${BOOL_LABEL[filters.hasWebsite] ?? filters.hasWebsite}` });
+    chips.push({
+      key: "has_website",
+      label: `Website: ${BOOL_LABEL[filters.hasWebsite] ?? filters.hasWebsite}`,
+    });
   if (filters.hasPhone)
-    chips.push({ key: "has_phone", label: `Phone: ${BOOL_LABEL[filters.hasPhone] ?? filters.hasPhone}` });
+    chips.push({
+      key: "has_phone",
+      label: `Phone: ${BOOL_LABEL[filters.hasPhone] ?? filters.hasPhone}`,
+    });
   if (filters.hasEmail)
-    chips.push({ key: "has_email", label: `Email: ${BOOL_LABEL[filters.hasEmail] ?? filters.hasEmail}` });
+    chips.push({
+      key: "has_email",
+      label: `Email: ${BOOL_LABEL[filters.hasEmail] ?? filters.hasEmail}`,
+    });
   if (filters.claimed)
-    chips.push({ key: "claimed", label: `Claimed: ${BOOL_LABEL[filters.claimed] ?? filters.claimed}` });
+    chips.push({
+      key: "claimed",
+      label: `Claimed: ${BOOL_LABEL[filters.claimed] ?? filters.claimed}`,
+    });
   if (filters.ratingMin || filters.ratingMax) {
     chips.push({
       key: "rating",
@@ -98,7 +170,7 @@ export function leadFilterChips(filters: LeadFilterState): FilterChip[] {
   if (filters.scoreMin || filters.scoreMax) {
     chips.push({
       key: "score",
-      label: `Score: ${filters.scoreMin || "any"}–${filters.scoreMax || "any"}`,
+      label: `Older score: ${filters.scoreMin || "any"}–${filters.scoreMax || "any"}`,
     });
   }
   return chips;
@@ -113,25 +185,40 @@ export function chipClearKeys(chipKey: string): string[] {
   return [chipKey];
 }
 
-function BoolSelect({
+function FilterSelect({
   id,
   label,
   value,
+  anyLabel,
   onChange,
+  options,
 }: {
   id: string;
   label: string;
   value: string;
+  anyLabel: string;
   onChange: (value: string) => void;
+  options: { value: string; label: string }[];
 }) {
   return (
-    <div className="space-y-1.5">
+    <div className="min-w-0 space-y-1.5">
       <Label htmlFor={id}>{label}</Label>
-      <select id={id} className={selectClass} value={value} onChange={(e) => onChange(e.target.value)}>
-        <option value="">Any</option>
-        <option value="true">Yes</option>
-        <option value="false">No</option>
-      </select>
+      <Select
+        value={value || ANY}
+        onValueChange={(next) => onChange(next === ANY ? "" : next)}
+      >
+        <SelectTrigger id={id} className="h-10 w-full min-w-0">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={ANY}>{anyLabel}</SelectItem>
+          {options.map((opt) => (
+            <SelectItem key={opt.value} value={opt.value}>
+              {opt.label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
     </div>
   );
 }
@@ -157,7 +244,7 @@ function RangeFields({
 }) {
   return (
     <fieldset className="space-y-1.5">
-      <legend className="text-sm font-medium text-ink/70">{legend}</legend>
+      <legend className="text-sm font-medium text-muted-foreground">{legend}</legend>
       <div className="grid grid-cols-2 gap-2">
         <div>
           <Label htmlFor={minId} className="sr-only">
@@ -198,6 +285,8 @@ export function LeadsFilters({
   stateOptions,
   facetsPending,
   countryFallback,
+  campaigns,
+  campaignsPending,
   onChange,
 }: {
   filters: LeadFilterState;
@@ -205,13 +294,24 @@ export function LeadsFilters({
   stateOptions: ComboOption[];
   facetsPending: boolean;
   countryFallback?: string;
+  campaigns: Pick<Campaign, "id" | "name">[];
+  campaignsPending: boolean;
   onChange: (key: string, value: string, clear?: string[]) => void;
 }) {
+  const [moreOpen, setMoreOpen] = useState(false);
+  const extraCount = moreFilterCount(filters);
+  const campaignOptions = campaigns.map((c) => ({ value: c.id, label: c.name || c.id }));
+  if (
+    filters.campaignId &&
+    !campaignOptions.some((opt) => opt.value === filters.campaignId)
+  ) {
+    campaignOptions.unshift({ value: filters.campaignId, label: filters.campaignId });
+  }
+
   return (
-    <div className="reveal reveal-delay-1 space-y-3">
-      <fieldset className="grid gap-3 border border-line bg-panel p-4 sm:grid-cols-2 lg:grid-cols-6">
-        <legend className="px-1 text-sm font-semibold text-ink">Find</legend>
-        <div className="space-y-1.5 sm:col-span-2">
+    <div className="reveal reveal-delay-1">
+      <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-[minmax(12rem,1.5fr)_9.5rem_11rem_minmax(10rem,1.1fr)_auto] xl:items-end">
+        <div className="min-w-0 space-y-1 sm:col-span-2 xl:col-span-1">
           <Label htmlFor="biz-q">Search</Label>
           <Input
             id="biz-q"
@@ -220,171 +320,209 @@ export function LeadsFilters({
             placeholder="Name, domain, city"
           />
         </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="biz-campaign">Campaign ID</Label>
-          <Input
-            id="biz-campaign"
-            value={filters.campaignId}
-            onChange={(e) => onChange("campaign_id", e.target.value)}
-            placeholder="camp_…"
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="biz-industry">Industry</Label>
-          <Input
-            id="biz-industry"
-            value={filters.industry}
-            onChange={(e) => onChange("industry", e.target.value)}
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="biz-country">Country</Label>
-          <Combobox
-            id="biz-country"
-            value={filters.country}
-            onChange={(v) => onChange("country", v, v === filters.country ? [] : ["state"])}
-            options={countryOptions}
-            loading={facetsPending}
-            clearLabel="All countries"
-            placeholder="All countries"
-            searchPlaceholder="Search countries…"
-            fallbackLabel={countryFallback}
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="biz-state">State</Label>
-          <Combobox
-            id="biz-state"
-            value={filters.state}
-            onChange={(v) => onChange("state", v)}
-            options={stateOptions}
-            loading={facetsPending}
-            clearLabel="All states"
-            placeholder={filters.country ? "All states" : "Pick a country"}
-            searchPlaceholder="Search states…"
-            emptyText="No states recorded."
-            disabled={!filters.country && !filters.state}
-          />
-        </div>
-      </fieldset>
-
-      <details className="border border-line bg-panel p-4" open>
-        <summary className="cursor-pointer text-sm font-semibold text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40">
-          Qualification
-        </summary>
-        <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="space-y-1.5">
-            <Label htmlFor="biz-verdict">Verdict</Label>
-            <select
-              id="biz-verdict"
-              className={selectClass}
-              value={filters.verdict}
-              onChange={(e) => onChange("verdict", e.target.value)}
-            >
-              <option value="">Any</option>
-              <option value="strong">Strong</option>
-              <option value="possible">Possible</option>
-              <option value="skip">Skip</option>
-            </select>
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="biz-service">Service</Label>
-            <select
-              id="biz-service"
-              className={selectClass}
-              value={filters.service}
-              onChange={(e) => onChange("service", e.target.value)}
-            >
-              <option value="">Any</option>
-              {SERVICE_OPTIONS.map((svc) => (
-                <option key={svc.key} value={svc.key}>
-                  {svc.label}
-                </option>
+        <FilterSelect
+          id="biz-verdict"
+          label="Verdict"
+          value={filters.verdict}
+          anyLabel="Any"
+          onChange={(v) => onChange("verdict", v)}
+          options={[
+            { value: "strong", label: "Strong" },
+            { value: "possible", label: "Possible" },
+            { value: "skip", label: "Skip" },
+          ]}
+        />
+        <FilterSelect
+          id="biz-service"
+          label="Service"
+          value={filters.service}
+          anyLabel="Any"
+          onChange={(v) => onChange("service", v)}
+          options={SERVICE_OPTIONS.map((svc) => ({ value: svc.key, label: svc.label }))}
+        />
+        <div className="min-w-0 space-y-1.5">
+          <Label htmlFor="biz-campaign">Campaign</Label>
+          <Select
+            value={filters.campaignId || ANY}
+            onValueChange={(next) => onChange("campaign_id", next === ANY ? "" : next)}
+            disabled={campaignsPending && !filters.campaignId}
+          >
+            <SelectTrigger id="biz-campaign" className="h-10 w-full min-w-0">
+              <SelectValue placeholder="Any campaign" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={ANY}>Any campaign</SelectItem>
+              {campaignOptions.map((opt) => (
+                <SelectItem key={opt.value} value={opt.value}>
+                  {opt.label}
+                </SelectItem>
               ))}
-            </select>
-          </div>
-          <RangeFields
-            legend="Score"
-            minId="biz-score-min"
-            maxId="biz-score-max"
-            min={filters.scoreMin}
-            max={filters.scoreMax}
-            step="1"
-            onMin={(v) => onChange("score_min", v)}
-            onMax={(v) => onChange("score_max", v)}
-          />
+            </SelectContent>
+          </Select>
         </div>
-      </details>
+        <div className="flex items-end sm:col-span-2 xl:col-span-1">
+          <Sheet open={moreOpen} onOpenChange={setMoreOpen}>
+            <SheetTrigger asChild>
+              <Button type="button" variant="outline" className="h-10 w-full xl:w-auto">
+                More filters
+                {extraCount ? (
+                  <span className="font-mono text-xs tabular-nums">{extraCount}</span>
+                ) : null}
+              </Button>
+            </SheetTrigger>
+            <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-md">
+              <SheetHeader>
+                <SheetTitle>More filters</SheetTitle>
+                <SheetDescription>
+                  Narrow the list by place, contact details, listing, or the older score.
+                </SheetDescription>
+              </SheetHeader>
+              <div className="space-y-6 px-4 pb-6">
+                <section className="space-y-3">
+                  <h2 className="font-display text-sm font-semibold">Place</h2>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="biz-industry">Industry</Label>
+                    <Input
+                      id="biz-industry"
+                      value={filters.industry}
+                      onChange={(e) => onChange("industry", e.target.value)}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="biz-country">Country</Label>
+                    <Combobox
+                      id="biz-country"
+                      value={filters.country}
+                      onChange={(v) =>
+                        onChange("country", v, v === filters.country ? [] : ["state"])
+                      }
+                      options={countryOptions}
+                      loading={facetsPending}
+                      clearLabel="All countries"
+                      placeholder="All countries"
+                      searchPlaceholder="Search countries…"
+                      fallbackLabel={countryFallback}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="biz-state">State</Label>
+                    <Combobox
+                      id="biz-state"
+                      value={filters.state}
+                      onChange={(v) => onChange("state", v)}
+                      options={stateOptions}
+                      loading={facetsPending}
+                      clearLabel="All states"
+                      placeholder={filters.country ? "All states" : "Pick a country"}
+                      searchPlaceholder="Search states…"
+                      emptyText="No states recorded."
+                      disabled={!filters.country && !filters.state}
+                    />
+                  </div>
+                </section>
 
-      <details className="border border-line bg-panel p-4">
-        <summary className="cursor-pointer text-sm font-semibold text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40">
-          Contact
-        </summary>
-        <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <BoolSelect
-            id="biz-website"
-            label="Website"
-            value={filters.hasWebsite}
-            onChange={(v) => onChange("has_website", v)}
-          />
-          <BoolSelect
-            id="biz-phone"
-            label="Phone"
-            value={filters.hasPhone}
-            onChange={(v) => onChange("has_phone", v)}
-          />
-          <BoolSelect
-            id="biz-email"
-            label="Email"
-            value={filters.hasEmail}
-            onChange={(v) => onChange("has_email", v)}
-          />
-          <BoolSelect
-            id="biz-claimed"
-            label="Claimed"
-            value={filters.claimed}
-            onChange={(v) => onChange("claimed", v)}
-          />
-        </div>
-      </details>
+                <section className="space-y-3">
+                  <h2 className="font-display text-sm font-semibold">Contact</h2>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <FilterSelect
+                      id="biz-website"
+                      label="Website"
+                      value={filters.hasWebsite}
+                      anyLabel="Any"
+                      onChange={(v) => onChange("has_website", v)}
+                      options={[
+                        { value: "true", label: "Yes" },
+                        { value: "false", label: "No" },
+                      ]}
+                    />
+                    <FilterSelect
+                      id="biz-phone"
+                      label="Phone"
+                      value={filters.hasPhone}
+                      anyLabel="Any"
+                      onChange={(v) => onChange("has_phone", v)}
+                      options={[
+                        { value: "true", label: "Yes" },
+                        { value: "false", label: "No" },
+                      ]}
+                    />
+                    <FilterSelect
+                      id="biz-email"
+                      label="Email"
+                      value={filters.hasEmail}
+                      anyLabel="Any"
+                      onChange={(v) => onChange("has_email", v)}
+                      options={[
+                        { value: "true", label: "Yes" },
+                        { value: "false", label: "No" },
+                      ]}
+                    />
+                    <FilterSelect
+                      id="biz-claimed"
+                      label="Claimed listing"
+                      value={filters.claimed}
+                      anyLabel="Any"
+                      onChange={(v) => onChange("claimed", v)}
+                      options={[
+                        { value: "true", label: "Yes" },
+                        { value: "false", label: "No" },
+                      ]}
+                    />
+                  </div>
+                </section>
 
-      <details className="border border-line bg-panel p-4">
-        <summary className="cursor-pointer text-sm font-semibold text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40">
-          Listing
-        </summary>
-        <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          <RangeFields
-            legend="Rating"
-            minId="biz-rating-min"
-            maxId="biz-rating-max"
-            min={filters.ratingMin}
-            max={filters.ratingMax}
-            step="0.1"
-            onMin={(v) => onChange("rating_min", v)}
-            onMax={(v) => onChange("rating_max", v)}
-          />
-          <RangeFields
-            legend="Reviews"
-            minId="biz-reviews-min"
-            maxId="biz-reviews-max"
-            min={filters.reviewsMin}
-            max={filters.reviewsMax}
-            step="1"
-            onMin={(v) => onChange("reviews_min", v)}
-            onMax={(v) => onChange("reviews_max", v)}
-          />
-          <RangeFields
-            legend="Photos"
-            minId="biz-photos-min"
-            maxId="biz-photos-max"
-            min={filters.photosMin}
-            max={filters.photosMax}
-            step="1"
-            onMin={(v) => onChange("photos_min", v)}
-            onMax={(v) => onChange("photos_max", v)}
-          />
+                <section className="space-y-3">
+                  <h2 className="font-display text-sm font-semibold">Listing</h2>
+                  <RangeFields
+                    legend="Rating"
+                    minId="biz-rating-min"
+                    maxId="biz-rating-max"
+                    min={filters.ratingMin}
+                    max={filters.ratingMax}
+                    step="0.1"
+                    onMin={(v) => onChange("rating_min", v)}
+                    onMax={(v) => onChange("rating_max", v)}
+                  />
+                  <RangeFields
+                    legend="Reviews"
+                    minId="biz-reviews-min"
+                    maxId="biz-reviews-max"
+                    min={filters.reviewsMin}
+                    max={filters.reviewsMax}
+                    step="1"
+                    onMin={(v) => onChange("reviews_min", v)}
+                    onMax={(v) => onChange("reviews_max", v)}
+                  />
+                  <RangeFields
+                    legend="Photos"
+                    minId="biz-photos-min"
+                    maxId="biz-photos-max"
+                    min={filters.photosMin}
+                    max={filters.photosMax}
+                    step="1"
+                    onMin={(v) => onChange("photos_min", v)}
+                    onMax={(v) => onChange("photos_max", v)}
+                  />
+                </section>
+
+                <section className="space-y-3">
+                  <h2 className="font-display text-sm font-semibold">Older score</h2>
+                  <RangeFields
+                    legend="Older score"
+                    minId="biz-score-min"
+                    maxId="biz-score-max"
+                    min={filters.scoreMin}
+                    max={filters.scoreMax}
+                    step="1"
+                    onMin={(v) => onChange("score_min", v)}
+                    onMax={(v) => onChange("score_max", v)}
+                  />
+                </section>
+              </div>
+            </SheetContent>
+          </Sheet>
         </div>
-      </details>
+      </div>
     </div>
   );
 }
@@ -402,16 +540,17 @@ export function FilterChips({
   return (
     <div className="flex flex-wrap items-center gap-2" aria-label="Active filters">
       {chips.map((chip) => (
-        <button
+        <Button
           key={chip.key}
           type="button"
-          className="inline-flex items-center gap-1 border border-line bg-panel px-2 py-1 text-xs text-ink hover:border-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+          variant="outline"
+          size="sm"
           onClick={() => onRemove(chip)}
         >
           {chip.label}
           <span aria-hidden>×</span>
-          <span className="sr-only">Remove filter</span>
-        </button>
+          <span className="sr-only">Remove {chip.label}</span>
+        </Button>
       ))}
       <Button type="button" variant="ghost" size="sm" onClick={onClear}>
         Clear filters

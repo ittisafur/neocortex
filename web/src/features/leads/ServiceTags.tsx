@@ -1,56 +1,47 @@
-import { useState } from "react";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { cn } from "@/lib/utils";
+import { Badge } from "@/components/ui/badge";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import type { ListService } from "@/features/leads/brief/types";
 
 function ServiceTag({ svc }: { svc: ListService }) {
-  const [open, setOpen] = useState(false);
   const offered = svc.offered !== false;
   const reason = svc.reason || "No reason given.";
   const extra = offered ? "" : " Not in your services.";
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
+    <Tooltip>
+      <TooltipTrigger asChild>
         <button
           type="button"
-          className={cn(
-            "inline-flex max-w-full items-center border px-2 py-0.5 text-[0.65rem] font-semibold uppercase tracking-wider outline-none focus-visible:ring-2 focus-visible:ring-accent/40",
-            offered ? "border-line text-ink/80" : "border-warn/50 text-warn",
-          )}
+          className="inline-flex max-w-full outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
           aria-label={`${svc.label}: ${reason}${extra}`}
-          onMouseEnter={() => setOpen(true)}
-          onMouseLeave={() => setOpen(false)}
-          onFocus={() => setOpen(true)}
-          onBlur={() => setOpen(false)}
         >
-          {svc.label}
-          {!offered ? <span className="sr-only">, not in your services</span> : null}
+          <Badge variant={offered ? "outline" : "warn"}>
+            {svc.label}
+            {!offered ? <span className="sr-only">, not in your services</span> : null}
+          </Badge>
         </button>
-      </PopoverTrigger>
-      <PopoverContent
-        className="w-56 p-2 text-xs font-normal normal-case tracking-normal"
-        onOpenAutoFocus={(e) => e.preventDefault()}
-        onCloseAutoFocus={(e) => e.preventDefault()}
-      >
+      </TooltipTrigger>
+      <TooltipContent className="w-56 p-2 text-xs font-normal normal-case tracking-normal">
         <p>{reason}</p>
         {!offered ? <p className="mt-1 text-warn">Not in your services.</p> : null}
-      </PopoverContent>
-    </Popover>
+      </TooltipContent>
+    </Tooltip>
   );
 }
 
 export function ServiceTags({ services }: { services: ListService[] | undefined }) {
   const rows = services ?? [];
-  if (!rows.length) return <span className="text-ink/40">—</span>;
+  if (!rows.length) return <span className="text-muted-foreground">—</span>;
 
   return (
-    <ul className="flex max-w-xs flex-wrap gap-1.5">
-      {rows.map((svc) => (
-        <li key={svc.key}>
-          <ServiceTag svc={svc} />
-        </li>
-      ))}
-    </ul>
+    <TooltipProvider>
+      <ul className="flex flex-row flex-wrap items-center gap-1.5 lg:flex-nowrap">
+        {rows.map((svc) => (
+          <li key={svc.key}>
+            <ServiceTag svc={svc} />
+          </li>
+        ))}
+      </ul>
+    </TooltipProvider>
   );
 }

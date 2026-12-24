@@ -1,9 +1,19 @@
-import { useEffect } from "react";
+import { useEffect, useId } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import type { Profile } from "@/lib/types";
 import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { cn } from "@/lib/utils";
+
+/** Radix Select cannot use an empty string; map it only inside this control. */
+const EMPTY_VALUE = "__empty__";
 
 type Props = {
   value: string;
@@ -14,6 +24,7 @@ type Props = {
   allowEmpty?: boolean;
   /** Label for the empty option when allowEmpty is true. */
   emptyLabel?: string;
+  id?: string;
 };
 
 export function ProfileSelect({
@@ -23,7 +34,10 @@ export function ProfileSelect({
   label = "Profile",
   allowEmpty = false,
   emptyLabel = "All profiles",
+  id,
 }: Props) {
+  const autoId = useId();
+  const selectId = id ?? autoId;
   const profilesQuery = useQuery({
     queryKey: ["profiles"],
     queryFn: async () => {
@@ -46,23 +60,28 @@ export function ProfileSelect({
     if (first) onChange(first);
   }, [allowEmpty, profiles, value, onChange]);
 
+  const emptyText = allowEmpty ? emptyLabel : "Select a profile…";
+
   return (
     <div className={cn("space-y-1.5", className)}>
-      <Label htmlFor="profile-select">{label}</Label>
-      <select
-        id="profile-select"
-        className="flex h-10 w-full border border-line bg-panel px-3 text-sm text-ink outline-none focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
+      <Label htmlFor={selectId}>{label}</Label>
+      <Select
+        value={value || EMPTY_VALUE}
+        onValueChange={(next) => onChange(next === EMPTY_VALUE ? "" : next)}
       >
-        <option value="">{allowEmpty ? emptyLabel : "Select a profile…"}</option>
-        {profiles.map((p) => (
-          <option key={p.id} value={p.id}>
-            {p.name}
-          </option>
-        ))}
-      </select>
-      {error ? <p className="text-sm text-danger">{error}</p> : null}
+        <SelectTrigger id={selectId} className="w-full">
+          <SelectValue placeholder={emptyText} />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={EMPTY_VALUE}>{emptyText}</SelectItem>
+          {profiles.map((p) => (
+            <SelectItem key={p.id} value={p.id}>
+              {p.name}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      {error ? <p className="text-sm text-destructive">{error}</p> : null}
     </div>
   );
 }

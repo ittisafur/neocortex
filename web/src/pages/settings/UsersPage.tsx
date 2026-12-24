@@ -5,9 +5,17 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import type { AuthOutletContext } from "@/components/layout/AppShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ListSkeleton } from "@/components/ui/skeleton";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import {
   Table,
   TableBody,
@@ -16,6 +24,11 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { errMessage } from "@/features/voice/err";
 import { PageHeader } from "@/features/voice/PageHeader";
 import { ApiError, api } from "@/lib/api";
@@ -29,9 +42,6 @@ type CreateUserBody = {
   role: UserRole;
 };
 
-const selectClass =
-  "flex h-10 w-full border border-line bg-panel px-3 py-2 text-sm text-ink outline-none transition focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20";
-
 const ROLE_BADGE: Record<string, "outline" | "accent" | "signal" | "warn" | "default"> = {
   superadmin: "signal",
   admin: "accent",
@@ -39,8 +49,19 @@ const ROLE_BADGE: Record<string, "outline" | "accent" | "signal" | "warn" | "def
   operator: "outline",
 };
 
+const ROLE_LABELS: Record<string, string> = {
+  operator: "Operator",
+  admin: "Admin",
+  demo: "Demo",
+  superadmin: "Superadmin",
+};
+
 function roleBadgeVariant(role: string): "outline" | "accent" | "signal" | "warn" | "default" {
   return ROLE_BADGE[role] ?? "default";
+}
+
+function roleLabel(role: string): string {
+  return ROLE_LABELS[role] ?? role;
 }
 
 function formatDay(iso?: string): string {
@@ -111,7 +132,7 @@ export function UsersPage() {
           title="Users"
           description="Admin access required to manage workspace users."
         />
-        <p className="text-sm text-danger" role="alert">
+        <p className="text-sm text-destructive" role="alert">
           Forbidden. Only admins can manage users.
         </p>
       </div>
@@ -130,89 +151,94 @@ export function UsersPage() {
         description="Create operators, admins, and time-boxed demo accounts."
       />
 
-      <form
-        onSubmit={onCreate}
-        className="reveal reveal-delay-1 grid gap-4 border border-line bg-panel p-5 md:grid-cols-2"
-      >
-        <div className="space-y-1.5">
-          <Label htmlFor="user-email">Email</Label>
-          <Input
-            id="user-email"
-            type="email"
-            autoComplete="off"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            required
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="user-name">Name</Label>
-          <Input
-            id="user-name"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            required
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="user-password">Password</Label>
-          <Input
-            id="user-password"
-            type="password"
-            autoComplete="new-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            required
-            minLength={8}
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="user-role">Role</Label>
-          <select
-            id="user-role"
-            className={selectClass}
-            value={role}
-            onChange={(e) => setRole(e.target.value as UserRole)}
-          >
-            <option value="operator">operator</option>
-            <option value="admin">admin</option>
-            <option value="demo">demo</option>
-            {isSuperadmin ? <option value="superadmin">superadmin</option> : null}
-          </select>
-        </div>
-        <div className="flex flex-wrap items-center gap-3 md:col-span-2">
-          <Button
-            type="submit"
-            variant="accent"
-            disabled={createUser.isPending || !email.trim() || !password}
-          >
-            {createUser.isPending ? "Creating…" : "Create user"}
-          </Button>
-          {role === "demo" ? (
-            <span className="text-xs text-ink/50">
-              Demo accounts expire in ~90 days and are limited to 5 campaigns/day.
-            </span>
-          ) : null}
-        </div>
-        {createUser.isError ? (
-          <p className="text-sm text-danger md:col-span-2">{errMessage(createUser.error)}</p>
-        ) : null}
-      </form>
+      <Card className="reveal reveal-delay-1">
+        <CardHeader>
+          <CardTitle>Add a user</CardTitle>
+          <CardDescription>They can sign in with the email and password you set.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <form onSubmit={onCreate} className="grid gap-4 md:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="user-email">Email</Label>
+              <Input
+                id="user-email"
+                type="email"
+                autoComplete="off"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="user-name">Name</Label>
+              <Input
+                id="user-name"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                required
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="user-password">Password</Label>
+              <Input
+                id="user-password"
+                type="password"
+                autoComplete="new-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+                minLength={8}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="user-role">Role</Label>
+              <Select value={role} onValueChange={(next) => setRole(next as UserRole)}>
+                <SelectTrigger id="user-role" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="operator">Operator</SelectItem>
+                  <SelectItem value="admin">Admin</SelectItem>
+                  <SelectItem value="demo">Demo</SelectItem>
+                  {isSuperadmin ? <SelectItem value="superadmin">Superadmin</SelectItem> : null}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 md:col-span-2">
+              <Button
+                type="submit"
+                variant="accent"
+                disabled={createUser.isPending || !email.trim() || !password}
+              >
+                {createUser.isPending ? "Creating…" : "Create user"}
+              </Button>
+              {role === "demo" ? (
+                <span className="text-xs text-muted-foreground">
+                  Demo accounts expire in about 90 days and can start 5 campaigns a day.
+                </span>
+              ) : null}
+            </div>
+            {createUser.isError ? (
+              <p className="text-sm text-destructive md:col-span-2">{errMessage(createUser.error)}</p>
+            ) : null}
+          </form>
+        </CardContent>
+      </Card>
 
       {forbidden ? (
-        <p className="text-sm text-danger">Forbidden. Only admins can manage users.</p>
+        <p className="text-sm text-destructive">Forbidden. Only admins can manage users.</p>
       ) : null}
       {usersQuery.isError && !forbidden ? (
-        <p className="text-sm text-danger">{errMessage(usersQuery.error)}</p>
+        <p className="text-sm text-destructive">{errMessage(usersQuery.error)}</p>
       ) : null}
       {deleteUser.isError ? (
-        <p className="text-sm text-danger">{errMessage(deleteUser.error)}</p>
+        <p className="text-sm text-destructive">{errMessage(deleteUser.error)}</p>
       ) : null}
 
       {usersQuery.isPending ? (
         <ListSkeleton rows={6} className="reveal reveal-delay-2" />
       ) : (
-        <div className="reveal reveal-delay-2 overflow-hidden border border-line bg-panel">
+        <Card className="reveal reveal-delay-2 overflow-hidden">
           <Table>
             <TableHeader>
               <TableRow>
@@ -227,37 +253,53 @@ export function UsersPage() {
             <TableBody>
               {users.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={6} className="py-8 text-center text-ink/50">
-                    No users yet.
+                  <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
+                    No users yet. Add one above.
                   </TableCell>
                 </TableRow>
               ) : (
                 users.map((row) => {
                   const isSelf = row.id === me.id;
+                  const deleteButton = (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isSelf}
+                      aria-label={
+                        isSelf
+                          ? "You cannot delete your own account"
+                          : `Delete ${row.email}`
+                      }
+                      onClick={() => setDeleteTarget(row)}
+                    >
+                      Delete
+                    </Button>
+                  );
                   return (
                     <TableRow key={row.id}>
-                      <TableCell className="font-medium text-ink">{row.email}</TableCell>
+                      <TableCell className="font-medium text-foreground">{row.email}</TableCell>
                       <TableCell>{row.name || "—"}</TableCell>
                       <TableCell>
-                        <Badge variant={roleBadgeVariant(row.role)}>{row.role}</Badge>
+                        <Badge variant={roleBadgeVariant(row.role)}>{roleLabel(row.role)}</Badge>
                       </TableCell>
-                      <TableCell className="font-mono text-xs text-ink/60">
+                      <TableCell className="font-mono text-xs text-muted-foreground">
                         {row.role === "demo" ? formatDay(row.expires_at) : "—"}
                       </TableCell>
-                      <TableCell className="font-mono text-xs text-ink/60">
+                      <TableCell className="font-mono text-xs text-muted-foreground">
                         {formatDay(row.created_at)}
                       </TableCell>
                       <TableCell>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          disabled={isSelf}
-                          title={isSelf ? "You cannot delete your own account" : "Delete user"}
-                          onClick={() => setDeleteTarget(row)}
-                        >
-                          Delete
-                        </Button>
+                        {isSelf ? (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span className="inline-flex">{deleteButton}</span>
+                            </TooltipTrigger>
+                            <TooltipContent>You cannot delete your own account</TooltipContent>
+                          </Tooltip>
+                        ) : (
+                          deleteButton
+                        )}
                       </TableCell>
                     </TableRow>
                   );
@@ -265,7 +307,7 @@ export function UsersPage() {
               )}
             </TableBody>
           </Table>
-        </div>
+        </Card>
       )}
 
       <ConfirmDialog
@@ -276,7 +318,7 @@ export function UsersPage() {
         title="Delete user?"
         description={
           deleteTarget
-            ? `Remove ${deleteTarget.email} (${deleteTarget.role}). This cannot be undone.`
+            ? `Remove ${deleteTarget.email} (${roleLabel(deleteTarget.role)}). This cannot be undone.`
             : ""
         }
         confirmLabel="Delete"

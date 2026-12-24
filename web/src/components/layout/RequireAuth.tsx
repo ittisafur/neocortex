@@ -15,8 +15,11 @@ export function RequireAuth() {
 
   if (isLoading) {
     return (
-      <div className="grid min-h-svh place-items-center text-sm text-ink/55">
-        Checking session…
+      <div className="grid min-h-svh place-items-center px-4 text-center">
+        <div>
+          <h1 className="font-display text-xl font-semibold text-foreground">Checking session</h1>
+          <p className="mt-2 text-sm text-muted-foreground">One moment while we confirm you are signed in.</p>
+        </div>
       </div>
     );
   }
@@ -28,8 +31,11 @@ export function RequireAuth() {
       return <Navigate to="/login" replace state={{ from: location.pathname }} />;
     }
     return (
-      <div className="grid min-h-svh place-items-center px-4 text-center text-sm text-danger">
-        Could not verify session. Refresh or sign in again.
+      <div className="grid min-h-svh place-items-center px-4 text-center">
+        <div>
+          <h1 className="font-display text-xl font-semibold text-foreground">Could not verify session</h1>
+          <p className="mt-2 text-sm text-destructive">Refresh or sign in again.</p>
+        </div>
       </div>
     );
   }

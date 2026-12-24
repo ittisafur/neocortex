@@ -32,7 +32,7 @@ from neocortex.db.models import (
 )
 from neocortex.db.repos.jobs import active_job_cutoff
 from neocortex.db.session import Database, row_to_dict
-from neocortex.scout.lifecycle import QUALIFY_THRESHOLD
+from neocortex.scout.lifecycle import QUALIFIED_STAGES
 from neocortex.scout.schemas import load_campaign_json
 
 
@@ -288,15 +288,10 @@ class CampaignsRepo:
                 session.scalar(
                     select(func.count())
                     .select_from(CampaignLead)
-                    .join(LeadScore, LeadScore.business_id == CampaignLead.business_id)
-                    .outerjoin(
-                        BusinessResearch,
-                        BusinessResearch.business_id == CampaignLead.business_id,
-                    )
+                    .join(Business, Business.id == CampaignLead.business_id)
                     .where(
                         CampaignLead.campaign_id == campaign_id,
-                        LeadScore.overall_score >= QUALIFY_THRESHOLD,
-                        func.coalesce(BusinessResearch.research_status, "") != "failed",
+                        Business.lifecycle_status.in_(QUALIFIED_STAGES),
                     )
                 )
                 or 0

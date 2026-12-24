@@ -1,6 +1,6 @@
 import { useLocation } from "react-router-dom";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
 
 /** Stub for routes owned by sibling agents — replace with real page modules. */
 export function PlaceholderPage() {
@@ -12,13 +12,17 @@ export function PlaceholderPage() {
         <Badge variant="signal" className="w-fit">
           Coming soon
         </Badge>
-        <CardTitle className="mt-2">Section under construction</CardTitle>
+        <h1 className="font-display mt-2 text-lg font-semibold tracking-tight text-foreground">
+          This section is not ready yet
+        </h1>
         <CardDescription>
-          This route is wired in the shell. A sibling agent owns the feature UI.
+          The rest of the app is available from the menu. Check back later for this page.
         </CardDescription>
       </CardHeader>
       <CardContent>
-        <p className="font-mono text-sm text-ink/70">{pathname}</p>
+        <p className="text-sm text-muted-foreground">
+          You asked for <span className="font-mono text-foreground">{pathname}</span>.
+        </p>
       </CardContent>
     </Card>
   );

@@ -4,8 +4,19 @@ import { useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { PanelSkeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Collapsible, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { errMessage } from "@/features/voice/err";
 import { PageHeader } from "@/features/knowledge/PageHeader";
 import { ProfileSelect } from "@/features/knowledge/ProfileSelect";
@@ -22,12 +33,42 @@ type IcpRow = Icp & {
   };
 };
 
-/** Starts a lead campaign from an approved ICP: one industry per campaign. */
+function IcpPrompt({ prompt }: { prompt: string }) {
+  const [open, setOpen] = useState(false);
+  const long = prompt.length > 140;
+  return (
+    <Collapsible open={open} onOpenChange={setOpen}>
+      <p
+        className={`mt-1 text-sm text-muted-foreground ${open || !long ? "" : "line-clamp-2"}`}
+      >
+        {prompt}
+      </p>
+      {long ? (
+        <CollapsibleTrigger asChild>
+          <Button type="button" variant="ghost" size="sm" className="mt-1 px-0">
+            {open ? "Show less" : "Show full description"}
+          </Button>
+        </CollapsibleTrigger>
+      ) : null}
+    </Collapsible>
+  );
+}
+
+function statusLabel(status: string): string {
+  const raw = status.trim().toLowerCase();
+  if (raw === "approved") return "Approved";
+  if (raw === "draft") return "Draft";
+  if (raw === "rejected") return "Rejected";
+  return status;
+}
+
+/** Starts a lead campaign from an approved target customer: one industry per campaign. */
 function FindLeads({ icp, industries }: { icp: IcpRow; industries: string[] }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const isDemo = useIsDemo();
-  const [industry, setIndustry] = useState(industries[0] ?? "");
+  const usableIndustries = industries.filter((name) => name.trim());
+  const [industry, setIndustry] = useState(usableIndustries[0] ?? "");
 
   const create = useMutation({
     mutationFn: async () => {
@@ -54,30 +95,35 @@ function FindLeads({ icp, industries }: { icp: IcpRow; industries: string[] }) {
   });
 
   if (isDemo) {
-    return <DemoUnavailable className="text-xs text-ink/55" />;
+    return <DemoUnavailable className="text-xs text-muted-foreground" />;
   }
 
   return (
     <div className="flex flex-col items-end gap-1.5">
       <div className="flex flex-wrap items-center gap-2">
-        {industries.length > 1 ? (
-          <select
-            aria-label="Industry to search"
-            value={industry}
-            onChange={(e) => setIndustry(e.target.value)}
-            className="h-8 max-w-56 border border-line bg-panel px-2 text-sm text-ink outline-none focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20"
-          >
-            {industries.map((name) => (
-              <option key={name} value={name}>
-                {name}
-              </option>
-            ))}
-          </select>
+        {usableIndustries.length > 1 && industry ? (
+          <div className="space-y-1">
+            <Label htmlFor={`icp-industry-${icp.id}`} className="sr-only">
+              Industry to search
+            </Label>
+            <Select value={industry} onValueChange={setIndustry}>
+              <SelectTrigger id={`icp-industry-${icp.id}`} size="sm" className="max-w-56">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {usableIndustries.map((name) => (
+                  <SelectItem key={name} value={name}>
+                    {name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
         ) : null}
         <Button
           type="button"
           size="sm"
-          variant="accent"
+          variant="outline"
           disabled={create.isPending}
           onClick={() => create.mutate()}
         >
@@ -85,7 +131,7 @@ function FindLeads({ icp, industries }: { icp: IcpRow; industries: string[] }) {
         </Button>
       </div>
       {create.isError ? (
-        <p className="text-sm text-danger">{errMessage(create.error)}</p>
+        <p className="text-sm text-destructive">{errMessage(create.error)}</p>
       ) : null}
     </div>
   );
@@ -94,6 +140,7 @@ function FindLeads({ icp, industries }: { icp: IcpRow; industries: string[] }) {
 export function IcpsPage() {
   const qc = useQueryClient();
   const isDemo = useIsDemo();
+  const [tab, setTab] = useState("saved");
   const [profileId, setProfileId] = useState("");
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
@@ -113,6 +160,7 @@ export function IcpsPage() {
     onSuccess: () => {
       setPrompt("");
       setTitle("");
+      setTab("saved");
       void qc.invalidateQueries({ queryKey: ["icps", profileId] });
     },
   });
@@ -146,143 +194,204 @@ export function IcpsPage() {
   return (
     <div className="space-y-8">
       <PageHeader
-        title="ICPs"
-        subtitle="Generate Ideal Customer Profiles from company knowledge, then approve for Scout."
+        title="Target customers"
+        subtitle="Describe who you want to sell to, approve a description, then find leads."
       />
 
-      {isDemo ? (
-        <div className="reveal reveal-delay-1 border border-line bg-panel p-5">
-          <DemoUnavailable />
-        </div>
-      ) : (
-      <form
-        onSubmit={handleGenerate}
-        className="reveal reveal-delay-1 grid gap-4 border border-line bg-panel p-5 md:grid-cols-2"
-      >
-        <ProfileSelect value={profileId} onChange={setProfileId} allowEmpty />
-        <div className="space-y-1.5">
-          <Label htmlFor="icp-title">Title (optional)</Label>
-          <Input
-            id="icp-title"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder="Texas HVAC owners"
-          />
-        </div>
-        <div className="space-y-1.5 md:col-span-2">
-          <Label htmlFor="icp-prompt">Prompt</Label>
-          <textarea
-            id="icp-prompt"
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            required
-            rows={3}
-            placeholder="Describe the ideal customer…"
-            className="flex w-full border border-line bg-panel px-3 py-2 text-sm text-ink outline-none focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20"
-          />
-        </div>
-        <div className="flex justify-end md:col-span-2">
-          <Button
-            type="submit"
-            variant="accent"
-            disabled={generate.isPending || !profileId || !prompt.trim()}
-          >
-            {generate.isPending ? "Generating…" : "Generate ICP"}
-          </Button>
-        </div>
-        {mutationError ? (
-          <p className="text-sm text-danger md:col-span-2">{mutationError}</p>
-        ) : null}
-      </form>
-      )}
+      <Tabs value={tab} onValueChange={setTab} className="gap-4">
+        <TabsList variant="line">
+          <TabsTrigger value="saved">Saved</TabsTrigger>
+          <TabsTrigger value="create">Create</TabsTrigger>
+        </TabsList>
 
-      {icpsQuery.isError ? (
-        <p className="text-sm text-danger">{errMessage(icpsQuery.error)}</p>
-      ) : null}
+        <TabsContent value="create">
+          {isDemo ? (
+            <Card className="reveal reveal-delay-1">
+              <CardContent>
+                <DemoUnavailable />
+              </CardContent>
+            </Card>
+          ) : (
+            <Card className="reveal reveal-delay-1">
+              <CardHeader>
+                <CardTitle>Create a target customer</CardTitle>
+                <CardDescription>
+                  Pick a company profile and describe the businesses you want to reach.
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <form onSubmit={handleGenerate} className="grid gap-4 md:grid-cols-2">
+                  <ProfileSelect
+                    id="icp-profile"
+                    value={profileId}
+                    onChange={setProfileId}
+                    allowEmpty
+                    emptyLabel="Select a profile…"
+                  />
+                  <div className="space-y-1.5">
+                    <Label htmlFor="icp-title">Title (optional)</Label>
+                    <Input
+                      id="icp-title"
+                      value={title}
+                      onChange={(e) => setTitle(e.target.value)}
+                      placeholder="Texas HVAC owners"
+                    />
+                  </div>
+                  <div className="space-y-1.5 md:col-span-2">
+                    <Label htmlFor="icp-prompt">Who you want to reach</Label>
+                    <Textarea
+                      id="icp-prompt"
+                      value={prompt}
+                      onChange={(e) => setPrompt(e.target.value)}
+                      required
+                      rows={3}
+                      placeholder="Describe the ideal customer…"
+                    />
+                  </div>
+                  <div className="flex justify-end md:col-span-2">
+                    <Button
+                      type="submit"
+                      variant="accent"
+                      disabled={generate.isPending || !profileId || !prompt.trim()}
+                    >
+                      {generate.isPending ? "Creating…" : "Create"}
+                    </Button>
+                  </div>
+                  {mutationError ? (
+                    <p className="text-sm text-destructive md:col-span-2">{mutationError}</p>
+                  ) : null}
+                </form>
+              </CardContent>
+            </Card>
+          )}
+        </TabsContent>
 
-      <div className="reveal reveal-delay-2 space-y-3">
-        {icpsQuery.isPending ? (
-          <>
-            <PanelSkeleton lines={3} />
-            <PanelSkeleton lines={3} />
-            <PanelSkeleton lines={3} />
-          </>
-        ) : (
-          <>
-            {icps.map((icp) => {
-              const industries =
-                icp.icp?.target_industries ??
-                (typeof icp.icp_json === "object" &&
-                icp.icp_json &&
-                "target_industries" in icp.icp_json
-                  ? (icp.icp_json as { target_industries?: string[] }).target_industries
-                  : undefined);
+        <TabsContent value="saved" className="space-y-4">
+          <Card>
+            <CardContent>
+              <ProfileSelect
+                id="icp-filter-profile"
+                value={profileId}
+                onChange={setProfileId}
+                allowEmpty
+              />
+            </CardContent>
+          </Card>
 
-              return (
-                <div key={icp.id} className="border border-line bg-panel p-4">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="font-medium text-ink">{icp.title || icp.id}</h3>
-                        <Badge variant={icp.status === "approved" ? "ok" : "outline"}>
-                          {icp.status}
-                        </Badge>
-                        <span className="font-mono text-[0.7rem] text-ink/40">v{icp.version}</span>
-                      </div>
-                      <p className="mt-1 text-sm text-ink/60">{icp.prompt}</p>
-                      <p className="mt-2 font-mono text-[0.7rem] text-ink/40">
-                        {industries?.join(", ") || "—"}
+          {icpsQuery.isError ? (
+            <p className="text-sm text-destructive">{errMessage(icpsQuery.error)}</p>
+          ) : null}
+
+          {approve.isError ? (
+            <p className="text-sm text-destructive">{errMessage(approve.error)}</p>
+          ) : null}
+
+          <div className="reveal reveal-delay-2 space-y-3">
+            {icpsQuery.isPending ? (
+              <>
+                <PanelSkeleton lines={3} />
+                <PanelSkeleton lines={3} />
+                <PanelSkeleton lines={3} />
+              </>
+            ) : (
+              <>
+                {icps.map((icp) => {
+                  const industries =
+                    icp.icp?.target_industries ??
+                    (typeof icp.icp_json === "object" &&
+                    icp.icp_json &&
+                    "target_industries" in icp.icp_json
+                      ? (icp.icp_json as { target_industries?: string[] }).target_industries
+                      : undefined);
+
+                  return (
+                    <Card key={icp.id}>
+                      <CardContent>
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h2 className="font-medium text-foreground">
+                                {icp.title || "Untitled target customer"}
+                              </h2>
+                              <Badge variant={icp.status === "approved" ? "ok" : "outline"}>
+                                {statusLabel(icp.status)}
+                              </Badge>
+                              <span className="font-mono text-[0.7rem] text-muted-foreground">
+                                Version {icp.version}
+                              </span>
+                            </div>
+                            <IcpPrompt prompt={icp.prompt} />
+                            <p className="mt-2 text-sm text-muted-foreground">
+                              {industries?.join(", ") || "No industries listed"}
+                            </p>
+                            <p className="mt-1 text-sm text-foreground/80">
+                              Searches in:{" "}
+                              {(icp.icp?.geographies ?? [])
+                                .map((g) => [g.city, g.state, g.country].filter(Boolean).join(", "))
+                                .filter(Boolean)
+                                .join("; ") || "no location set"}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {icp.status !== "approved" ? (
+                              isDemo ? (
+                                <DemoUnavailable className="text-xs text-muted-foreground" />
+                              ) : (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={approve.isPending && approve.variables === icp.id}
+                                  onClick={() => approve.mutate(icp.id)}
+                                >
+                                  {approve.isPending && approve.variables === icp.id
+                                    ? "Approving…"
+                                    : "Approve"}
+                                </Button>
+                              )
+                            ) : (
+                              <FindLeads
+                                icp={icp}
+                                industries={[
+                                  ...new Set([
+                                    ...(icp.icp?.discovery_hints?.industries ?? []),
+                                    ...(industries ?? []),
+                                  ]),
+                                ]}
+                              />
+                            )}
+                          </div>
+                        </div>
+                      </CardContent>
+                    </Card>
+                  );
+                })}
+                {icps.length === 0 ? (
+                  <Card>
+                    <CardContent className="py-8 text-center">
+                      <p className="text-sm text-muted-foreground">
+                        {profileId
+                          ? "No target customers for this profile. Switch to another profile or choose “All profiles”, or create one."
+                          : "No target customers yet. Create one to start finding leads."}
                       </p>
-                      <p className="mt-1 text-sm text-ink/70">
-                        Searches in:{" "}
-                        {(icp.icp?.geographies ?? [])
-                          .map((g) => [g.city, g.state, g.country].filter(Boolean).join(", "))
-                          .filter(Boolean)
-                          .join("; ") || "no location set"}
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      {icp.status !== "approved" ? (
-                        isDemo ? (
-                          <DemoUnavailable className="text-xs text-ink/55" />
-                        ) : (
+                      {isDemo ? null : (
                         <Button
                           type="button"
-                          size="sm"
-                          disabled={approve.isPending && approve.variables === icp.id}
-                          onClick={() => approve.mutate(icp.id)}
+                          variant="accent"
+                          className="mt-3"
+                          onClick={() => setTab("create")}
                         >
-                          {approve.isPending && approve.variables === icp.id
-                            ? "Approving…"
-                            : "Approve"}
+                          Create
                         </Button>
-                        )
-                      ) : (
-                        <FindLeads
-                          icp={icp}
-                          industries={[
-                            ...new Set([
-                              ...(icp.icp?.discovery_hints?.industries ?? []),
-                              ...(industries ?? []),
-                            ]),
-                          ]}
-                        />
                       )}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-            {icps.length === 0 ? (
-              <p className="text-sm text-ink/50">
-                {profileId
-                  ? "No ICPs for this profile. Switch to another profile or choose “All profiles”, or generate one above."
-                  : "No ICPs yet. Generate one above."}
-              </p>
-            ) : null}
-          </>
-        )}
-      </div>
+                    </CardContent>
+                  </Card>
+                ) : null}
+              </>
+            )}
+          </div>
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

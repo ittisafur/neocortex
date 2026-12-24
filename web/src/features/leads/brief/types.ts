@@ -117,11 +117,3 @@ export const SERVICE_OPTIONS: { key: string; label: string }[] = [
   { key: "voice_agent", label: "AI phone agent" },
 ];
 
-export const CHECK_ORDER: { key: keyof Omit<BriefQualification, "blockers" | "questions">; label: string }[] =
-  [
-    { key: "fit", label: "Fit" },
-    { key: "need", label: "Need" },
-    { key: "ability_to_pay", label: "Ability to pay" },
-    { key: "reachable", label: "Reachable" },
-    { key: "timing", label: "Timing" },
-  ];

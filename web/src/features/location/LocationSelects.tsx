@@ -128,8 +128,8 @@ export function CityMultiSelect({
         }}
         disabled={disabled || !country}
       />
-      <p className="text-xs text-ink/50">
-        Up to {MAX_CITIES} cities. Each city runs one Google Places search. Leave empty to
+      <p className="text-xs text-muted-foreground">
+        Up to {MAX_CITIES} cities. Each city is searched on its own. Leave empty to
         search the selected states as a whole.
       </p>
     </div>

@@ -13,6 +13,28 @@
   --color-ok: #5eead4;
   --color-warn: #fbbf24;
   --color-danger: #ffb4ab;
+
+  /* shadcn/ui names, mapped onto the palette above so its components fit in. */
+  --color-background: var(--color-surface);
+  --color-foreground: var(--color-ink);
+  --color-card: var(--color-panel);
+  --color-card-foreground: var(--color-ink);
+  --color-popover: var(--color-panel);
+  --color-popover-foreground: var(--color-ink);
+  --color-primary: var(--color-accent);
+  --color-primary-foreground: #ffffff;
+  --color-secondary: rgba(219, 237, 228, 0.08);
+  --color-secondary-foreground: var(--color-ink);
+  --color-muted: rgba(219, 237, 228, 0.06);
+  --color-muted-foreground: rgba(219, 237, 228, 0.6);
+  --color-accent-foreground: #ffffff;
+  --color-destructive: var(--color-danger);
+  --color-border: var(--color-line);
+  --color-input: var(--color-line);
+  --color-ring: var(--color-accent);
+  --radius-sm: 0;
+  --radius-md: 0;
+  --radius-lg: 0;
 }
 
 html,

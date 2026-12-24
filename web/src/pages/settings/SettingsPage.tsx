@@ -11,6 +11,14 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Combobox, type ComboOption } from "@/components/ui/combobox";
 import { PanelSkeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { api } from "@/lib/api";
 
 type VoiceSettings = {
@@ -50,9 +58,6 @@ type SettingsPayload = {
     gates?: unknown[];
   };
 };
-
-const selectClass =
-  "flex h-10 w-full border border-line bg-panel px-3 py-2 text-sm text-ink outline-none transition focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20";
 
 /** Every IANA zone the browser knows, labelled "Region/City" + UTC offset. */
 function timezoneOptions(): ComboOption[] {
@@ -100,9 +105,16 @@ function isBangla(market: string, language: string): boolean {
   return market === "bd" || language.toLowerCase().startsWith("bn");
 }
 
+function marketLabel(market: string): string {
+  if (market === "bd") return "Bangladesh";
+  if (market === "us") return "United States";
+  return market;
+}
+
 export function SettingsPage() {
   const qc = useQueryClient();
   const isDemo = useIsDemo();
+  const [tab, setTab] = useState("voice");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
@@ -129,12 +141,18 @@ export function SettingsPage() {
   const voices = useMemo(() => settings.data?.voices ?? [], [settings.data?.voices]);
   const models = settings.data?.voice_models?.length ? settings.data.voice_models : DEFAULT_MODELS;
   const unlocked = Boolean(settings.data?.gates?.bangla_unlocked);
+  const [personaName, setPersonaName] = useState("");
   const [market, setMarket] = useState("us");
   const [language, setLanguage] = useState("en-US");
   const [engine, setEngine] = useState<VoiceEngine>("realtime");
   const [voice, setVoice] = useState("");
   const [model, setModel] = useState("");
   const [timezone, setTimezone] = useState(DEFAULT_TIMEZONE);
+  const [timeFormat, setTimeFormat] = useState("12h");
+  const [vadSilence, setVadSilence] = useState(700);
+  const [vadSensitivity, setVadSensitivity] = useState("HIGH");
+  const [vadPrefix, setVadPrefix] = useState(300);
+  const [slotValue, setSlotValue] = useState("");
   const allZones = useMemo(timezoneOptions, []);
 
   const bangla = isBangla(market, language);
@@ -153,24 +171,33 @@ export function SettingsPage() {
   );
 
   useEffect(() => {
+    if (!current) return;
+    setPersonaName(current.persona_name);
+    setEngine(current.voice_engine);
+    setVoice(current.voice);
+    setModel(current.voice_model);
+    setTimeFormat(current.time_format || "12h");
+    setVadSilence(current.vad_silence_ms);
+    setVadSensitivity((current.vad_end_sensitivity || "HIGH").toUpperCase());
+    setVadPrefix(current.vad_prefix_padding_ms);
+    setTimezone(current.timezone || DEFAULT_TIMEZONE);
+  }, [current]);
+
+  useEffect(() => {
+    if (settings.data) {
+      setSlotValue(
+        settings.data.slot_value_usd == null ? "" : String(settings.data.slot_value_usd),
+      );
+    }
+  }, [settings.data]);
+
+  useEffect(() => {
     if (current?.market) setMarket(unlocked ? current.market : "us");
   }, [current?.market, unlocked]);
 
   useEffect(() => {
     if (current?.language) setLanguage(unlocked ? current.language : "en-US");
   }, [current?.language, unlocked]);
-
-  useEffect(() => {
-    if (current?.voice_engine) setEngine(current.voice_engine);
-  }, [current?.voice_engine]);
-
-  useEffect(() => {
-    if (current?.voice) setVoice(current.voice);
-  }, [current?.voice]);
-
-  useEffect(() => {
-    if (current?.voice_model) setModel(current.voice_model);
-  }, [current?.voice_model]);
 
   // Switching market/language/model swaps the catalog; fall back to its first (default) voice.
   useEffect(() => {
@@ -180,32 +207,27 @@ export function SettingsPage() {
     }
   }, [visibleVoices, voice]);
 
-  useEffect(() => {
-    if (current?.timezone) setTimezone(current.timezone);
-  }, [current?.timezone]);
-
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!current || isDemo) return;
-    const form = new FormData(event.currentTarget);
-    const slotRaw = String(form.get("slot_value_usd") || "").trim();
+    const slotRaw = slotValue.trim();
     let slot_value_usd: number | null = null;
     if (slotRaw) {
       const n = Number(slotRaw);
       slot_value_usd = Number.isFinite(n) && n > 0 ? n : null;
     }
     save.mutate({
-      persona_name: String(form.get("persona_name") || "").trim(),
+      persona_name: personaName.trim(),
       voice,
       voice_engine: engine,
       voice_model: selectedModel,
-      language: String(form.get("language") || "").trim(),
-      market: String(form.get("market") || ""),
+      language: language.trim(),
+      market,
       timezone: timezone.trim(),
-      time_format: String(form.get("time_format") || ""),
-      vad_silence_ms: Number(form.get("vad_silence_ms")),
-      vad_end_sensitivity: String(form.get("vad_end_sensitivity") || "").toUpperCase(),
-      vad_prefix_padding_ms: Number(form.get("vad_prefix_padding_ms")),
+      time_format: timeFormat,
+      vad_silence_ms: Number(vadSilence),
+      vad_end_sensitivity: vadSensitivity.toUpperCase(),
+      vad_prefix_padding_ms: Number(vadPrefix),
       slot_value_usd,
     });
   }
@@ -216,16 +238,18 @@ export function SettingsPage() {
       ? allZones
       : [{ value: timezone, label: timezone }, ...allZones];
 
+  const voiceDisabled = !bangla && engine === "pipeline";
+
   return (
     <div className="space-y-6">
       <PageHeader
         eyebrow="Settings"
-        title="Voice runtime"
-        description="GET/POST /api/settings — persona, voice, market, VAD. Session cookie auth."
+        title="Call settings"
+        description="How your assistant sounds, where it calls, and how it knows a turn has ended. Changes apply on the next call."
       />
 
       {settings.isError ? (
-        <p className="text-sm text-danger">{errMessage(settings.error)}</p>
+        <p className="text-sm text-destructive">{errMessage(settings.error)}</p>
       ) : null}
 
       {settings.isPending ? (
@@ -236,229 +260,299 @@ export function SettingsPage() {
       ) : null}
 
       {current ? (
-        <div className="grid gap-4 lg:grid-cols-[1fr_280px]">
-          <Card className="reveal">
-            <CardHeader>
-              <CardTitle>Persona and voice</CardTitle>
-              <CardDescription>Changes apply on the next outbound call.</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <form className="space-y-4" onSubmit={onSubmit} key={JSON.stringify(current)}>
-                {isDemo ? <DemoUnavailable /> : null}
-                <fieldset disabled={isDemo} className="space-y-4">
-                <div className="space-y-1.5">
-                  <Label htmlFor="persona_name">Persona name</Label>
-                  <Input
-                    id="persona_name"
-                    name="persona_name"
-                    defaultValue={current.persona_name}
-                    required
-                  />
-                </div>
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="voice_engine">Voice engine</Label>
-                    <select
-                      id="voice_engine"
-                      name="voice_engine"
-                      className={selectClass}
-                      value={engine}
-                      onChange={(e) => setEngine(e.target.value as VoiceEngine)}
-                    >
-                      <option value="realtime">Natural (speech-to-speech)</option>
-                      <option value="pipeline">Classic (pipeline)</option>
-                    </select>
-                    <p className="text-xs text-ink/45">
-                      {bangla
-                        ? "Bangla calls always use the Classic pipeline."
-                        : "Classic is the fallback: switch to it if Natural misbehaves."}
-                    </p>
-                  </div>
-                  {engine === "realtime" && !bangla ? (
-                    <div className="space-y-1.5">
-                      <Label htmlFor="voice_model">Model</Label>
-                      <select
-                        id="voice_model"
-                        name="voice_model"
-                        className={selectClass}
-                        value={selectedModel}
-                        onChange={(e) => setModel(e.target.value)}
-                      >
-                        {models.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  ) : null}
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="voice">Voice</Label>
-                  <select
-                    id="voice"
-                    name="voice"
-                    className={selectClass}
-                    value={voice}
-                    onChange={(e) => setVoice(e.target.value)}
-                    disabled={!bangla && engine === "pipeline"}
-                  >
-                    {visibleVoices.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.label}
-                      </option>
-                    ))}
-                  </select>
-                  {!bangla && engine === "pipeline" ? (
-                    <p className="text-xs text-ink/45">
-                      Classic uses its own built-in English voice; this choice applies to Natural.
-                    </p>
-                  ) : null}
-                </div>
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="market">Market</Label>
-                    <select
-                      id="market"
-                      name="market"
-                      className={selectClass}
-                      defaultValue={unlocked ? current.market : "us"}
-                      onChange={(e) => {
-                        setMarket(e.target.value);
-                        setTimezone(e.target.value === "bd" ? "Asia/Dhaka" : DEFAULT_TIMEZONE);
-                      }}
-                    >
-                      <option value="us">United States</option>
-                      <option value="bd" disabled={!unlocked}>
-                        {unlocked ? "Bangladesh" : "Bangladesh — locked"}
-                      </option>
-                    </select>
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="language">Language</Label>
-                    <select
-                      id="language"
-                      name="language"
-                      className={selectClass}
-                      defaultValue={unlocked ? current.language : "en-US"}
-                      onChange={(e) => setLanguage(e.target.value)}
-                    >
-                      <option value="en-US">English (US)</option>
-                      <option value="bn-IN" disabled={!unlocked}>
-                        {unlocked ? "Bangla" : "Bangla — locked"}
-                      </option>
-                    </select>
-                  </div>
-                </div>
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="timezone">Timezone</Label>
-                    <Combobox
-                      id="timezone"
-                      value={timezone}
-                      onChange={(v) => v && setTimezone(v)}
-                      options={zones}
-                      searchPlaceholder="Search time zones…"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="time_format">Clock</Label>
-                    <select
-                      id="time_format"
-                      name="time_format"
-                      className={selectClass}
-                      defaultValue={current.time_format}
-                    >
-                      <option value="12h">12-hour</option>
-                      <option value="24h">24-hour</option>
-                    </select>
-                  </div>
-                </div>
-                <div className="grid gap-4 sm:grid-cols-3">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="vad_silence_ms">VAD silence (ms)</Label>
-                    <Input
-                      id="vad_silence_ms"
-                      name="vad_silence_ms"
-                      type="number"
-                      min={300}
-                      max={2000}
-                      step={50}
-                      defaultValue={current.vad_silence_ms}
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="vad_end_sensitivity">End sensitivity</Label>
-                    <select
-                      id="vad_end_sensitivity"
-                      name="vad_end_sensitivity"
-                      className={selectClass}
-                      defaultValue={current.vad_end_sensitivity}
-                    >
-                      <option value="HIGH">HIGH — faster turns</option>
-                      <option value="LOW">LOW — waits longer</option>
-                    </select>
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="vad_prefix_padding_ms">Prefix padding (ms)</Label>
-                    <Input
-                      id="vad_prefix_padding_ms"
-                      name="vad_prefix_padding_ms"
-                      type="number"
-                      min={100}
-                      max={800}
-                      step={50}
-                      defaultValue={current.vad_prefix_padding_ms}
-                    />
-                  </div>
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="slot_value_usd">Slot value (USD)</Label>
-                  <Input
-                    id="slot_value_usd"
-                    name="slot_value_usd"
-                    type="number"
-                    min={0}
-                    step={1}
-                    defaultValue={settings.data?.slot_value_usd ?? ""}
-                    placeholder="—"
-                  />
-                  <p className="text-xs text-ink/45">
-                    Optional ROI input. Leave empty to clear. Agent does not read this.
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-3">
-                  <Button type="submit" variant="accent" disabled={isDemo || save.isPending}>
-                    {save.isPending ? "Saving…" : "Save for next call"}
-                  </Button>
-                  {message ? <span className="text-sm text-ok">{message}</span> : null}
-                  {error ? <span className="text-sm text-danger">{error}</span> : null}
-                </div>
-                </fieldset>
-                <p className="text-xs text-ink/45">
-                  Market now: {market}
-                  {unlocked ? "" : " · Bangla locked until English hello and booking pass"}
-                </p>
-              </form>
-            </CardContent>
-          </Card>
+        <form className="space-y-4" onSubmit={onSubmit}>
+          {isDemo ? <DemoUnavailable /> : null}
+          <Tabs value={tab} onValueChange={setTab} className="gap-4">
+              <div className="-mx-1 overflow-x-auto px-1">
+                <TabsList variant="line" className="w-max">
+                  <TabsTrigger value="voice">Voice</TabsTrigger>
+                  <TabsTrigger value="place">Language and place</TabsTrigger>
+                  <TabsTrigger value="timing">Call timing</TabsTrigger>
+                  <TabsTrigger value="value">Booking value</TabsTrigger>
+                  <TabsTrigger value="unlock">Bangla unlock</TabsTrigger>
+                </TabsList>
+              </div>
 
-          <Card className="reveal reveal-delay-1 h-fit">
-            <CardHeader>
-              <CardTitle className="text-base">Gates</CardTitle>
-              <CardDescription>Unlock state for Bangla market/voices.</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <Badge variant={unlocked ? "ok" : "outline"}>
-                {unlocked ? "Bangla unlocked" : "Bangla locked"}
-              </Badge>
-              <p className="text-xs text-ink/50">
-                Voice catalog size: {voices.length}. Session cookie is enough for this desk —
-                machine Bearer is only required to create call tasks (Scout handoff).
-              </p>
-            </CardContent>
-          </Card>
-        </div>
+              <TabsContent value="voice">
+                <Card className="reveal">
+                  <CardHeader>
+                    <CardTitle>Voice</CardTitle>
+                    <CardDescription>Name, engine, and the voice callers hear.</CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-4">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="persona_name">Persona name</Label>
+                      <Input
+                        id="persona_name"
+                        name="persona_name"
+                        value={personaName}
+                        onChange={(e) => setPersonaName(e.target.value)}
+                        disabled={isDemo}
+                        required
+                      />
+                    </div>
+                    <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+                      <div className="min-w-0 space-y-1.5">
+                        <Label htmlFor="voice_engine">Voice engine</Label>
+                        <Select
+                          value={engine}
+                          onValueChange={(next) => setEngine(next as VoiceEngine)}
+                          disabled={isDemo}
+                        >
+                          <SelectTrigger id="voice_engine" className="w-full">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="realtime">Natural (speech-to-speech)</SelectItem>
+                            <SelectItem value="pipeline">Classic (pipeline)</SelectItem>
+                          </SelectContent>
+                        </Select>
+                        <p className="text-xs text-muted-foreground">
+                          {bangla
+                            ? "Bangla calls always use the Classic pipeline."
+                            : "Classic is the fallback: switch to it if Natural misbehaves."}
+                        </p>
+                      </div>
+                      {engine === "realtime" && !bangla ? (
+                        <div className="min-w-0 space-y-1.5">
+                          <Label htmlFor="voice_model">Model</Label>
+                          <Select value={selectedModel} onValueChange={setModel} disabled={isDemo}>
+                            <SelectTrigger id="voice_model" className="w-full">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {models.map((m) => (
+                                <SelectItem key={m.id} value={m.id}>
+                                  {m.label}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      ) : null}
+                    </div>
+                    <div className="min-w-0 space-y-1.5">
+                      <Label htmlFor="voice">Voice</Label>
+                      <Select
+                        value={voice || undefined}
+                        onValueChange={setVoice}
+                        disabled={isDemo || voiceDisabled}
+                      >
+                        <SelectTrigger id="voice" className="w-full">
+                          <SelectValue placeholder="Choose a voice" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {visibleVoices.map((v) => (
+                            <SelectItem key={v.id} value={v.id}>
+                              {v.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                      {voiceDisabled ? (
+                        <p className="text-xs text-muted-foreground">
+                          Classic uses its own built-in English voice; this choice applies to Natural.
+                        </p>
+                      ) : null}
+                    </div>
+                  </CardContent>
+                </Card>
+              </TabsContent>
+
+              <TabsContent value="place">
+                <Card>
+                  <CardHeader>
+                    <CardTitle>Language and place</CardTitle>
+                    <CardDescription>Market, language, time zone, and clock.</CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-4">
+                    <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+                      <div className="min-w-0 space-y-1.5">
+                        <Label htmlFor="market">Market</Label>
+                        <Select
+                          value={market}
+                          disabled={isDemo}
+                          onValueChange={(next) => {
+                            setMarket(next);
+                            setTimezone(next === "bd" ? "Asia/Dhaka" : DEFAULT_TIMEZONE);
+                          }}
+                        >
+                          <SelectTrigger id="market" className="w-full">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="us">United States</SelectItem>
+                            <SelectItem value="bd" disabled={!unlocked}>
+                              {unlocked ? "Bangladesh" : "Bangladesh — locked"}
+                            </SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="min-w-0 space-y-1.5">
+                        <Label htmlFor="language">Language</Label>
+                        <Select value={language} onValueChange={setLanguage} disabled={isDemo}>
+                          <SelectTrigger id="language" className="w-full">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="en-US">English (US)</SelectItem>
+                            <SelectItem value="bn-IN" disabled={!unlocked}>
+                              {unlocked ? "Bangla" : "Bangla — locked"}
+                            </SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    </div>
+                    <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+                      <div className="min-w-0 space-y-1.5">
+                        <Label htmlFor="timezone">Timezone</Label>
+                        <Combobox
+                          id="timezone"
+                          value={timezone}
+                          onChange={(v) => v && setTimezone(v)}
+                          options={zones}
+                          searchPlaceholder="Search time zones…"
+                          disabled={isDemo}
+                        />
+                      </div>
+                      <div className="min-w-0 space-y-1.5">
+                        <Label htmlFor="time_format">Clock</Label>
+                        <Select value={timeFormat} onValueChange={setTimeFormat} disabled={isDemo}>
+                          <SelectTrigger id="time_format" className="w-full">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="12h">12-hour</SelectItem>
+                            <SelectItem value="24h">24-hour</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      Market now: {marketLabel(market)}
+                      {unlocked ? "" : " · Bangla locked until English hello and booking pass"}
+                    </p>
+                  </CardContent>
+                </Card>
+              </TabsContent>
+
+              <TabsContent value="timing">
+                <Card>
+                  <CardHeader>
+                    <CardTitle>Call timing</CardTitle>
+                    <CardDescription>
+                      How long the assistant waits before it treats a pause as the end of a turn.
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    <div className="grid min-w-0 gap-4 sm:grid-cols-3">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="vad_silence_ms">Silence before a turn ends (ms)</Label>
+                        <Input
+                          id="vad_silence_ms"
+                          name="vad_silence_ms"
+                          type="number"
+                          min={300}
+                          max={2000}
+                          step={50}
+                          value={vadSilence}
+                          disabled={isDemo}
+                          onChange={(e) => setVadSilence(Number(e.target.value))}
+                        />
+                      </div>
+                      <div className="min-w-0 space-y-1.5">
+                        <Label htmlFor="vad_end_sensitivity">How quickly a turn ends</Label>
+                        <Select
+                          value={vadSensitivity}
+                          onValueChange={setVadSensitivity}
+                          disabled={isDemo}
+                        >
+                          <SelectTrigger id="vad_end_sensitivity" className="w-full">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="HIGH">Faster turns</SelectItem>
+                            <SelectItem value="LOW">Waits longer</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="vad_prefix_padding_ms">Audio kept before speech (ms)</Label>
+                        <Input
+                          id="vad_prefix_padding_ms"
+                          name="vad_prefix_padding_ms"
+                          type="number"
+                          min={100}
+                          max={800}
+                          step={50}
+                          value={vadPrefix}
+                          disabled={isDemo}
+                          onChange={(e) => setVadPrefix(Number(e.target.value))}
+                        />
+                      </div>
+                    </div>
+                  </CardContent>
+                </Card>
+              </TabsContent>
+
+              <TabsContent value="value">
+                <Card>
+                  <CardHeader>
+                    <CardTitle>Booking value</CardTitle>
+                    <CardDescription>
+                      Optional amount used to estimate return. The assistant does not read this.
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="slot_value_usd">Typical booking value (USD)</Label>
+                      <Input
+                        id="slot_value_usd"
+                        name="slot_value_usd"
+                        type="number"
+                        min={0}
+                        step={1}
+                        value={slotValue}
+                        disabled={isDemo}
+                        onChange={(e) => setSlotValue(e.target.value)}
+                        placeholder="—"
+                      />
+                      <p className="text-xs text-muted-foreground">
+                        Leave empty to clear.
+                      </p>
+                    </div>
+                  </CardContent>
+                </Card>
+              </TabsContent>
+
+              <TabsContent value="unlock">
+                <Card className="h-fit">
+                  <CardHeader>
+                    <CardTitle>Bangla unlock</CardTitle>
+                    <CardDescription>
+                      Bangla market and voices stay locked until an English hello and booking succeed.
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-3">
+                    <Badge variant={unlocked ? "ok" : "outline"}>
+                      {unlocked ? "Bangla unlocked" : "Bangla locked"}
+                    </Badge>
+                    <p className="text-sm text-muted-foreground">
+                      {voices.length} voices are available for this workspace.
+                    </p>
+                  </CardContent>
+                </Card>
+              </TabsContent>
+            </Tabs>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <Button type="submit" variant="accent" disabled={isDemo || save.isPending}>
+              {save.isPending ? "Saving…" : "Save for next call"}
+            </Button>
+            {message ? <span className="text-sm text-ok">{message}</span> : null}
+            {error ? <span className="text-sm text-destructive">{error}</span> : null}
+          </div>
+        </form>
       ) : null}
     </div>
   );

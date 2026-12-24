@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { api } from "@/lib/api";
 import { PageHeader } from "@/features/knowledge/PageHeader";
 import { ProfileSelect } from "@/features/knowledge/ProfileSelect";
@@ -82,92 +83,104 @@ export function SearchPage() {
   return (
     <div className="space-y-8">
       <PageHeader
-        title="Knowledge search"
-        subtitle="Semantic search over indexed company documents."
+        title="Search"
+        subtitle="Ask a question about the documents you uploaded for a company profile."
       />
 
-      <form
-        onSubmit={(e) => void runSearch(e)}
-        className="reveal reveal-delay-1 grid gap-4 border border-line bg-panel p-5 md:grid-cols-2"
-      >
-        <ProfileSelect value={profileId} onChange={setProfileId} />
-        <div className="space-y-1.5">
-          <Label htmlFor="top-k">Top K</Label>
-          <Input
-            id="top-k"
-            type="number"
-            min={1}
-            max={20}
-            value={topK}
-            onChange={(e) => setTopK(Number(e.target.value) || 5)}
-          />
-        </div>
-        <div className="space-y-1.5 md:col-span-2">
-          <Label htmlFor="question">Question</Label>
-          <Input
-            id="question"
-            value={question}
-            onChange={(e) => setQuestion(e.target.value)}
-            placeholder="What are our service areas?"
-            required
-          />
-        </div>
-        <div className="flex justify-end md:col-span-2">
-          <Button
-            type="submit"
-            variant="accent"
-            disabled={busy || !profileId || !question.trim()}
+      <Card className="reveal reveal-delay-1">
+        <CardContent>
+          <form
+            onSubmit={(e) => void runSearch(e)}
+            className="grid gap-4 md:grid-cols-2"
           >
-            {busy ? "Searching…" : "Search"}
-          </Button>
-        </div>
-        {error ? <p className="text-sm text-danger md:col-span-2">{error}</p> : null}
-      </form>
+            <ProfileSelect id="search-profile" value={profileId} onChange={setProfileId} />
+            <div className="space-y-1.5">
+              <Label htmlFor="top-k">How many matches</Label>
+              <Input
+                id="top-k"
+                type="number"
+                min={1}
+                max={20}
+                value={topK}
+                onChange={(e) => setTopK(Number(e.target.value) || 5)}
+              />
+            </div>
+            <div className="space-y-1.5 md:col-span-2">
+              <Label htmlFor="question">Question</Label>
+              <Input
+                id="question"
+                value={question}
+                onChange={(e) => setQuestion(e.target.value)}
+                placeholder="What are our service areas?"
+                required
+              />
+            </div>
+            <div className="flex justify-end md:col-span-2">
+              <Button
+                type="submit"
+                variant="accent"
+                disabled={busy || !profileId || !question.trim()}
+              >
+                {busy ? "Searching…" : "Search"}
+              </Button>
+            </div>
+            {error ? <p className="text-sm text-destructive md:col-span-2">{error}</p> : null}
+          </form>
+        </CardContent>
+      </Card>
 
       <div className="reveal reveal-delay-2 space-y-4">
         {snippets.length > 0 ? (
-          <div className="border border-line bg-panel p-5">
-            <h3 className="font-display text-lg font-semibold text-ink">Snippets</h3>
-            <ul className="mt-3 space-y-3">
-              {snippets.map((snippet, i) => (
-                <li key={i} className="border-l-2 border-accent/40 pl-3 text-sm text-ink/80 whitespace-pre-wrap">
-                  {snippet}
-                </li>
-              ))}
-            </ul>
-          </div>
+          <Card>
+            <CardHeader>
+              <CardTitle>Passages</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <ul className="space-y-3">
+                {snippets.map((snippet, i) => (
+                  <li key={i} className="border-l-2 border-primary/40 pl-3 text-sm whitespace-pre-wrap text-foreground/80">
+                    {snippet}
+                  </li>
+                ))}
+              </ul>
+            </CardContent>
+          </Card>
         ) : null}
 
         {hits.length > 0 ? (
-          <div className="border border-line bg-panel p-5">
-            <h3 className="font-display text-lg font-semibold text-ink">Hits</h3>
-            <ul className="mt-3 space-y-3">
-              {hits.map((hit, i) => (
-                <li key={hit.chunk_id || i} className="text-sm">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium text-ink">
-                      {hit.filename || hit.document_id || `Hit ${i + 1}`}
-                    </span>
-                    {typeof hit.score === "number" ? (
-                      <span className="font-mono text-xs text-ink/40">
-                        score {hit.score.toFixed(3)}
+          <Card>
+            <CardHeader>
+              <CardTitle>Matching files</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <ul className="space-y-3">
+                {hits.map((hit, i) => (
+                  <li key={hit.chunk_id || i} className="text-sm">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-foreground">
+                        {hit.filename || `Match ${i + 1}`}
                       </span>
+                      {typeof hit.score === "number" ? (
+                        <span className="font-mono text-xs text-muted-foreground">
+                          Match {hit.score.toFixed(3)}
+                        </span>
+                      ) : null}
+                    </div>
+                    {hit.text ? (
+                      <p className="mt-1 line-clamp-4 text-muted-foreground">{hit.text}</p>
                     ) : null}
-                  </div>
-                  {hit.text ? (
-                    <p className="mt-1 text-ink/70 line-clamp-4">{hit.text}</p>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-          </div>
+                  </li>
+                ))}
+              </ul>
+            </CardContent>
+          </Card>
         ) : null}
 
         {!busy && !error && !hasResults ? (
-          <p className="text-sm text-ink/50">
+          <p className="text-sm text-muted-foreground">
             {searched
-              ? "No company info found for this question."
-              : "Run a search to see results."}
+              ? "No company information found for this question. Try different words, or upload a document that covers it."
+              : "Ask a question to see matching passages from your documents."}
           </p>
         ) : null}
       </div>

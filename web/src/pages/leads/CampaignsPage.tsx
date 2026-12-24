@@ -1,9 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import { ListSkeleton } from "@/components/ui/skeleton";
 import {
@@ -57,9 +59,18 @@ function errText(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback;
 }
 
+function campaignStatusLabel(status: string): string {
+  const s = (status || "").toLowerCase();
+  if (s === "draft") return "Draft";
+  if (s === "active") return "Active";
+  return status || "—";
+}
+
 export function CampaignsPage() {
   const qc = useQueryClient();
   const [form, setForm] = useState(emptyForm);
+  const creating = useRef(false);
+  const discovering = useRef(false);
 
   const campaigns = useQuery({
     queryKey: ["campaigns"],
@@ -86,12 +97,18 @@ export function CampaignsPage() {
       setForm(emptyForm);
       void qc.invalidateQueries({ queryKey: ["campaigns"] });
     },
+    onSettled: () => {
+      creating.current = false;
+    },
   });
 
   const discover = useMutation({
     mutationFn: (campaignId: string) =>
       api.post<{ ok: boolean; job: Job }>(`/api/campaigns/${campaignId}/discover`, {}),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ["campaigns"] }),
+    onSettled: () => {
+      discovering.current = false;
+    },
   });
 
   const listError = campaigns.isError
@@ -107,7 +124,15 @@ export function CampaignsPage() {
 
   function onSubmit(event: React.FormEvent) {
     event.preventDefault();
+    if (creating.current || createCampaign.isPending) return;
+    creating.current = true;
     createCampaign.mutate();
+  }
+
+  function findLeads(campaignId: string) {
+    if (discovering.current || discover.isPending) return;
+    discovering.current = true;
+    discover.mutate(campaignId);
   }
 
   const rows = campaigns.data ?? [];
@@ -116,108 +141,125 @@ export function CampaignsPage() {
     <div className="space-y-8">
       <PageHeader
         title="Campaigns"
-        subtitle="Create a geo/industry search, then find leads."
+        subtitle="Search a place and industry, then find businesses to contact."
       />
 
-      <form
-        onSubmit={onSubmit}
-        className="reveal reveal-delay-1 grid gap-4 border border-line bg-panel p-5 md:grid-cols-2"
-      >
-        <div className="space-y-1.5">
-          <Label htmlFor="campaign-name">Name</Label>
-          <Input
-            id="campaign-name"
-            value={form.name}
-            onChange={(e) => setForm({ ...form, name: e.target.value })}
-            required
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="campaign-industry">Industry</Label>
-          <Input
-            id="campaign-industry"
-            value={form.industry}
-            onChange={(e) => setForm({ ...form, industry: e.target.value })}
-            required
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="campaign-country">Country</Label>
-          <CountrySelect
-            id="campaign-country"
-            value={form.country}
-            onChange={(country) =>
-              setForm({
-                ...form,
-                country,
-                ...(country !== form.country ? { states: [], cities: [] } : {}),
-              })
-            }
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="campaign-max">Max results</Label>
-          <Input
-            id="campaign-max"
-            type="number"
-            min={1}
-            max={200}
-            value={form.max_results}
-            onChange={(e) =>
-              setForm({ ...form, max_results: Number(e.target.value) || 20 })
-            }
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="campaign-states">States / regions</Label>
-          <StateMultiSelect
-            id="campaign-states"
-            country={form.country}
-            values={form.states}
-            onChange={(states) =>
-              setForm({ ...form, states, cities: pruneCities(form.cities, states) })
-            }
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="campaign-cities">Cities</Label>
-          <CityMultiSelect
-            id="campaign-cities"
-            country={form.country}
-            states={form.states}
-            values={form.cities}
-            onChange={(cities) => setForm({ ...form, cities })}
-          />
-        </div>
-        <div className="space-y-1.5 md:col-span-2">
-          <Label htmlFor="campaign-description">Description</Label>
-          <Input
-            id="campaign-description"
-            value={form.description}
-            onChange={(e) => setForm({ ...form, description: e.target.value })}
-          />
-        </div>
-        <div className="flex justify-end md:col-span-2">
-          <Button type="submit" variant="accent" disabled={createCampaign.isPending}>
-            {createCampaign.isPending ? "Creating…" : "Create campaign"}
-          </Button>
-        </div>
-        {formError ? <p className="text-sm text-danger md:col-span-2">{formError}</p> : null}
-      </form>
+      <Card className="reveal reveal-delay-1">
+        <CardHeader>
+          <CardTitle>New campaign</CardTitle>
+          <CardDescription>Name the search, pick where to look, then create it.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <form onSubmit={onSubmit} className="grid gap-4 md:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="campaign-name">Name</Label>
+              <Input
+                id="campaign-name"
+                value={form.name}
+                onChange={(e) => setForm({ ...form, name: e.target.value })}
+                required
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="campaign-industry">Industry</Label>
+              <Input
+                id="campaign-industry"
+                value={form.industry}
+                onChange={(e) => setForm({ ...form, industry: e.target.value })}
+                required
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="campaign-country">Country</Label>
+              <CountrySelect
+                id="campaign-country"
+                value={form.country}
+                onChange={(country) =>
+                  setForm({
+                    ...form,
+                    country,
+                    ...(country !== form.country ? { states: [], cities: [] } : {}),
+                  })
+                }
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="campaign-max">How many to find</Label>
+              <Input
+                id="campaign-max"
+                type="number"
+                min={1}
+                max={200}
+                value={form.max_results}
+                onChange={(e) =>
+                  setForm({ ...form, max_results: Number(e.target.value) || 20 })
+                }
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="campaign-states">States / regions</Label>
+              <StateMultiSelect
+                id="campaign-states"
+                country={form.country}
+                values={form.states}
+                onChange={(states) =>
+                  setForm({ ...form, states, cities: pruneCities(form.cities, states) })
+                }
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="campaign-cities">Cities</Label>
+              <CityMultiSelect
+                id="campaign-cities"
+                country={form.country}
+                states={form.states}
+                values={form.cities}
+                onChange={(cities) => setForm({ ...form, cities })}
+              />
+            </div>
+            <div className="space-y-1.5 md:col-span-2">
+              <Label htmlFor="campaign-description">Description</Label>
+              <Textarea
+                id="campaign-description"
+                value={form.description}
+                onChange={(e) => setForm({ ...form, description: e.target.value })}
+              />
+            </div>
+            <div className="flex justify-end md:col-span-2">
+              <Button type="submit" variant="accent" disabled={createCampaign.isPending}>
+                {createCampaign.isPending ? "Creating…" : "Create campaign"}
+              </Button>
+            </div>
+            {formError ? (
+              <p role="alert" className="text-sm text-destructive md:col-span-2">
+                {formError}
+              </p>
+            ) : null}
+          </form>
+        </CardContent>
+      </Card>
 
-      {listError ? <p className="text-sm text-danger">{listError}</p> : null}
-      {discoverError ? <p className="text-sm text-danger">{discoverError}</p> : null}
+      {listError ? (
+        <p role="alert" className="text-sm text-destructive">
+          {listError}
+        </p>
+      ) : null}
+      {discoverError ? (
+        <p role="alert" className="text-sm text-destructive">
+          {discoverError}
+        </p>
+      ) : null}
 
       {campaigns.isPending ? (
         <ListSkeleton rows={6} className="reveal reveal-delay-2" />
       ) : (
-        <div className="reveal reveal-delay-2 overflow-hidden border border-line bg-panel">
+        <Card className="reveal reveal-delay-2 overflow-hidden">
           <Table>
             <TableHeader>
               <TableRow>
                 <TableHead>Name</TableHead>
                 <TableHead>Industry</TableHead>
-                <TableHead>Geo</TableHead>
+                <TableHead>Where</TableHead>
                 <TableHead>Status</TableHead>
                 <TableHead>Actions</TableHead>
               </TableRow>
@@ -225,8 +267,8 @@ export function CampaignsPage() {
             <TableBody>
               {rows.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={5} className="py-8 text-center text-ink/50">
-                    No campaigns yet.
+                  <TableCell colSpan={5} className="py-8 text-center text-muted-foreground">
+                    No campaigns yet. Create one above, then find leads.
                   </TableCell>
                 </TableRow>
               ) : (
@@ -247,14 +289,14 @@ export function CampaignsPage() {
                         </Link>
                       </TableCell>
                       <TableCell>{campaign.industry}</TableCell>
-                      <TableCell className="text-ink/70">
+                      <TableCell className="text-muted-foreground">
                         {cities.join(", ") || states.join(", ") || "—"} ·{" "}
                         <span title={geo.country ? intlCountryName(geo.country) : undefined}>
-                          {geo.country || "—"}
+                          {geo.country ? intlCountryName(geo.country) : "—"}
                         </span>
                       </TableCell>
                       <TableCell>
-                        <Badge variant="outline">{campaign.status}</Badge>
+                        <Badge variant="outline">{campaignStatusLabel(campaign.status)}</Badge>
                       </TableCell>
                       <TableCell>
                         <Button
@@ -262,7 +304,7 @@ export function CampaignsPage() {
                           size="sm"
                           variant="outline"
                           disabled={isDiscovering}
-                          onClick={() => discover.mutate(campaign.id)}
+                          onClick={() => findLeads(campaign.id)}
                         >
                           {isDiscovering ? "Starting…" : "Find leads"}
                         </Button>
@@ -273,7 +315,7 @@ export function CampaignsPage() {
               )}
             </TableBody>
           </Table>
-        </div>
+        </Card>
       )}
     </div>
   );

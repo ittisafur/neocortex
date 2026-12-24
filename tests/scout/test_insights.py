@@ -334,6 +334,49 @@ async def test_digest_shape():
     assert "angles" in body
     assert "costs" in body
     assert isinstance(body["learnings"], list)
-    assert body["learnings"][0].startswith("Qualified leads:")
+    assert body["learnings"][0] == "3 qualified leads so far."
     assert "atlasFeedbackHint" in body
+    hint = str(body["atlasFeedbackHint"])
+    joined = " ".join(body["learnings"]) + " " + hint
+    assert "Atlas" not in joined
+    assert "ICP" not in joined
+    assert "ManyReach" not in joined
+    assert "handoff" not in joined.lower()
+    assert "dossier" not in joined.lower()
+    assert "Paste learnings" not in joined
     assert "workspaceId" not in body
+
+
+@pytest.mark.asyncio
+async def test_qualified_leads_follow_stage_not_contact_found():
+    from neocortex.scout.lifecycle import is_qualified_stage
+
+    assert is_qualified_stage("qualified")
+    assert is_qualified_stage("outreach_ready")
+    assert is_qualified_stage("won")
+    assert not is_qualified_stage("contact_found")
+    assert not is_qualified_stage("discovered")
+
+    conn = _seed_conn()
+    now = "2026-10-18T00:00:00+00:00"
+    conn.execute(
+        """
+        INSERT INTO businesses (
+          id, name, industry, state, city, gbp_claim_status,
+          lifecycle_status, created_at, updated_at
+        ) VALUES ('biz_cf', 'Contact Only', 'hvac', 'TX', 'Dallas', 'claimed',
+                  'contact_found', ?, ?)
+        """,
+        (now, now),
+    )
+    conn.commit()
+
+    env = _FakeEnv(conn)
+    costs = _body(
+        await handle(_FakeRequest(headers=_auth_headers(env)), env, "/api/insights/costs", "GET")
+    )
+    digest = _body(
+        await handle(_FakeRequest(headers=_auth_headers(env)), env, "/api/insights/digest", "GET")
+    )
+    assert costs["qualifiedLeads"] == 3
+    assert digest["learnings"][0] == "3 qualified leads so far."

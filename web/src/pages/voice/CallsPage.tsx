@@ -3,7 +3,9 @@ import { useMemo, useState } from "react";
 import { PageHeader } from "@/features/voice/PageHeader";
 import { errMessage } from "@/features/voice/err";
 import { Badge } from "@/components/ui/badge";
+import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   Table,
   TableBody,
@@ -26,9 +28,19 @@ function outcomeVariant(outcome: string): "ok" | "danger" | "warn" | "outline" |
 }
 
 function outcomeLabel(outcome: string, reason: string): string {
-  if (outcome) return outcome;
-  if (reason === "dialing") return "in_progress";
-  return "in_progress";
+  const value = outcome || (reason === "dialing" ? "in_progress" : "in_progress");
+  if (value === "booked") return "Booked";
+  if (value === "no_answer") return "No answer";
+  if (value === "failed") return "Failed";
+  if (value === "abandoned") return "Abandoned";
+  if (value === "disconnected") return "Disconnected";
+  if (value === "not_interested") return "Not interested";
+  if (value === "wrong_number") return "Wrong number";
+  if (value === "voicemail") return "Voicemail";
+  if (value === "callback_requested") return "Callback requested";
+  if (value === "operator_dropped") return "Cancelled";
+  if (value === "in_progress") return "In progress";
+  return value.replaceAll("_", " ");
 }
 
 function formatDuration(seconds: number): string {
@@ -62,64 +74,74 @@ export function CallsPage() {
       <PageHeader
         eyebrow="Voice"
         title="Call log"
-        description="GET /api/calls — recent outbound outcomes and transcripts."
+        description="Recent outbound calls, how they ended, and who you reached."
       />
 
-      <div className="max-w-sm">
+      <div className="max-w-sm space-y-1.5">
+        <Label htmlFor="call-filter">Filter calls</Label>
         <Input
+          id="call-filter"
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
-          placeholder="Filter outcome, phone, name…"
+          placeholder="Outcome, phone, name…"
         />
       </div>
 
-      {calls.isError ? <p className="text-sm text-danger">{errMessage(calls.error)}</p> : null}
+      {calls.isError ? (
+        <p role="alert" className="text-sm text-destructive">
+          {errMessage(calls.error)}
+        </p>
+      ) : null}
 
       {calls.isPending ? (
         <ListSkeleton rows={8} />
       ) : (
-      <div className="border border-line bg-panel/95">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>When</TableHead>
-              <TableHead>Phone</TableHead>
-              <TableHead>Lead</TableHead>
-              <TableHead>Outcome</TableHead>
-              <TableHead>Duration</TableHead>
-              <TableHead>Room</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {rows.map((call) => (
-              <TableRow key={call.id}>
-                <TableCell className="font-mono text-xs whitespace-nowrap">
-                  {call.timestamp ? new Date(call.timestamp).toLocaleString() : "—"}
-                </TableCell>
-                <TableCell className="font-mono text-xs">{call.phone_number}</TableCell>
-                <TableCell>{call.lead_name || "—"}</TableCell>
-                <TableCell>
-                  <div className="space-y-1">
-                    <Badge variant={outcomeVariant(call.outcome || "")}>
-                      {outcomeLabel(call.outcome || "", call.reason || "")}
-                    </Badge>
-                    {call.reason && call.reason !== "dialing" ? (
-                      <p className="text-xs text-ink/45 line-clamp-2">{call.reason}</p>
-                    ) : null}
-                  </div>
-                </TableCell>
-                <TableCell className="font-mono text-xs">
-                  {formatDuration(call.duration_seconds || 0)}
-                </TableCell>
-                <TableCell className="font-mono text-xs text-ink/50">{call.room || "—"}</TableCell>
+        <Card>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>When</TableHead>
+                <TableHead>Phone</TableHead>
+                <TableHead>Lead</TableHead>
+                <TableHead>Outcome</TableHead>
+                <TableHead>Duration</TableHead>
+                <TableHead>Call</TableHead>
               </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-        {!rows.length ? (
-          <p className="p-4 text-sm text-ink/50">No calls yet.</p>
-        ) : null}
-      </div>
+            </TableHeader>
+            <TableBody>
+              {rows.map((call) => (
+                <TableRow key={call.id}>
+                  <TableCell className="font-mono text-xs whitespace-nowrap">
+                    {call.timestamp ? new Date(call.timestamp).toLocaleString() : "—"}
+                  </TableCell>
+                  <TableCell className="font-mono text-xs">{call.phone_number}</TableCell>
+                  <TableCell>{call.lead_name || "—"}</TableCell>
+                  <TableCell>
+                    <div className="space-y-1">
+                      <Badge variant={outcomeVariant(call.outcome || "")}>
+                        {outcomeLabel(call.outcome || "", call.reason || "")}
+                      </Badge>
+                      {call.reason && call.reason !== "dialing" ? (
+                        <p className="text-xs text-muted-foreground line-clamp-2">{call.reason}</p>
+                      ) : null}
+                    </div>
+                  </TableCell>
+                  <TableCell className="font-mono text-xs">
+                    {formatDuration(call.duration_seconds || 0)}
+                  </TableCell>
+                  <TableCell className="font-mono text-xs text-muted-foreground">
+                    {call.room || "—"}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+          {!rows.length ? (
+            <p className="p-4 text-sm text-muted-foreground">
+              {filter.trim() ? "No calls match that filter." : "No calls yet. Place a call from Dial."}
+            </p>
+          ) : null}
+        </Card>
       )}
     </div>
   );

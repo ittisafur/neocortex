@@ -1,4 +1,4 @@
-import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+import { BrowserRouter, Navigate, Route, Routes, useParams } from "react-router-dom";
 import { RequireAuth } from "@/components/layout/RequireAuth";
 import { HomePage } from "@/pages/HomePage";
 import { DigestPage } from "@/pages/insights/DigestPage";
@@ -20,6 +20,12 @@ import { CallsPage } from "@/pages/voice/CallsPage";
 import { DialPage } from "@/pages/voice/DialPage";
 import { QueuePage } from "@/pages/voice/QueuePage";
 
+/** Remount the lead page when the id changes so job, error, and call state cannot leak. */
+function LeadDetailRoute() {
+  const { id } = useParams();
+  return <BusinessDetailPage key={id} />;
+}
+
 export function App() {
   return (
     <BrowserRouter>
@@ -36,7 +42,7 @@ export function App() {
           <Route path="leads/campaigns" element={<CampaignsPage />} />
           <Route path="leads/campaigns/:id" element={<CampaignDetailPage />} />
           <Route path="leads/businesses" element={<BusinessesPage />} />
-          <Route path="leads/businesses/:id" element={<BusinessDetailPage />} />
+          <Route path="leads/businesses/:id" element={<LeadDetailRoute />} />
 
           <Route path="voice/dial" element={<DialPage />} />
           <Route path="voice/queue" element={<QueuePage />} />

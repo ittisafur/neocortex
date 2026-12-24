@@ -30,19 +30,11 @@ from neocortex.db.models import (
     ProviderUsage,
 )
 from neocortex.db.session import Database
+from neocortex.scout.lifecycle import QUALIFIED_STAGES
 
 # Lifecycle buckets used by segment / cost aggregations (lowercase DB values).
 _ENGAGED = ("replied", "meeting_booked", "won")
 _BOOKED = ("meeting_booked", "won")
-_QUALIFIED_PLUS = (
-    "qualified",
-    "contact_found",
-    "outreach_ready",
-    "contacted",
-    "replied",
-    "meeting_booked",
-    "won",
-)
 
 
 def _owned_by(owner_user_id: str):
@@ -62,6 +54,32 @@ def _blank_as_unknown(column: Any):
 
 def _mapping_rows(rows: Any) -> list[dict[str, Any]]:
     return [dict(row._mapping) for row in rows]
+
+
+def _owner_angle(raw: Any) -> str:
+    key = str(raw or "").strip()
+    known = {
+        "gbp_gap": "Weak Google listing",
+        "speed_to_lead": "Slow follow-up",
+        "unknown": "Unknown",
+    }
+    if key in known:
+        return known[key]
+    text = key.replace("_", " ").strip()
+    return text[:1].upper() + text[1:] if text else "Unknown"
+
+
+def _learning_angle(row: dict[str, Any]) -> str:
+    label = _owner_angle(row.get("angle"))
+    leads = int(row.get("dossiers") or 0)
+    bits = ["1 lead" if leads == 1 else f"{leads} leads"]
+    engaged = int(row.get("engaged") or 0)
+    booked = int(row.get("booked") or 0)
+    if engaged:
+        bits.append("1 engaged" if engaged == 1 else f"{engaged} engaged")
+    if booked:
+        bits.append("1 booked" if booked == 1 else f"{booked} booked")
+    return f"{label}: {', '.join(bits)}"
 
 
 class InsightsService:
@@ -215,7 +233,7 @@ class InsightsService:
         qualified_stmt = (
             select(func.count().label("count"))
             .select_from(Business)
-            .where(Business.lifecycle_status.in_(_QUALIFIED_PLUS))
+            .where(Business.lifecycle_status.in_(QUALIFIED_STAGES))
         )
         if owner is not None:
             qualified_stmt = qualified_stmt.where(owner)
@@ -247,20 +265,28 @@ class InsightsService:
         costs = await self.costs(owner_user_id=owner_user_id)
 
         top_angles = [
-            f"{a.get('angle')}: {a.get('booked') or 0} booked / {a.get('engaged') or 0} engaged"
-            for a in (angles.get("angles") or [])[:5]
+            _learning_angle(a) for a in (angles.get("angles") or [])[:5]
         ]
 
+        qualified = int(costs["qualifiedLeads"] or 0)
         learnings = [
-            f"Qualified leads: {costs['qualifiedLeads']}",
-            f"Booked/won handoffs: {costs['bookedCalls']}",
-            f"ManyReach pushes: {costs['manyReachPushes']}",
+            "1 qualified lead so far."
+            if qualified == 1
+            else f"{qualified} qualified leads so far."
         ]
+        booked = int(costs["bookedCalls"] or 0)
+        if booked:
+            learnings.append("1 booked call." if booked == 1 else f"{booked} booked calls.")
+        pushes = int(costs["manyReachPushes"] or 0)
+        if pushes:
+            learnings.append(
+                "1 outreach send." if pushes == 1 else f"{pushes} outreach sends."
+            )
         if top_angles:
-            learnings.append(f"Top angles — {'; '.join(top_angles)}")
+            learnings.append("Openings that came up most: " + "; ".join(top_angles))
         else:
             learnings.append(
-                "No angle attribution yet — generate dossiers and run outreach."
+                "No opening lines yet. Read websites and write outreach notes to see what is working."
             )
 
         return {
@@ -271,7 +297,7 @@ class InsightsService:
             "costs": costs,
             "learnings": learnings,
             "atlasFeedbackHint": (
-                "Paste learnings into Atlas ICP generate prompt to sharpen the next ICP version."
+                "Use these notes the next time you describe who you sell to, so later searches get sharper."
             ),
         }
 

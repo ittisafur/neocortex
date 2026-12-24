@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ApiError } from "@/lib/api";
@@ -63,10 +63,12 @@ export function LoginPage() {
     <div className="grid min-h-svh place-items-center px-4 py-10">
       <Card className="w-full max-w-md reveal">
         <CardHeader>
-          <p className="text-[0.65rem] font-semibold uppercase tracking-[0.14em] text-accent">
+          <p className="text-[0.65rem] font-semibold uppercase tracking-[0.14em] text-primary">
             GTM for freelancers
           </p>
-          <CardTitle className="text-2xl">Neocortex</CardTitle>
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-foreground">
+            Sign in
+          </h1>
           <CardDescription>Sign in to your Neocortex dashboard.</CardDescription>
         </CardHeader>
         <CardContent>
@@ -94,7 +96,7 @@ export function LoginPage() {
               />
             </div>
             {errorMessage ? (
-              <p className="text-sm text-danger" role="alert">
+              <p className="text-sm text-destructive" role="alert">
                 {errorMessage}
               </p>
             ) : null}

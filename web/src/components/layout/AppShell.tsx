@@ -1,6 +1,7 @@
 import { Outlet, useNavigate } from "react-router-dom";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AppSidebar } from "@/components/layout/AppSidebar";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { logout } from "@/lib/auth";
 import type { User } from "@/lib/types";
 
@@ -54,23 +55,25 @@ export function AppShell({ user }: AppShellProps) {
   });
 
   return (
-    <div className="flex min-h-svh flex-col md:flex-row">
-      <AppSidebar
-        user={user}
-        onLogout={() => logoutMutation.mutate()}
-        loggingOut={logoutMutation.isPending}
-      />
-      <main className="min-w-0 flex-1 overflow-auto">
-        {user.role === "demo" ? (
-          <div className="border-b border-warn/30 bg-warn/10 px-4 py-2.5 text-sm text-ink md:px-6">
-            Demo account — up to 5 new campaigns per day. Access ends{" "}
-            {formatDemoEnds(user)}.
+    <TooltipProvider>
+      <div className="flex min-h-svh flex-col md:flex-row">
+        <AppSidebar
+          user={user}
+          onLogout={() => logoutMutation.mutate()}
+          loggingOut={logoutMutation.isPending}
+        />
+        <main className="min-w-0 flex-1 overflow-auto">
+          {user.role === "demo" ? (
+            <div className="border-b border-warn/30 bg-warn/10 px-4 py-2.5 text-sm text-foreground md:px-6">
+              Demo account — up to 5 new campaigns per day. Access ends{" "}
+              {formatDemoEnds(user)}.
+            </div>
+          ) : null}
+          <div className="mx-auto max-w-6xl px-4 py-6 md:px-6 md:py-8">
+            <Outlet context={{ user } satisfies AuthOutletContext} />
           </div>
-        ) : null}
-        <div className="mx-auto max-w-6xl px-4 py-6 md:px-6 md:py-8">
-          <Outlet context={{ user } satisfies AuthOutletContext} />
-        </div>
-      </main>
-    </div>
+        </main>
+      </div>
+    </TooltipProvider>
   );
 }

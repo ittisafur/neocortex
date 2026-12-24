@@ -21,6 +21,8 @@ export type NavItem = {
   title: string;
   href: string;
   icon: LucideIcon;
+  /** Detail pages under this path keep the list item highlighted. */
+  match?: "exact" | "prefix";
 };
 
 export type NavGroup = {
@@ -35,14 +37,14 @@ export const navGroups: NavGroup[] = [
       { title: "Profiles", href: "/knowledge/profiles", icon: BookOpen },
       { title: "Documents", href: "/knowledge/documents", icon: FileText },
       { title: "Search", href: "/knowledge/search", icon: FileSearch },
-      { title: "ICPs", href: "/knowledge/icps", icon: Target },
+      { title: "Target customers", href: "/knowledge/icps", icon: Target },
     ],
   },
   {
     title: "Leads",
     items: [
-      { title: "Campaigns", href: "/leads/campaigns", icon: Filter },
-      { title: "Businesses", href: "/leads/businesses", icon: Building2 },
+      { title: "Campaigns", href: "/leads/campaigns", icon: Filter, match: "prefix" },
+      { title: "Businesses", href: "/leads/businesses", icon: Building2, match: "prefix" },
     ],
   },
   {
@@ -65,7 +67,7 @@ export const navGroups: NavGroup[] = [
   {
     title: "Settings",
     items: [
-      { title: "Settings", href: "/settings", icon: Settings },
+      { title: "Call settings", href: "/settings", icon: Settings },
       { title: "Users", href: "/settings/users", icon: Users },
     ],
   },
@@ -74,13 +76,13 @@ export const navGroups: NavGroup[] = [
 export const homeSections = [
   {
     title: "Knowledge",
-    description: "Company profiles, documents, search, and ICPs.",
+    description: "Company profiles, documents, search, and who you sell to.",
     href: "/knowledge/profiles",
     icon: BookOpen,
   },
   {
     title: "Leads",
-    description: "Campaigns and businesses from Scout discovery.",
+    description: "Campaigns and the businesses you can contact.",
     href: "/leads/campaigns",
     icon: Filter,
   },
@@ -98,7 +100,7 @@ export const homeSections = [
   },
   {
     title: "Settings",
-    description: "Workspace and runtime preferences.",
+    description: "How calls sound, and who can use this workspace.",
     href: "/settings",
     icon: Settings,
   },

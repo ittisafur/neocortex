@@ -20,15 +20,17 @@ export function PageHeader({
         {backTo ? (
           <Link
             to={backTo}
-            className="text-xs font-medium uppercase tracking-[0.1em] text-ink/45 transition hover:text-accent"
+            className="text-xs font-medium uppercase tracking-[0.1em] text-muted-foreground transition hover:text-accent"
           >
             ← {backLabel ?? "Back"}
           </Link>
         ) : null}
-        <h2 className={`font-display text-3xl font-bold tracking-tight ${backTo ? "mt-2" : ""}`}>
+        <h1
+          className={`font-display text-3xl font-bold tracking-tight ${backTo ? "mt-2" : ""}`}
+        >
           {title}
-        </h2>
-        {subtitle ? <div className="mt-1 text-sm text-ink/55">{subtitle}</div> : null}
+        </h1>
+        {subtitle ? <div className="mt-1 text-sm text-muted-foreground">{subtitle}</div> : null}
       </div>
       {actions ? <div className="flex flex-wrap gap-2">{actions}</div> : null}
     </div>

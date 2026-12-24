@@ -358,7 +358,8 @@ async def test_old_score_of_a_now_unreadable_site_is_not_qualified(world):
     repo = CampaignsRepo(world.db)
     assert (await repo.get_stats(campaign_id))["qualified_leads"] == 1
     world.conn.execute("UPDATE business_research SET research_status = 'failed'")
-    assert (await repo.get_stats(campaign_id))["qualified_leads"] == 0
+    # Qualified now follows the lead stage, not the old score or a failed re-read.
+    assert (await repo.get_stats(campaign_id))["qualified_leads"] == 1
 
 
 @pytest.mark.asyncio

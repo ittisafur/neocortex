@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { PageHeader } from "@/features/voice/PageHeader";
 import { errMessage } from "@/features/voice/err";
 import { Badge } from "@/components/ui/badge";
+import { Card } from "@/components/ui/card";
 import {
   Table,
   TableBody,
@@ -16,6 +17,14 @@ import type { Appointment } from "@/lib/types";
 
 type AppointmentWithCall = Appointment & { call_id?: string | null };
 
+function bookingStatusLabel(status: string): string {
+  const s = (status || "").toLowerCase();
+  if (s === "booked") return "Booked";
+  if (s === "cancelled") return "Cancelled";
+  if (s === "completed") return "Completed";
+  return status || "—";
+}
+
 export function BookingsPage() {
   const bookings = useQuery({
     queryKey: ["appointments"],
@@ -27,58 +36,62 @@ export function BookingsPage() {
       <PageHeader
         eyebrow="Voice"
         title="Bookings"
-        description="GET /api/appointments — saved slots only. A later dropped call on the same number is not a booking."
+        description="Saved appointments from calls. A later dropped call on the same number is not a booking."
       />
 
       {bookings.isError ? (
-        <p className="text-sm text-danger">{errMessage(bookings.error)}</p>
+        <p role="alert" className="text-sm text-destructive">
+          {errMessage(bookings.error)}
+        </p>
       ) : null}
 
       {bookings.isPending ? (
         <ListSkeleton rows={8} />
       ) : (
-      <div className="border border-line bg-panel/95">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Name</TableHead>
-              <TableHead>Phone</TableHead>
-              <TableHead>Date</TableHead>
-              <TableHead>Time</TableHead>
-              <TableHead>Service</TableHead>
-              <TableHead>Status</TableHead>
-              <TableHead>Call</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {(bookings.data || []).map((row) => (
-              <TableRow key={row.id}>
-                <TableCell className="font-medium">{row.name}</TableCell>
-                <TableCell className="font-mono text-xs">{row.phone}</TableCell>
-                <TableCell className="font-mono text-xs">{row.date}</TableCell>
-                <TableCell className="font-mono text-xs">
-                  {row.time}
-                  {row.timezone ? (
-                    <span className="ml-1 text-ink/40">{row.timezone}</span>
-                  ) : null}
-                </TableCell>
-                <TableCell>{row.service || "—"}</TableCell>
-                <TableCell>
-                  <Badge variant={row.status === "booked" ? "ok" : "outline"}>
-                    {row.status || "—"}
-                  </Badge>
-                </TableCell>
-                <TableCell className="font-mono text-xs text-ink/45">
-                  {row.call_id ? row.call_id.slice(0, 8) : "—"}
-                </TableCell>
+        <Card>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Name</TableHead>
+                <TableHead>Phone</TableHead>
+                <TableHead>Date</TableHead>
+                <TableHead>Time</TableHead>
+                <TableHead>Service</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>From a call</TableHead>
               </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-        {!(bookings.data || []).length ? (
-          <p className="p-4 text-sm text-ink/50">No bookings yet.</p>
-        ) : null}
-      </div>
+            </TableHeader>
+            <TableBody>
+              {(bookings.data || []).map((row) => (
+                <TableRow key={row.id}>
+                  <TableCell className="font-medium">{row.name}</TableCell>
+                  <TableCell className="font-mono text-xs">{row.phone}</TableCell>
+                  <TableCell className="font-mono text-xs">{row.date}</TableCell>
+                  <TableCell className="font-mono text-xs">
+                    {row.time}
+                    {row.timezone ? (
+                      <span className="ml-1 text-muted-foreground">{row.timezone}</span>
+                    ) : null}
+                  </TableCell>
+                  <TableCell>{row.service || "—"}</TableCell>
+                  <TableCell>
+                    <Badge variant={row.status === "booked" ? "ok" : "outline"}>
+                      {bookingStatusLabel(row.status || "")}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="text-sm text-muted-foreground">
+                    {row.call_id ? "Yes" : "—"}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+          {!(bookings.data || []).length ? (
+            <p className="p-4 text-sm text-muted-foreground">
+              No bookings yet. When a call books a time, it shows up here.
+            </p>
+          ) : null}
+        </Card>
       )}
     </div>
   );

@@ -8,6 +8,12 @@ import { useIsDemo } from "@/lib/useCurrentUser";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ListSkeleton } from "@/components/ui/skeleton";
@@ -21,6 +27,28 @@ function statusVariant(status: string): "accent" | "ok" | "warn" | "danger" | "o
   if (status === "failed") return "danger";
   if (status === "cancelled") return "outline";
   return "outline";
+}
+
+function statusLabel(status: string): string {
+  if (status === "queued") return "Waiting";
+  if (status === "dialing") return "Calling";
+  if (status === "completed") return "Finished";
+  if (status === "booked") return "Booked";
+  if (status === "failed") return "Failed";
+  if (status === "cancelled") return "Cancelled";
+  return status || "—";
+}
+
+function outcomeLabel(outcome: string): string {
+  if (outcome === "booked") return "Booked";
+  if (outcome === "no_answer") return "No answer";
+  if (outcome === "failed") return "Failed";
+  if (outcome === "voicemail") return "Voicemail";
+  if (outcome === "callback_requested") return "Callback requested";
+  if (outcome === "operator_dropped") return "Cancelled";
+  if (outcome === "not_interested") return "Not interested";
+  if (outcome === "wrong_number") return "Wrong number";
+  return outcome.replaceAll("_", " ");
 }
 
 type EditDraft = {
@@ -100,14 +128,14 @@ function TaskCard({
     <>
       <Card
         key={task.id}
-        className={`reveal ${muted ? "opacity-60 border-ink/10" : ""}`}
+        className={`reveal ${muted ? "opacity-60 border-border" : ""}`}
       >
         <CardHeader className="pb-2">
           <div className="flex items-start justify-between gap-2">
             <CardTitle className="text-base">
               {task.lead_name || task.company_name || "Lead"}
             </CardTitle>
-            <Badge variant={statusVariant(task.status)}>{task.status}</Badge>
+            <Badge variant={statusVariant(task.status)}>{statusLabel(task.status)}</Badge>
           </div>
           {!editing ? (
             <CardDescription className="font-mono">{task.phone}</CardDescription>
@@ -164,7 +192,7 @@ function TaskCard({
                   onChange={(ev) => setDraft((d) => ({ ...d, call_opener: ev.target.value }))}
                 />
               </div>
-              {saveError ? <p className="text-xs text-danger">{saveError}</p> : null}
+              {saveError ? <p className="text-xs text-destructive">{saveError}</p> : null}
               <div className="flex flex-wrap gap-2">
                 <Button type="submit" size="sm" variant="accent" disabled={patch.isPending}>
                   Save
@@ -184,17 +212,17 @@ function TaskCard({
             <>
               {task.company_name ? <p>{task.company_name}</p> : null}
               {task.messaging_angle ? (
-                <p className="text-ink/55">Angle: {task.messaging_angle}</p>
+                <p className="text-muted-foreground">Angle: {task.messaging_angle}</p>
               ) : null}
               {task.call_opener ? (
-                <p className="font-mono text-xs text-ink/60 line-clamp-3">{task.call_opener}</p>
+                <p className="font-mono text-xs text-muted-foreground line-clamp-3">{task.call_opener}</p>
               ) : null}
               {task.room ? (
-                <p className="font-mono text-xs text-ink/40">room {task.room}</p>
+                <p className="font-mono text-xs text-muted-foreground">{task.room}</p>
               ) : null}
-              {task.outcome ? <p>Outcome: {task.outcome}</p> : null}
-              {task.error ? <p className="text-danger">{task.error}</p> : null}
-              {editable && isDemo ? <DemoUnavailable className="pt-1 text-xs text-ink/55" /> : null}
+              {task.outcome ? <p>Outcome: {outcomeLabel(task.outcome)}</p> : null}
+              {task.error ? <p className="text-destructive">{task.error}</p> : null}
+              {editable && isDemo ? <DemoUnavailable className="pt-1 text-xs text-muted-foreground" /> : null}
               {editable && !isDemo ? (
                 <div className="flex flex-wrap gap-2 pt-1">
                   <Button
@@ -206,21 +234,26 @@ function TaskCard({
                   >
                     Dial now
                   </Button>
-                  <Button type="button" size="sm" variant="outline" onClick={startEdit}>
-                    Edit
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => setCancelOpen(true)}
-                  >
-                    Cancel task
-                  </Button>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button type="button" size="sm" variant="outline">
+                        More actions
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem onSelect={startEdit}>Edit</DropdownMenuItem>
+                      <DropdownMenuItem
+                        variant="destructive"
+                        onSelect={() => setCancelOpen(true)}
+                      >
+                        Cancel task
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
                 </div>
               ) : null}
               {dialError && dialTaskId === task.id ? (
-                <p className="text-xs text-danger">{errMessage(dialError)}</p>
+                <p className="text-xs text-destructive">{errMessage(dialError)}</p>
               ) : null}
             </>
           )}
@@ -266,37 +299,39 @@ export function QueuePage() {
       <PageHeader
         eyebrow="Voice"
         title="Call queue"
-        description="Scout handoffs and queued outbound tasks. Dial uses session auth (POST /api/call-tasks/:id/dial)."
+        description="People waiting for a call. Dial one now, edit the details, or take them off the list."
       />
 
       {tasks.isError ? (
-        <p className="text-sm text-danger">{errMessage(tasks.error)}</p>
+        <p role="alert" className="text-sm text-destructive">
+          {errMessage(tasks.error)}
+        </p>
       ) : null}
 
       {tasks.isPending ? (
         <ListSkeleton rows={6} />
       ) : (
-      <>
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-        {(tasks.data || []).map((task) => (
-          <TaskCard
-            key={task.id}
-            task={task}
-            onDial={(id) => dial.mutate(id)}
-            dialPending={dial.isPending}
-            dialError={dial.isError ? dial.error : null}
-            dialTaskId={dial.variables}
-            isDemo={isDemo}
-          />
-        ))}
-      </div>
+        <>
+          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+            {(tasks.data || []).map((task) => (
+              <TaskCard
+                key={task.id}
+                task={task}
+                onDial={(id) => dial.mutate(id)}
+                dialPending={dial.isPending}
+                dialError={dial.isError ? dial.error : null}
+                dialTaskId={dial.variables}
+                isDemo={isDemo}
+              />
+            ))}
+          </div>
 
-      {!(tasks.data || []).length ? (
-        <p className="text-sm text-ink/50">
-          No call tasks yet. Scout voice handoffs land here via machine Bearer POST /api/call-tasks.
-        </p>
-      ) : null}
-      </>
+          {!(tasks.data || []).length ? (
+            <p className="text-sm text-muted-foreground">
+              No calls waiting yet. When a lead is handed off for a call, it shows up here.
+            </p>
+          ) : null}
+        </>
       )}
     </div>
   );

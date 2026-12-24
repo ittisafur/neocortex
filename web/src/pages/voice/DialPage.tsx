@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { DemoUnavailable } from "@/components/DemoUnavailable";
@@ -11,6 +11,13 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { ListSkeleton, Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import type { Profile } from "@/lib/types";
@@ -59,8 +66,18 @@ type CallProgress = {
   } | null;
 };
 
-const selectClass =
-  "flex h-10 w-full border border-line bg-panel px-3 py-2 text-sm text-ink outline-none transition focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20";
+const NONE = "__none__";
+
+function phaseLabel(phase: string): string {
+  const p = (phase || "").toLowerCase();
+  if (p === "dialing") return "Dialing";
+  if (p === "ringing") return "Ringing";
+  if (p === "connected" || p === "in_progress") return "In progress";
+  if (p === "retrying") return "Retrying";
+  return phase || "Dialing";
+}
+
+const SAME_NUMBER_PAUSE_MS = 10_000;
 
 export function DialPage() {
   const qc = useQueryClient();
@@ -68,6 +85,10 @@ export function DialPage() {
   const [formError, setFormError] = useState("");
   const [focusRoom, setFocusRoom] = useState<string | null>(null);
   const [pendingDropRoom, setPendingDropRoom] = useState<string | null>(null);
+  const [profileId, setProfileId] = useState("");
+  const dialing = useRef(false);
+  /** A quick second click must not ring the same person twice. */
+  const lastCall = useRef({ phone: "", at: 0 });
 
   const profiles = useQuery({
     queryKey: ["profiles"],
@@ -105,7 +126,13 @@ export function DialPage() {
       toast.success("Dialing …");
       void qc.invalidateQueries({ queryKey: ["calls"] });
     },
-    onError: (err) => setFormError(errMessage(err)),
+    onError: (err) => {
+      lastCall.current = { phone: "", at: 0 };
+      setFormError(errMessage(err));
+    },
+    onSettled: () => {
+      dialing.current = false;
+    },
   });
 
   const drop = useMutation({
@@ -133,20 +160,27 @@ export function DialPage() {
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (isDemo) return;
+    if (isDemo || dialing.current || dial.isPending) return;
+    dialing.current = true;
     setFormError("");
     const form = event.currentTarget;
     const phone = (form.elements.namedItem("phone") as HTMLInputElement).value.trim();
-    const company_profile_id = (form.elements.namedItem("company_profile_id") as HTMLSelectElement)
-      .value;
+    const company_profile_id = profileId;
     if (!phone) {
+      dialing.current = false;
       setFormError("Phone is required");
       return;
     }
     if (!company_profile_id) {
+      dialing.current = false;
       setFormError("Select a company profile");
       return;
     }
+    if (phone === lastCall.current.phone && Date.now() - lastCall.current.at < SAME_NUMBER_PAUSE_MS) {
+      dialing.current = false;
+      return;
+    }
+    lastCall.current = { phone, at: Date.now() };
     dial.mutate({
       phone,
       company_profile_id,
@@ -158,20 +192,21 @@ export function DialPage() {
   }
 
   const st = progress.data;
+  const profileOptions = profiles.data || [];
 
   return (
     <div className="space-y-6">
       <PageHeader
         eyebrow="Voice"
         title="Dial"
-        description="Place outbound calls. Live rooms poll every 2s — cancel any active dial from the list."
+        description="Place a call, watch it live, and cancel any call that is still running."
       />
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Card className="reveal">
           <CardHeader>
             <CardTitle>Place a call</CardTitle>
-            <CardDescription>POST /api/call · requires phone + company_profile_id</CardDescription>
+            <CardDescription>Phone and company profile are required.</CardDescription>
           </CardHeader>
           <CardContent>
             <form className="space-y-4" onSubmit={onSubmit}>
@@ -192,29 +227,34 @@ export function DialPage() {
                 {profiles.isPending ? (
                   <Skeleton className="h-10 w-full" aria-hidden />
                 ) : (
-                  <select
-                    id="company_profile_id"
-                    name="company_profile_id"
-                    className={selectClass}
-                    defaultValue=""
-                    required
-                    disabled={isDemo}
-                  >
-                    <option value="" disabled>
-                      Select profile
-                    </option>
-                    {(profiles.data || []).map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
+                  <>
+                    <Select
+                      value={profileId || NONE}
+                      onValueChange={(value) => setProfileId(value === NONE ? "" : value)}
+                      disabled={isDemo}
+                    >
+                      <SelectTrigger id="company_profile_id" className="h-10 w-full">
+                        <SelectValue placeholder="Select profile" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value={NONE} disabled>
+                          Select profile
+                        </SelectItem>
+                        {profileOptions.map((p) => (
+                          <SelectItem key={p.id} value={p.id}>
+                            {p.name}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <input type="hidden" name="company_profile_id" value={profileId} />
+                  </>
                 )}
                 {profiles.isError ? (
-                  <p className="text-sm text-danger">{errMessage(profiles.error)}</p>
+                  <p className="text-sm text-destructive">{errMessage(profiles.error)}</p>
                 ) : null}
-                {!profiles.isPending && !(profiles.data || []).length ? (
-                  <p className="text-sm text-ink/50">Create a knowledge profile first.</p>
+                {!profiles.isPending && !profileOptions.length ? (
+                  <p className="text-sm text-muted-foreground">Create a knowledge profile first.</p>
                 ) : null}
               </div>
               <div className="grid gap-4 sm:grid-cols-2">
@@ -235,7 +275,11 @@ export function DialPage() {
                 <Label htmlFor="call_opener">Call opener</Label>
                 <Input id="call_opener" name="call_opener" placeholder="optional" disabled={isDemo} />
               </div>
-              {formError ? <p className="text-sm text-danger">{formError}</p> : null}
+              {formError ? (
+                <p role="alert" className="text-sm text-destructive">
+                  {formError}
+                </p>
+              ) : null}
               <Button type="submit" variant="accent" disabled={isDemo || dial.isPending}>
                 {dial.isPending ? "Dispatching…" : "Call now"}
               </Button>
@@ -248,33 +292,34 @@ export function DialPage() {
             <CardTitle>Live status</CardTitle>
             <CardDescription>
               {focused
-                ? `Room ${focused.room}`
+                ? focused.lead_name || focused.phone || "Call in progress"
                 : rooms.length
                   ? "Select a running call"
-                  : "No active dials"}
+                  : "No active calls"}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
             {focused ? (
               <>
                 <div className="flex flex-wrap items-center gap-2">
-                  <Badge variant="accent">{st?.phase || "dialing"}</Badge>
-                  {st?.retrying ? <Badge variant="warn">retrying</Badge> : null}
-                  {focused.operator_drop ? <Badge variant="danger">dropping</Badge> : null}
-                  <span className="font-mono text-sm text-ink/70">{focused.phone || "—"}</span>
+                  <Badge variant="accent">{phaseLabel(st?.phase || "dialing")}</Badge>
+                  {st?.retrying ? <Badge variant="warn">Retrying</Badge> : null}
+                  {focused.operator_drop ? <Badge variant="danger">Dropping</Badge> : null}
+                  <span className="font-mono text-sm text-muted-foreground">{focused.phone || "—"}</span>
                 </div>
-                <p className="font-display text-lg font-semibold text-ink">
+                <p className="font-display text-lg font-semibold text-foreground">
                   {st?.label || focused.reason || "Dialing"}
                 </p>
-                <p className="text-sm text-ink/55">
+                <p className="text-sm text-muted-foreground">
                   {st?.detail || "Waiting for agent to join."}
                 </p>
                 {focused.lead_name ? (
-                  <p className="text-sm text-ink/55">Lead: {focused.lead_name}</p>
+                  <p className="text-sm text-muted-foreground">Lead: {focused.lead_name}</p>
                 ) : null}
-                <div className="font-mono text-xs text-ink/40">
-                  attempt {st?.attempt ?? focused.attempt}/{st?.max_attempts ?? 3} · participants{" "}
-                  {st?.participants ?? focused.participants}
+                <div className="font-mono text-xs text-muted-foreground">
+                  Attempt {st?.attempt ?? focused.attempt}/{st?.max_attempts ?? 3} ·{" "}
+                  {st?.participants ?? focused.participants} on the call
+                  {focused.room ? ` · ${focused.room}` : ""}
                 </div>
                 {isDemo ? (
                   <DemoUnavailable />
@@ -290,8 +335,8 @@ export function DialPage() {
                 )}
               </>
             ) : (
-              <p className="text-sm text-ink/50">
-                Submit the form to dispatch. Running calls appear below and in Call log.
+              <p className="text-sm text-muted-foreground">
+                Submit the form to start a call. Running calls appear below and in the call log.
               </p>
             )}
           </CardContent>
@@ -302,62 +347,65 @@ export function DialPage() {
         <CardHeader>
           <CardTitle>Running calls</CardTitle>
           <CardDescription>
-            GET /api/calls/live · {liveRooms.data?.active_calls ?? rooms.length} active
+            {liveRooms.data?.active_calls ?? rooms.length} active
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-2">
           {liveRooms.isError ? (
-            <p className="text-sm text-danger">{errMessage(liveRooms.error)}</p>
+            <p className="text-sm text-destructive">{errMessage(liveRooms.error)}</p>
           ) : null}
           {liveRooms.isPending ? (
             <ListSkeleton rows={4} />
           ) : (
             <>
-          {!rooms.length ? (
-            <p className="text-sm text-ink/50">No LiveKit call rooms right now.</p>
-          ) : null}
-          <ul className="divide-y divide-line border border-line">
-            {rooms.map((row) => {
-              const selected = focused?.room === row.room;
-              return (
-                <li
-                  key={row.room}
-                  className={`flex flex-wrap items-center gap-3 px-3 py-2.5 ${selected ? "bg-accent/15" : "bg-panel"}`}
-                >
-                  <button
-                    type="button"
-                    className="min-w-0 flex-1 text-left"
-                    onClick={() => setFocusRoom(row.room)}
-                  >
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant={row.operator_drop ? "danger" : "accent"}>
-                        {row.operator_drop ? "dropping" : "live"}
-                      </Badge>
-                      <span className="font-mono text-sm">{row.phone || "—"}</span>
-                      {row.lead_name ? (
-                        <span className="text-sm text-ink/55">{row.lead_name}</span>
-                      ) : null}
-                    </div>
-                    <p className="mt-0.5 font-mono text-xs text-ink/40">
-                      {row.room} · {row.participants} participant
-                      {row.participants === 1 ? "" : "s"}
-                    </p>
-                  </button>
-                  {isDemo ? null : (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={drop.isPending || row.operator_drop}
-                      onClick={() => setPendingDropRoom(row.room)}
-                    >
-                      {drop.isPending && drop.variables === row.room ? "…" : "Cancel"}
-                    </Button>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
+              {!rooms.length ? (
+                <p className="text-sm text-muted-foreground">No calls running right now.</p>
+              ) : (
+                <ul className="divide-y divide-border border border-border">
+                  {rooms.map((row) => {
+                    const selected = focused?.room === row.room;
+                    return (
+                      <li
+                        key={row.room}
+                        className={`flex flex-wrap items-center gap-3 px-3 py-2.5 ${selected ? "bg-accent/15" : "bg-card"}`}
+                      >
+                        <button
+                          type="button"
+                          className="min-w-0 flex-1 text-left"
+                          onClick={() => setFocusRoom(row.room)}
+                          aria-pressed={selected}
+                          aria-label={`Show live status for ${row.lead_name || row.phone || "this call"}`}
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Badge variant={row.operator_drop ? "danger" : "accent"}>
+                              {row.operator_drop ? "Dropping" : "Live"}
+                            </Badge>
+                            <span className="font-mono text-sm">{row.phone || "—"}</span>
+                            {row.lead_name ? (
+                              <span className="text-sm text-muted-foreground">{row.lead_name}</span>
+                            ) : null}
+                          </div>
+                          <p className="mt-0.5 font-mono text-xs text-muted-foreground">
+                            {row.room} · {row.participants} participant
+                            {row.participants === 1 ? "" : "s"}
+                          </p>
+                        </button>
+                        {isDemo ? null : (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={drop.isPending || row.operator_drop}
+                            onClick={() => setPendingDropRoom(row.room)}
+                          >
+                            {drop.isPending && drop.variables === row.room ? "…" : "Cancel"}
+                          </Button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
             </>
           )}
         </CardContent>
@@ -371,8 +419,8 @@ export function DialPage() {
         title="Drop this call?"
         description={
           pendingDrop
-            ? `Hang up ${pendingDrop.phone || pendingDrop.room}. The agent will leave the room and the dial attempt will end.`
-            : "Hang up this call. The agent will leave the room and the dial attempt will end."
+            ? `Hang up ${pendingDrop.phone || pendingDrop.lead_name || "this call"}. The agent will leave and the dial attempt will end.`
+            : "Hang up this call. The agent will leave and the dial attempt will end."
         }
         confirmLabel="Drop call"
         confirmVariant="destructive"

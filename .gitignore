@@ -46,3 +46,7 @@ voice/.venv/
 # Persistent engineering memory — local only, never pushed (per user request)
 .notes/
 *.local.md
+
+# Playwright
+web/test-results/
+web/playwright-report/

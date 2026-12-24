@@ -147,7 +147,7 @@ async def test_get_stats_counts_real_joins_across_tables():
         "VALUES ('job_dead', 'discover_campaign', 'running', 'campaign', ?, ?, ?)",
         (campaign["id"], old, old),
     )
-    # Qualified comes from the score, not the lifecycle enrichment moves on.
+    # Scores still count as analysed; qualified comes from the lifecycle stage.
     db._conn.execute(
         "INSERT INTO lead_scores (id, business_id, overall_score, scored_at) "
         "VALUES ('score_1', 'biz_1', 72, ?), ('score_2', 'biz_2', 59, ?)",
@@ -202,8 +202,8 @@ async def test_get_stats_counts_analyzed_and_contacts():
     stats = await repo.get_stats(campaign["id"])
     assert stats["analyzed"] == 1
     assert stats["contacts_found"] == 1
-    # Score with no research row still counts: COALESCE(status, '') != 'failed'.
-    assert stats["qualified_leads"] == 1
+    # A high old score is not enough: the default stage is discovered.
+    assert stats["qualified_leads"] == 0
 
 
 @pytest.mark.asyncio
@@ -215,8 +215,8 @@ async def test_get_stats_counts_qualified_lead_without_research_row():
     )
     now = "2026-01-01T00:00:00+00:00"
     db._conn.execute(
-        "INSERT INTO businesses (id, name, website_url, created_at, updated_at) "
-        "VALUES ('biz_q', 'Q', 'https://q.example.com', ?, ?)",
+        "INSERT INTO businesses (id, name, website_url, lifecycle_status, created_at, updated_at) "
+        "VALUES ('biz_q', 'Q', 'https://q.example.com', 'qualified', ?, ?)",
         (now, now),
     )
     db._conn.execute(
@@ -226,14 +226,49 @@ async def test_get_stats_counts_qualified_lead_without_research_row():
     )
     db._conn.execute(
         "INSERT INTO lead_scores (id, business_id, overall_score, scored_at) "
-        "VALUES ('score_q', 'biz_q', 80, ?)",
+        "VALUES ('score_q', 'biz_q', 40, ?)",
         (now,),
     )
     db._conn.commit()
 
     stats = await repo.get_stats(campaign["id"])
+    # Stage qualified counts even with a low old score and no research row.
     assert stats["qualified_leads"] == 1
     assert stats["researched"] == 0
+
+
+@pytest.mark.asyncio
+async def test_get_stats_qualified_ignores_contact_found_and_old_score():
+    db = FakeD1()
+    repo = CampaignsRepo(db)
+    campaign = await repo.create(
+        name="X", industry="plumbing", geography={"country": "US"}, filters={}
+    )
+    now = "2026-01-01T00:00:00+00:00"
+    db._conn.execute(
+        "INSERT INTO businesses (id, name, website_url, lifecycle_status, created_at, updated_at) "
+        "VALUES ('biz_cf', 'Contact', 'https://c.example.com', 'contact_found', ?, ?)",
+        (now, now),
+    )
+    db._conn.execute(
+        "INSERT INTO businesses (id, name, website_url, lifecycle_status, created_at, updated_at) "
+        "VALUES ('biz_ok', 'Ready', 'https://r.example.com', 'outreach_ready', ?, ?)",
+        (now, now),
+    )
+    db._conn.execute(
+        "INSERT INTO campaign_leads (id, campaign_id, business_id, added_at) "
+        "VALUES ('cl_cf', ?, 'biz_cf', ?), ('cl_ok', ?, 'biz_ok', ?)",
+        (campaign["id"], now, campaign["id"], now),
+    )
+    db._conn.execute(
+        "INSERT INTO lead_scores (id, business_id, overall_score, scored_at) "
+        "VALUES ('score_cf', 'biz_cf', 90, ?), ('score_ok', 'biz_ok', 10, ?)",
+        (now, now),
+    )
+    db._conn.commit()
+
+    stats = await repo.get_stats(campaign["id"])
+    assert stats["qualified_leads"] == 1
 
 
 @pytest.mark.asyncio

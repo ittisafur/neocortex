@@ -7,7 +7,9 @@ import {
   useReactTable,
   type ColumnDef,
 } from "@tanstack/react-table";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
 import { ListSkeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -18,13 +20,12 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { api } from "@/lib/api";
-import type { Business } from "@/lib/types";
+import type { Business, Campaign } from "@/lib/types";
 import { PageHeader } from "@/features/leads/PageHeader";
 import { type ComboOption } from "@/components/ui/combobox";
 import { intlCountryName, useCountries } from "@/features/location/geo";
 import { VerdictBadge } from "@/features/leads/brief/VerdictBadge";
 import { ServiceTags } from "@/features/leads/ServiceTags";
-import { ScoreBar } from "@/features/leads/ScoreBar";
 import {
   FilterChips,
   LeadsFilters,
@@ -61,6 +62,22 @@ const FILTER_KEYS = [
   "score_min",
   "score_max",
 ] as const;
+
+function lifecycleLabel(status: string | undefined): string {
+  const s = (status || "").toLowerCase();
+  if (s === "discovered") return "Found";
+  if (s === "researching") return "Reading website";
+  if (s === "analyzing") return "Scoring";
+  if (s === "enriching") return "Finding contacts";
+  if (s === "contact_found") return "Contacts found";
+  if (s === "qualified") return "Qualified";
+  if (s === "outreach_ready") return "Ready to contact";
+  if (s === "contacted") return "Contacted";
+  if (s === "replied") return "Replied";
+  if (s === "meeting_booked") return "Meeting booked";
+  if (s === "won") return "Won";
+  return status || "—";
+}
 
 export function BusinessesPage() {
   const [params, setParams] = useSearchParams();
@@ -106,6 +123,13 @@ export function BusinessesPage() {
     staleTime: 60_000,
   });
   const countries = useCountries();
+  const campaigns = useQuery({
+    queryKey: ["campaigns"],
+    queryFn: async () => {
+      const res = await api.get<{ ok: boolean; campaigns: Campaign[] }>("/api/campaigns");
+      return res.campaigns ?? [];
+    },
+  });
 
   const countryOptions = useMemo<ComboOption[]>(() => {
     const names = new Map((countries.data ?? []).map((c) => [c.code, c.name]));
@@ -151,7 +175,14 @@ export function BusinessesPage() {
     setParams(next, { replace: true });
   }
 
-  const chips = leadFilterChips(filters);
+  const countryLabel = filters.country
+    ? (countries.data ?? []).find((c) => c.code === filters.country)?.name ??
+      intlCountryName(filters.country)
+    : undefined;
+  const chips = leadFilterChips(filters, {
+    campaigns: campaigns.data,
+    countryLabel,
+  });
   const pageStart = total === 0 ? 0 : offset + 1;
   const pageEnd = Math.min(offset + items.length, total);
   const canPrev = offset > 0;
@@ -171,7 +202,7 @@ export function BusinessesPage() {
               {row.original.name}
             </Link>
             {row.original.headline ? (
-              <p className="mt-0.5 max-w-xs text-xs text-ink/55">{row.original.headline}</p>
+              <p className="mt-0.5 max-w-xs text-xs text-muted-foreground">{row.original.headline}</p>
             ) : null}
           </div>
         ),
@@ -180,23 +211,15 @@ export function BusinessesPage() {
         id: "verdict",
         header: "Verdict",
         cell: ({ row }) => (
-          <VerdictBadge verdict={row.original.verdict} score={row.original.verdict_score} />
+          <span className="inline-flex whitespace-nowrap">
+            <VerdictBadge verdict={row.original.verdict} score={row.original.verdict_score} />
+          </span>
         ),
       },
       {
         id: "services",
         header: "Services",
         cell: ({ row }) => <ServiceTags services={row.original.services} />,
-      },
-      {
-        id: "score",
-        header: "Score",
-        cell: ({ row }) => (
-          <ScoreBar
-            score={row.original.overall_score}
-            explanation={row.original.score_explanation}
-          />
-        ),
       },
       {
         accessorKey: "industry",
@@ -213,11 +236,9 @@ export function BusinessesPage() {
       },
       {
         accessorKey: "lifecycle_status",
-        header: "Lifecycle",
+        header: "Stage",
         cell: ({ getValue }) => (
-          <span className="font-mono text-xs text-accent">
-            {String(getValue() || "—")}
-          </span>
+          <Badge variant="outline">{lifecycleLabel(String(getValue() || ""))}</Badge>
         ),
       },
     ],
@@ -231,12 +252,12 @@ export function BusinessesPage() {
   });
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       <PageHeader
         title="Businesses"
         subtitle={
           <span className="font-mono text-xs">
-            {businesses.isPending ? "…" : total.toLocaleString()} total
+            {businesses.isPending ? "…" : `${total.toLocaleString()} total`}
           </span>
         }
       />
@@ -247,6 +268,8 @@ export function BusinessesPage() {
         stateOptions={stateOptions}
         facetsPending={facets.isPending}
         countryFallback={filters.country ? intlCountryName(filters.country) : undefined}
+        campaigns={campaigns.data ?? []}
+        campaignsPending={campaigns.isPending}
         onChange={updateFilter}
       />
 
@@ -266,7 +289,11 @@ export function BusinessesPage() {
         }}
       />
 
-      {error ? <p className="text-sm text-danger">{error}</p> : null}
+      {error ? (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      ) : null}
 
       {businesses.isPending ? (
         <ListSkeleton rows={8} className="reveal reveal-delay-2" />
@@ -275,52 +302,41 @@ export function BusinessesPage() {
           <div className="reveal reveal-delay-2 space-y-3 md:hidden">
             {items.length ? (
               items.map((biz) => (
-                <article key={biz.id} className="border border-line bg-panel p-4">
-                  <Link
-                    className="font-semibold text-accent hover:underline"
-                    to={`/leads/businesses/${biz.id}`}
-                  >
-                    {biz.name}
-                  </Link>
-                  {biz.headline ? (
-                    <p className="mt-1 text-sm text-ink/60">{biz.headline}</p>
-                  ) : null}
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <VerdictBadge verdict={biz.verdict} score={biz.verdict_score} />
-                    <span className="font-mono text-xs text-accent">
-                      {biz.lifecycle_status || "—"}
-                    </span>
-                  </div>
-                  <div className="mt-3">
-                    <p className="text-[0.65rem] font-semibold uppercase tracking-[0.12em] text-ink/45">
-                      Services
-                    </p>
-                    <div className="mt-1">
+                <Card key={biz.id}>
+                  <CardContent className="p-4">
+                    <Link
+                      className="font-semibold text-accent hover:underline"
+                      to={`/leads/businesses/${biz.id}`}
+                    >
+                      {biz.name}
+                    </Link>
+                    {biz.headline ? (
+                      <p className="mt-1 text-sm text-muted-foreground">{biz.headline}</p>
+                    ) : null}
+                    <div className="mt-2 flex flex-nowrap items-center gap-2 overflow-x-auto">
+                      <VerdictBadge verdict={biz.verdict} score={biz.verdict_score} />
+                      <Badge variant="outline">{lifecycleLabel(biz.lifecycle_status)}</Badge>
+                    </div>
+                    <div className="mt-3 overflow-x-auto">
                       <ServiceTags services={biz.services} />
                     </div>
-                  </div>
-                  <div className="mt-3">
-                    <p className="text-[0.65rem] font-semibold uppercase tracking-[0.12em] text-ink/45">
-                      Score
+                    <p className="mt-3 text-xs text-muted-foreground">
+                      {[biz.industry, biz.city, biz.state, biz.country].filter(Boolean).join(" · ") ||
+                        "—"}
                     </p>
-                    <div className="mt-1">
-                      <ScoreBar score={biz.overall_score} explanation={biz.score_explanation} />
-                    </div>
-                  </div>
-                  <p className="mt-3 text-xs text-ink/50">
-                    {[biz.industry, biz.city, biz.state, biz.country].filter(Boolean).join(" · ") ||
-                      "—"}
-                  </p>
-                </article>
+                  </CardContent>
+                </Card>
               ))
             ) : (
-              <p className="border border-line bg-panel px-4 py-6 text-sm text-ink/50">
-                No businesses found.
-              </p>
+              <Card>
+                <CardContent className="px-4 py-6 text-sm text-muted-foreground">
+                  No businesses match these filters. Clear a filter or start a campaign to find more.
+                </CardContent>
+              </Card>
             )}
           </div>
 
-          <div className="reveal reveal-delay-2 hidden overflow-hidden border border-line bg-panel md:block">
+          <Card className="reveal reveal-delay-2 hidden overflow-hidden md:block">
             <Table>
               <TableHeader>
                 {table.getHeaderGroups().map((hg) => (
@@ -348,20 +364,20 @@ export function BusinessesPage() {
                   ))
                 ) : (
                   <TableRow>
-                    <TableCell colSpan={columns.length} className="py-6 text-ink/50">
-                      No businesses found.
+                    <TableCell colSpan={columns.length} className="py-6 text-muted-foreground">
+                      No businesses match these filters. Clear a filter or start a campaign to find more.
                     </TableCell>
                   </TableRow>
                 )}
               </TableBody>
             </Table>
-          </div>
+          </Card>
         </>
       )}
 
       {!businesses.isPending && total > 0 ? (
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="font-mono text-xs text-ink/55">
+          <p className="font-mono text-xs text-muted-foreground">
             {pageStart.toLocaleString()}–{pageEnd.toLocaleString()} of {total.toLocaleString()}
           </p>
           <div className="flex gap-2">
