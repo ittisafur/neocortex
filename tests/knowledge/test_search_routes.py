@@ -10,12 +10,19 @@ functions are monkeypatched rather than driven through a real fake env.
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+_API_TESTS = Path(__file__).resolve().parents[1] / "api"
+if str(_API_TESTS) not in sys.path:
+    sys.path.insert(0, str(_API_TESTS))
+
 import neocortex.knowledge.search_routes as search_routes
-from neocortex.knowledge.search_routes import handle
+from sqlite_fakes import KnowledgeSqlite
+from support import call as handle
 
 
 class FakeRequest:
@@ -34,6 +41,7 @@ class FakeRequest:
 
 class _FakeEnv:
     def __init__(self) -> None:
+        self.DB = KnowledgeSqlite()
         self.AGENT_API_TOKEN = "test-agent-token"
 
 
@@ -44,10 +52,14 @@ def _auth_headers(env: _FakeEnv) -> dict[str, str]:
 @pytest.mark.asyncio
 async def test_unrecognized_path_falls_through_to_none():
     env = _FakeEnv()
-    assert await handle(FakeRequest(), env, "/api/not-ours", "GET") is None
-    assert await handle(FakeRequest(), env, "/api/profiles", "POST") is None
-    assert await handle(FakeRequest(), env, "/api/knowledge/search", "GET") is None
-    assert await handle(FakeRequest(), env, "/api/icps/generate", "GET") is None
+    other = await handle(FakeRequest(), env, "/api/not-ours", "GET")
+    assert other.status == 404
+    profiles = await handle(FakeRequest(), env, "/api/profiles", "POST")
+    assert profiles.status == 401
+    search_get = await handle(FakeRequest(), env, "/api/knowledge/search", "GET")
+    assert search_get.status == 404
+    generate_get = await handle(FakeRequest(), env, "/api/icps/generate", "GET")
+    assert generate_get.status == 401
 
 
 @pytest.mark.asyncio
@@ -247,6 +259,27 @@ async def test_generate_icp_404_when_profile_not_found(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_generate_icp_list_profile_id_is_not_treated_as_found():
+    db = KnowledgeSqlite()
+    db.profiles["prof_1"] = {"id": "prof_1", "name": "Acme"}
+    env = _FakeEnv()
+    env.DB = db
+
+    resp = await handle(
+        FakeRequest(
+            body={"profile_id": ["prof_1"], "prompt": "x"},
+            headers=_auth_headers(env),
+        ),
+        env,
+        "/api/icps/generate",
+        "POST",
+    )
+
+    assert resp.status == 500
+    assert db.icps == {}
+
+
+@pytest.mark.asyncio
 async def test_generate_icp_500_on_other_value_error(monkeypatch):
     async def fake_generate_icp(env, *, profile_id, prompt, title=""):
         raise ValueError("ICP generation failed after repair: still garbage")
@@ -282,3 +315,33 @@ async def test_generate_icp_500_on_unexpected_exception(monkeypatch):
 
     assert resp.status == 500
     assert "workers ai binding exploded" in json.loads(resp.body)["error"]
+
+
+@pytest.mark.asyncio
+async def test_generate_icp_500_hides_sql_from_database_errors(monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    leak = OperationalError(
+        "SELECT secret_sql FROM provider_usage",
+        {},
+        Exception("D1 Worker query failed: D1_ERROR: no"),
+    )
+
+    async def fake_generate_icp(env, *, profile_id, prompt, title=""):
+        raise leak
+
+    monkeypatch.setattr(search_routes, "generate_icp", fake_generate_icp)
+
+    env = _FakeEnv()
+    resp = await handle(
+        FakeRequest(body={"profile_id": "prof_1", "prompt": "x"}, headers=_auth_headers(env)),
+        env,
+        "/api/icps/generate",
+        "POST",
+    )
+
+    assert resp.status == 500
+    error = json.loads(resp.body)["error"]
+    assert "D1 Worker query failed: D1_ERROR: no" in error
+    assert "SELECT secret_sql" not in error
+    assert "[SQL:" not in error

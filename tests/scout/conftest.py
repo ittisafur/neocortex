@@ -58,6 +58,12 @@ import types
 from pathlib import Path
 from typing import Any
 
+_SUPPORT_PATH = Path(__file__).resolve().parents[1] / "db" / "db_support.py"
+_support_spec = importlib.util.spec_from_file_location("neocortex_test_db_support", _SUPPORT_PATH)
+_support = importlib.util.module_from_spec(_support_spec)
+assert _support_spec.loader is not None
+_support_spec.loader.exec_module(_support)
+
 _ROOT = Path(__file__).resolve().parents[2]
 _SRC = _ROOT / "src"
 if str(_SRC) not in sys.path:
@@ -311,6 +317,7 @@ class FakeRawD1Binding:
 
     def __init__(self, conn: sqlite3.Connection | None = None) -> None:
         self._conn = conn or _new_sqlite_conn()
+        self.sqlalchemy_engine = _support.engine_from_connection(self._conn)
 
     def prepare(self, sql: str) -> _FakeD1Stmt:
         return _FakeD1Stmt(self._conn, sql)

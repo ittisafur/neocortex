@@ -143,7 +143,7 @@ async def test_demo_user_hits_daily_campaign_limit():
         id="demo1",
         email="demo@example.com",
         name="Demo",
-        password_hash=hash_password("x"),
+        password_hash=await hash_password("x"),
         role="demo",
     )
     token = "demo-sess"

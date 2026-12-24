@@ -5,10 +5,11 @@ and `search_knowledge` against a fake env (vector happy path, vector-raises
 
 from __future__ import annotations
 
-from typing import Any
-
 import pytest
 
+from sqlite_fakes import SearchDb as _FakeDB
+
+from neocortex.knowledge.embeddings import embed_texts
 from neocortex.knowledge.search import NO_COMPANY_INFO, keyword_score, search_knowledge
 
 # --- keyword_score -----------------------------------------------------------
@@ -47,49 +48,6 @@ def test_keyword_score_is_case_insensitive():
 
 
 # --- search_knowledge --------------------------------------------------------
-
-
-class _FakeD1Result:
-    def __init__(self, results: list | None = None) -> None:
-        self.success = True
-        self.results = results if results is not None else []
-        self.meta: dict = {}
-
-
-class _FakeStmt:
-    def __init__(self, binding: "_FakeDB", sql: str) -> None:
-        self._binding = binding
-        self._sql = sql
-        self._params: tuple[Any, ...] = ()
-
-    def bind(self, *params: Any) -> "_FakeStmt":
-        self._params = params
-        return self
-
-    async def run(self) -> _FakeD1Result:
-        return self._binding._run(self._sql, self._params)
-
-    async def first(self):
-        return None
-
-
-class _FakeDB:
-    """Minimal `env.DB` fake backing `ChunksRepo.list_for_profile` only —
-    the single query `search_knowledge`'s keyword-fallback path issues."""
-
-    def __init__(self, chunks: list[dict] | None = None) -> None:
-        self._chunks = chunks or []
-
-    def prepare(self, sql: str) -> _FakeStmt:
-        return _FakeStmt(self, sql)
-
-    def _run(self, sql: str, params: tuple[Any, ...]) -> _FakeD1Result:
-        normalized = " ".join(sql.split()).upper()
-        if normalized.startswith("SELECT C.ID, C.TEXT, C.DOCUMENT_ID"):
-            (profile_id,) = params
-            rows = [dict(c) for c in self._chunks if c["profile_id"] == profile_id]
-            return _FakeD1Result(results=rows)
-        raise NotImplementedError(f"_FakeDB._run doesn't know how to handle: {sql!r}")
 
 
 class _FakeAI:
@@ -233,3 +191,54 @@ async def test_search_knowledge_truncates_and_collapses_whitespace_in_snippets()
 
     assert len(result["snippets"]) <= 600
     assert "  " not in result["snippets"]
+
+
+@pytest.mark.asyncio
+async def test_search_knowledge_applies_vectorize_coercions():
+    vectorize = _FakeVectorize(
+        result={
+            "matches": [
+                {
+                    "score": None,
+                    "id": "chk_zero",
+                    "metadata": {"text": "kept plumbing text", "document_id": 9},
+                },
+                {
+                    "score": 0.2,
+                    "metadata": {"text": "   ", "document_id": "doc_1"},
+                },
+                {
+                    "score": 0.3,
+                    "id": "chk_null_meta",
+                    "metadata": None,
+                },
+            ]
+        }
+    )
+    env = _FakeEnv(_FakeDB(), _FakeAI(), vectorize)
+
+    result = await search_knowledge(env, "prof_1", "plumbing", top_k=5)
+
+    assert result["hits"] == [
+        {
+            "text": "kept plumbing text",
+            "score": 0,
+            "chunk_id": "chk_zero",
+            "document_id": "9",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_embed_texts_reads_object_shaped_ai_results():
+    class _Result:
+        data = [[0.4, 0.5]]
+
+    class _AI:
+        async def run(self, model, payload):
+            return _Result()
+
+    class _Env:
+        AI = _AI()
+
+    assert await embed_texts(_Env(), ["hours?"]) == [[0.4, 0.5]]

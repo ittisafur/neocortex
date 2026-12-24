@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sqlite3
 from pathlib import Path
@@ -14,6 +15,11 @@ from neocortex.db.d1 import D1
 from neocortex.db.repos.users import UsersRepo
 
 _ROOT = Path(__file__).resolve().parents[2]
+_SUPPORT_PATH = _ROOT / "tests" / "db" / "db_support.py"
+_support_spec = importlib.util.spec_from_file_location("neocortex_test_db_support_seed", _SUPPORT_PATH)
+_support = importlib.util.module_from_spec(_support_spec)
+assert _support_spec.loader is not None
+_support_spec.loader.exec_module(_support)
 _INIT_SQL = (_ROOT / "infra" / "migrations" / "0001_init.sql").read_text()
 # Auth fixtures have users but not campaigns; apply users half of 0007 only.
 _RBAC_USERS_SQL = (
@@ -63,6 +69,7 @@ class FakeRawD1:
             conn.executescript(_RBAC_USERS_SQL)
             conn.commit()
         self._conn = conn
+        self.sqlalchemy_engine = _support.engine_from_connection(self._conn)
 
     def prepare(self, sql: str) -> _FakeD1Stmt:
         return _FakeD1Stmt(self._conn, sql)
@@ -166,7 +173,7 @@ async def test_seed_syncs_password_when_admin_exists():
     await UsersRepo(D1(env.DB)).create(
         email="admin@neocortex.local",
         name="Admin",
-        password_hash=hash_password("old-password"),
+        password_hash=await hash_password("old-password"),
         role="admin",
     )
     resp = await handle(
@@ -180,7 +187,7 @@ async def test_seed_syncs_password_when_admin_exists():
     assert body == {"ok": True, "seeded": False, "password_synced": True}
     user = await UsersRepo(D1(env.DB)).get_by_email("admin@neocortex.local")
     assert user is not None
-    assert verify_password(env.SEED_ADMIN_PASSWORD, user["password_hash"])
+    assert await verify_password(env.SEED_ADMIN_PASSWORD, user["password_hash"])
 
 
 @pytest.mark.asyncio
@@ -256,7 +263,7 @@ async def test_seed_refuses_to_promote_reserved_email_lookalike(capsys):
 
     env = FakeEnv()
     env.SEED_ADMIN_EMAIL = SUPERADMIN_EMAIL
-    old_hash = hash_password("attacker-pass")
+    old_hash = await hash_password("attacker-pass")
     _insert_raw_user(env, "evil", SUPERADMIN_EMAIL.upper(), "admin", old_hash)
 
     resp = await handle(
@@ -290,7 +297,7 @@ async def test_seed_password_rotation_revokes_sessions():
 
     env = FakeEnv()
     env.SEED_ADMIN_EMAIL = "admin@neocortex.local"
-    _insert_raw_user(env, "adm", "admin@neocortex.local", "admin", hash_password("old"))
+    _insert_raw_user(env, "adm", "admin@neocortex.local", "admin", await hash_password("old"))
     await SessionsRepo(D1(env.DB)).create(user_id="adm", token="t1", expires_at=new_expiry())
 
     resp = await handle(
@@ -312,7 +319,7 @@ async def test_seed_with_unchanged_password_keeps_sessions():
     env = FakeEnv()
     env.SEED_ADMIN_EMAIL = "admin@neocortex.local"
     _insert_raw_user(
-        env, "adm", "admin@neocortex.local", "admin", hash_password(env.SEED_ADMIN_PASSWORD)
+        env, "adm", "admin@neocortex.local", "admin", await hash_password(env.SEED_ADMIN_PASSWORD)
     )
     await SessionsRepo(D1(env.DB)).create(user_id="adm", token="t1", expires_at=new_expiry())
 
@@ -337,7 +344,7 @@ async def test_seed_promotion_revokes_existing_sessions():
     env = FakeEnv()
     env.SEED_ADMIN_EMAIL = SUPERADMIN_EMAIL
     _insert_raw_user(
-        env, "own", SUPERADMIN_EMAIL, "admin", hash_password(env.SEED_ADMIN_PASSWORD)
+        env, "own", SUPERADMIN_EMAIL, "admin", await hash_password(env.SEED_ADMIN_PASSWORD)
     )
     await SessionsRepo(D1(env.DB)).create(user_id="own", token="t1", expires_at=new_expiry())
 

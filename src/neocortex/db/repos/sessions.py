@@ -6,12 +6,15 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import delete, select
+
+from neocortex.db.models import Session as SessionRow
+from neocortex.db.session import as_database, row_to_dict
 
 
 class SessionsRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = as_database(db)
 
     async def create(
         self,
@@ -25,32 +28,36 @@ class SessionsRepo:
     ) -> None:
         """Insert a new session row. Generates a uuid4 hex id if `id` is not given.
 
-        `ip_address`/`user_agent` default to "" rather than None: binding a
-        Python None into D1 currently raises D1Error (see neocortex.db.d1 —
-        a confirmed workers-py + D1 FFI bug, not a bug in this method).
+        `ip_address`/`user_agent` default to "": that is the schema
+        convention, and NULL must not be written.
         """
         session_id = id or uuid.uuid4().hex
         now = datetime.now(timezone.utc).isoformat()
-        await self._db.run(
-            """
-            INSERT INTO sessions (id, user_id, token, expires_at, ip_address, user_agent, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            session_id,
-            user_id,
-            token,
-            expires_at,
-            ip_address,
-            user_agent,
-            now,
-        )
+        with self._db.session() as session:
+            session.add(
+                SessionRow(
+                    id=session_id,
+                    user_id=user_id,
+                    token=token,
+                    expires_at=expires_at,
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                    created_at=now,
+                )
+            )
 
     async def get_by_token(self, token: str) -> dict[str, Any] | None:
-        return await self._db.first("SELECT * FROM sessions WHERE token = ?", token)
+        with self._db.session() as session:
+            row = session.scalars(
+                select(SessionRow).where(SessionRow.token == token)
+            ).first()
+            return row_to_dict(row) if row is not None else None
 
     async def delete_by_token(self, token: str) -> None:
-        await self._db.run("DELETE FROM sessions WHERE token = ?", token)
+        with self._db.session() as session:
+            session.execute(delete(SessionRow).where(SessionRow.token == token))
 
     async def delete_by_user_id(self, user_id: str) -> None:
         """Revoke every session of a user (role/password change, etc.)."""
-        await self._db.run("DELETE FROM sessions WHERE user_id = ?", user_id)
+        with self._db.session() as session:
+            session.execute(delete(SessionRow).where(SessionRow.user_id == user_id))

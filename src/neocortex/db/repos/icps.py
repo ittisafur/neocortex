@@ -14,9 +14,14 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import func, select, update
 
-VALID_STATUSES = ("draft", "approved", "archived")
+from neocortex.db.models import Icp
+from neocortex.db.repos.profiles import bind_database
+from neocortex.db.session import row_to_dict
+from neocortex.knowledge.schemas import VALID_ICP_STATUSES, parse_stored_icp
+
+VALID_STATUSES = VALID_ICP_STATUSES
 
 
 def _map_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -25,37 +30,44 @@ def _map_row(row: dict[str, Any]) -> dict[str, Any]:
     key is dropped."""
     mapped = dict(row)
     raw = mapped.pop("icp_json", "{}")
-    mapped["icp"] = json.loads(raw) if raw else {}
+    mapped["icp"] = parse_stored_icp(raw)
     return mapped
 
 
+def _icp_dict(row: Icp) -> dict[str, Any]:
+    return _map_row(row_to_dict(row))
+
+
 class IcpsRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = bind_database(db)
 
     async def list(self, profile_id: str = "") -> list[dict[str, Any]]:
         """All icps, optionally filtered by `profile_id`. Newest version
         first within a profile when filtered; newest `updated_at` first
         otherwise (mirrors `listIcps` in icps.ts).
         """
-        if profile_id:
-            rows = await self._db.all(
-                "SELECT * FROM icps WHERE profile_id = ? ORDER BY version DESC, updated_at DESC",
-                profile_id,
-            )
-        else:
-            rows = await self._db.all("SELECT * FROM icps ORDER BY updated_at DESC")
-        return [_map_row(row) for row in rows]
+        with self._db.session() as session:
+            stmt = select(Icp)
+            if profile_id:
+                stmt = stmt.where(Icp.profile_id == profile_id).order_by(
+                    Icp.version.desc(), Icp.updated_at.desc()
+                )
+            else:
+                stmt = stmt.order_by(Icp.updated_at.desc())
+            rows = session.scalars(stmt).all()
+            return [_icp_dict(row) for row in rows]
 
     async def get(self, icp_id: str) -> dict[str, Any] | None:
-        row = await self._db.first("SELECT * FROM icps WHERE id = ?", icp_id)
-        return _map_row(row) if row else None
+        with self._db.session() as session:
+            row = session.scalars(select(Icp).where(Icp.id == icp_id)).first()
+            return _icp_dict(row) if row is not None else None
 
     async def _next_version(self, profile_id: str) -> int:
-        row = await self._db.first(
-            "SELECT MAX(version) AS max_v FROM icps WHERE profile_id = ?", profile_id
-        )
-        max_v = row.get("max_v") if row else None
+        with self._db.session() as session:
+            max_v = session.scalar(
+                select(func.max(Icp.version)).where(Icp.profile_id == profile_id)
+            )
         return int(max_v or 0) + 1
 
     async def create(
@@ -67,22 +79,21 @@ class IcpsRepo:
         icp_id = "icp_" + uuid.uuid4().hex
         now = datetime.now(timezone.utc).isoformat()
         version = await self._next_version(profile_id)
-        await self._db.run(
-            """
-            INSERT INTO icps (
-                id, profile_id, version, status, title, prompt, icp_json,
-                approved_at, created_at, updated_at
-            ) VALUES (?, ?, ?, 'draft', ?, ?, ?, '', ?, ?)
-            """,
-            icp_id,
-            profile_id,
-            version,
-            title,
-            prompt,
-            json.dumps(icp),
-            now,
-            now,
-        )
+        with self._db.session() as session:
+            session.add(
+                Icp(
+                    id=icp_id,
+                    profile_id=profile_id,
+                    version=version,
+                    status="draft",
+                    title=title,
+                    prompt=prompt,
+                    icp_json=json.dumps(icp),
+                    approved_at="",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
         created = await self.get(icp_id)
         assert created is not None  # just inserted; must exist
         return created
@@ -99,12 +110,9 @@ class IcpsRepo:
         if existing is None:
             return None
         now = datetime.now(timezone.utc).isoformat()
-        approved_at = now if status == "approved" else existing["approved_at"]
-        await self._db.run(
-            "UPDATE icps SET status = ?, approved_at = ?, updated_at = ? WHERE id = ?",
-            status,
-            approved_at,
-            now,
-            icp_id,
-        )
+        values: dict[str, Any] = {"status": status, "updated_at": now}
+        if status == "approved":
+            values["approved_at"] = now
+        with self._db.session() as session:
+            session.execute(update(Icp).where(Icp.id == icp_id).values(**values))
         return await self.get(icp_id)

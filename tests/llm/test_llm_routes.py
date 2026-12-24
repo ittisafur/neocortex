@@ -1,33 +1,20 @@
-"""Tests for `neocortex.llm.routes.handle` — `GET /api/llm/budget` + auth gate."""
+"""Tests for `neocortex.llm.routes` — `GET /api/llm/budget` + auth gate."""
 
 from __future__ import annotations
 
 import json
 import sys
 import types
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-# routes imports workers.Response; mirror jobs/knowledge conftest bootstrap.
-if "workers" not in sys.modules:
-    try:
-        import workers  # noqa: F401
-    except ModuleNotFoundError:
-        fake_workers = types.ModuleType("workers")
+_API_TESTS = Path(__file__).resolve().parents[1] / "api"
+if str(_API_TESTS) not in sys.path:
+    sys.path.insert(0, str(_API_TESTS))
 
-        class _FakeResponse:
-            def __init__(
-                self, body: str = "", status: int = 200, headers: dict | None = None
-            ) -> None:
-                self.body = body
-                self.status = status
-                self.headers = headers or {}
-
-        fake_workers.Response = _FakeResponse
-        sys.modules["workers"] = fake_workers
-
-from neocortex.llm.routes import handle
+from support import call as handle
 
 
 class FakeRequest:
@@ -71,8 +58,15 @@ def _auth_headers(env: FakeEnv) -> dict[str, str]:
 @pytest.mark.asyncio
 async def test_handle_returns_none_for_unowned_path():
     env = FakeEnv()
-    assert await handle(FakeRequest(), env, "/api/other", "GET") is None
-    assert await handle(FakeRequest(), env, "/api/llm/budget", "POST") is None
+    other = await handle(FakeRequest(), env, "/api/other", "GET")
+    assert other.status == 404
+    assert json.loads(other.body) == {"error": "not found", "path": "/api/other"}
+    wrong_method = await handle(FakeRequest(), env, "/api/llm/budget", "POST")
+    assert wrong_method.status == 404
+    assert json.loads(wrong_method.body) == {
+        "error": "not found",
+        "path": "/api/llm/budget",
+    }
 
 
 @pytest.mark.asyncio

@@ -52,7 +52,7 @@ async def _session_cookie(env: _FakeEnv, *, user_id: str, email: str, role: str)
         id=user_id,
         email=email,
         name=email,
-        password_hash=hash_password("x"),
+        password_hash=await hash_password("x"),
         role=role,
     )
     token = f"sess-{user_id}"
@@ -259,7 +259,7 @@ async def test_reserved_email_without_superadmin_role_is_scoped():
             "evil",
             SUPERADMIN_EMAIL.upper(),
             "Evil",
-            hash_password("x"),
+            await hash_password("x"),
             "admin",
             "2026-01-01T00:00:00+00:00",
             "2026-01-01T00:00:00+00:00",

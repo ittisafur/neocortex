@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -19,6 +20,11 @@ from neocortex.db.repos.sessions import SessionsRepo
 from neocortex.db.repos.users import UsersRepo
 
 _ROOT = Path(__file__).resolve().parents[2]
+_SUPPORT_PATH = _ROOT / "tests" / "db" / "db_support.py"
+_support_spec = importlib.util.spec_from_file_location("neocortex_test_db_support_admin", _SUPPORT_PATH)
+_support = importlib.util.module_from_spec(_support_spec)
+assert _support_spec.loader is not None
+_support_spec.loader.exec_module(_support)
 _INIT_SQL = (_ROOT / "infra" / "migrations" / "0001_init.sql").read_text()
 # Auth fixtures have users but not campaigns; apply users half of 0007 only.
 _RBAC_USERS_SQL = (
@@ -68,6 +74,7 @@ class FakeRawD1:
             conn.executescript(_RBAC_USERS_SQL)
             conn.commit()
         self._conn = conn
+        self.sqlalchemy_engine = _support.engine_from_connection(self._conn)
 
     def prepare(self, sql: str) -> _FakeD1Stmt:
         return _FakeD1Stmt(self._conn, sql)
@@ -108,7 +115,7 @@ async def _seed_admin(
         id=user_id,
         email=email,
         name="Admin",
-        password_hash=hash_password(password),
+        password_hash=await hash_password(password),
         role=role,
     )
     token = "sess-admin-token"
@@ -211,7 +218,7 @@ async def test_admin_cannot_delete_superadmin():
         id="sa1",
         email="sa@example.com",
         name="SA",
-        password_hash=hash_password("x"),
+        password_hash=await hash_password("x"),
         role="superadmin",
     )
     resp = await handle(
@@ -245,7 +252,7 @@ async def test_login_rejects_expired_demo_and_deletes_user():
         id="demo1",
         email="demo@example.com",
         name="Demo",
-        password_hash=hash_password("demo-pass"),
+        password_hash=await hash_password("demo-pass"),
         role="demo",
         expires_at=past,
     )
@@ -497,7 +504,7 @@ async def test_set_role_revokes_all_sessions_of_that_user_only():
 async def test_set_password_hash_revokes_all_sessions():
     env = FakeEnv()
     await _seed_admin(env, user_id="admin1")
-    await UsersRepo(D1(env.DB)).set_password_hash("admin1", hash_password("new"))
+    await UsersRepo(D1(env.DB)).set_password_hash("admin1", await hash_password("new"))
     assert await _session_count(env, "admin1") == 0
 
 

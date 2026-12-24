@@ -1,39 +1,28 @@
 """HTTP routes for the LLM package.
 
-The only module in `neocortex.llm` allowed to import `workers.Response` or
-know about D1 request wiring (besides `budget.py`'s pure I/O functions) —
-see the package docstring in `neocortex.llm.__init__`.
+The only module in `neocortex.llm` allowed to know about D1 request wiring
+(besides `budget.py`'s pure I/O functions) — see the package docstring in
+`neocortex.llm.__init__`.
 """
 
 from __future__ import annotations
 
-import json
+from fastapi import Depends
+from starlette.responses import Response
 
-from workers import Response
-
-from neocortex.auth.middleware import require_operator_auth
-from neocortex.db import D1
+from neocortex.api.deps import get_db, require_operator
+from neocortex.api.errors import domain_router
+from neocortex.api.responses import json_response
+from neocortex.db.d1 import D1
 from neocortex.llm import budget
 from neocortex.llm.router import known_providers
 
-
-async def handle(request, env, path: str, method: str) -> Response | None:
-    """Dispatch an LLM route, or return None if this module doesn't own `path`."""
-    if path != "/api/llm/budget" or method != "GET":
-        return None
-
-    denied = await require_operator_auth(request, env)
-    if denied is not None:
-        return denied
-
-    return await _handle_budget(env)
+router = domain_router(auth=require_operator)
 
 
-async def _handle_budget(env) -> Response:
-    db = D1(env.DB)
+@router.get("/api/llm/budget")
+async def budget_today(db: D1 = Depends(get_db)) -> Response:
     usage: dict[str, dict] = {}
     for provider in sorted(known_providers()):
         usage[provider] = await budget.usage_today(db, provider)
-
-    body = {"ok": True, "usage": usage}
-    return Response(json.dumps(body), headers={"content-type": "application/json"})
+    return json_response({"ok": True, "usage": usage})

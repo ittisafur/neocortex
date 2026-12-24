@@ -18,6 +18,9 @@ from pathlib import Path
 _SRC = Path(__file__).resolve().parents[2] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
 
 # `neocortex.knowledge.routes` (unlike the pure-stdlib repo modules under
 # `neocortex.db.repos`) imports `workers.Response` at module level, and

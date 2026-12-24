@@ -26,6 +26,7 @@ from neocortex.db.repos.users import UsersRepo, public_user
 from .cookies import build_set_cookie, parse_cookie_header
 from .middleware import bearer_token, require_admin_session
 from .password import hash_password, verify_password
+from .rate_limit import login_email_allowed, login_ip_allowed, seed_ip_allowed
 from .roles import (
     ALL_ROLES,
     ROLE_DEMO,
@@ -42,6 +43,7 @@ from .sessions import SESSION_MAX_AGE_SECONDS, generate_token, is_expired, new_e
 _DEFAULT_SEED_EMAIL = "admin@neocortex.local"
 _SESSION_COOKIE = "session"
 _USER_ID_RE = re.compile(r"^/api/auth/users/([^/]+)$")
+_RATE_LIMIT_ERROR = "too many login attempts, try again in a minute"
 
 
 def _json_response(
@@ -53,6 +55,14 @@ def _json_response(
     if extra_headers:
         headers.update(extra_headers)
     return Response(json.dumps(body), status=status, headers=headers)
+
+
+def _rate_limited_response() -> Response:
+    return _json_response(
+        {"ok": False, "error": _RATE_LIMIT_ERROR},
+        status=429,
+        extra_headers={"Retry-After": "60"},
+    )
 
 
 async def _read_json_body(request: Any) -> dict[str, Any]:
@@ -111,6 +121,9 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
 
 
 async def _handle_seed(request: Any, env: Any) -> Response:
+    if not await seed_ip_allowed(request, env):
+        return _rate_limited_response()
+
     password = getattr(env, "SEED_ADMIN_PASSWORD", None) or ""
     if not password:
         return _json_response(
@@ -124,7 +137,7 @@ async def _handle_seed(request: Any, env: Any) -> Response:
 
     users = UsersRepo(D1(env.DB))
     email = normalize_email(getattr(env, "SEED_ADMIN_EMAIL", None) or _DEFAULT_SEED_EMAIL)
-    pw_hash = hash_password(password)
+    pw_hash = await hash_password(password)
     # The one place the reserved address maps to a role: this endpoint is
     # authenticated by the operator-held SEED_ADMIN_PASSWORD, so the
     # configured SEED_ADMIN_EMAIL is trusted. Everywhere else authorization
@@ -160,13 +173,16 @@ async def _handle_seed(request: Any, env: Any) -> Response:
     # Keep smoke/login aligned when SEED_ADMIN_PASSWORD is rotated remotely.
     # Only write (and thereby revoke sessions) when the password really changed,
     # so routine smoke runs don't log the admin out.
-    if verify_password(password, existing.get("password_hash") or ""):
+    if await verify_password(password, existing.get("password_hash") or ""):
         return _json_response({"ok": True, "seeded": False, "password_synced": False})
     await users.set_password_hash(existing["id"], pw_hash)
     return _json_response({"ok": True, "seeded": False, "password_synced": True})
 
 
 async def _handle_login(request: Any, env: Any) -> Response:
+    if not await login_ip_allowed(request, env):
+        return _rate_limited_response()
+
     try:
         body = await _read_json_body(request)
     except (ValueError, TypeError):
@@ -178,12 +194,15 @@ async def _handle_login(request: Any, env: Any) -> Response:
     if not email or not password:
         return _json_response({"ok": False, "error": "email and password required"}, status=400)
 
+    if not await login_email_allowed(env, email):
+        return _rate_limited_response()
+
     db = D1(env.DB)
     users = UsersRepo(db)
     sessions = SessionsRepo(db)
 
     user = await users.get_by_email(email)
-    if not user or not verify_password(password, user["password_hash"]):
+    if not user or not await verify_password(password, user["password_hash"]):
         return _json_response({"ok": False, "error": "invalid credentials"}, status=401)
 
     if is_demo_expired(user):
@@ -302,7 +321,7 @@ async def _handle_create_user(
     await users.create(
         email=email,
         name=name,
-        password_hash=hash_password(password),
+        password_hash=await hash_password(password),
         role=role,
         expires_at=expires_at,
     )

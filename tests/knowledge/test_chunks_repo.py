@@ -10,74 +10,9 @@ from typing import Any
 
 import pytest
 
+from sqlite_fakes import ChunkRepoDb as FakeD1
+
 from neocortex.db.repos.chunks import ChunksRepo
-
-
-class FakeD1:
-    """Minimal in-memory stand-in for `neocortex.db.d1.D1`.
-
-    Also tracks `knowledge_documents` rows (as plain dicts) so
-    `list_for_profile`'s join against `active`/`status` can be exercised
-    without a real database.
-    """
-
-    def __init__(self) -> None:
-        self.chunks: dict[str, dict] = {}
-        self.documents: dict[str, dict] = {}
-
-    def _assert_no_none(self, sql: str, params: tuple[Any, ...]) -> None:
-        for i, value in enumerate(params):
-            assert value is not None, (
-                f"FakeD1 received None at position {i} for SQL: {sql!r} — "
-                "this would raise D1Error against the real D1 binding "
-                "(see neocortex.db.d1 module docstring)."
-            )
-
-    async def run(self, sql: str, *params: Any) -> dict:
-        self._assert_no_none(sql, params)
-        normalized = " ".join(sql.split()).upper()
-
-        if normalized.startswith("DELETE FROM KNOWLEDGE_CHUNKS WHERE DOCUMENT_ID"):
-            (document_id,) = params
-            self.chunks = {
-                cid: c for cid, c in self.chunks.items() if c["document_id"] != document_id
-            }
-            return {"changes": 0, "last_row_id": None}
-
-        if normalized.startswith("INSERT INTO KNOWLEDGE_CHUNKS"):
-            chunk_id, document_id, profile_id, chunk_index, text, created_at = params
-            self.chunks[chunk_id] = {
-                "id": chunk_id,
-                "document_id": document_id,
-                "profile_id": profile_id,
-                "chunk_index": chunk_index,
-                "text": text,
-                "created_at": created_at,
-            }
-            return {"changes": 1, "last_row_id": None}
-
-        raise NotImplementedError(f"FakeD1.run doesn't know how to handle: {sql!r}")
-
-    async def first(self, sql: str, *params: Any) -> dict | None:
-        raise NotImplementedError("ChunksRepo never calls db.first()")
-
-    async def all(self, sql: str, *params: Any) -> list[dict]:
-        self._assert_no_none(sql, params)
-        normalized = " ".join(sql.split()).upper()
-        if "FROM KNOWLEDGE_CHUNKS C" in normalized and "JOIN KNOWLEDGE_DOCUMENTS D" in normalized:
-            (profile_id,) = params
-            results = []
-            for chunk in self.chunks.values():
-                if chunk["profile_id"] != profile_id:
-                    continue
-                doc = self.documents.get(chunk["document_id"])
-                if not doc or doc.get("active") != 1 or doc.get("status") != "ready":
-                    continue
-                results.append(
-                    {"id": chunk["id"], "text": chunk["text"], "document_id": chunk["document_id"]}
-                )
-            return results
-        raise NotImplementedError(f"FakeD1.all doesn't know how to handle: {sql!r}")
 
 
 @pytest.mark.asyncio
@@ -153,3 +88,40 @@ async def test_list_for_profile_excludes_other_profiles():
     results = await repo.list_for_profile("prof_1")
 
     assert results == []
+
+
+@pytest.mark.asyncio
+async def test_replace_for_document_leaves_an_unrelated_document_chunks_untouched():
+    db = FakeD1()
+    repo = ChunksRepo(db)
+    first_ids = await repo.replace_for_document("doc_1", "prof_1", ["keep me"])
+    await repo.replace_for_document("doc_2", "prof_1", ["other"])
+
+    await repo.replace_for_document("doc_2", "prof_1", ["replaced"])
+
+    assert first_ids[0] in db.chunks
+    assert db.chunks[first_ids[0]]["text"] == "keep me"
+
+
+@pytest.mark.asyncio
+async def test_replace_for_document_inserts_more_than_one_batch_in_order():
+    db = FakeD1()
+    repo = ChunksRepo(db)
+    texts = [f"chunk-{i:02d}-" + ("x" * 20) for i in range(33)]
+    inserts: list[str] = []
+
+    def _trace(sql: str) -> None:
+        if "INSERT INTO knowledge_chunks" in sql:
+            inserts.append(sql)
+
+    db._conn.set_trace_callback(_trace)
+    ids = await repo.replace_for_document("doc_1", "prof_1", texts)
+    db._conn.set_trace_callback(None)
+
+    assert len(ids) == 33
+    assert [db.chunks[cid]["text"] for cid in ids] == texts
+    assert [db.chunks[cid]["chunk_index"] for cid in ids] == list(range(33))
+    # 16 rows x 6 columns = 96 bound parameters, so 33 rows take 3 statements.
+    assert len(inserts) == 3
+    for sql in inserts:
+        assert sql.count("?") <= 96

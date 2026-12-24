@@ -14,9 +14,13 @@ import json
 import re
 from typing import Any
 
-from neocortex.db.d1 import D1
+from pydantic import ValidationError
+
 from neocortex.db.repos.icps import IcpsRepo
 from neocortex.db.repos.profiles import ProfilesRepo
+from neocortex.db.session import Database
+from neocortex.knowledge.errors import error_text
+from neocortex.knowledge.schemas import validate_icp_llm_output
 from neocortex.knowledge.search import NO_COMPANY_INFO, search_knowledge
 from neocortex.llm.complete import chat_complete
 from neocortex.llm.prompts import seller_framing
@@ -45,7 +49,6 @@ Return ONLY valid JSON matching this shape:
   "discovery_hints": { "industries": string[], "max_results_per_campaign"?: number }
 }"""
 
-_REQUIRED_KEYS = ("target_industries", "geographies", "pain_hypotheses")
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```")
 _PLACEHOLDER_RE = re.compile(r"\[[^\[\]]+\]")
 _GREETING_PLACEHOLDER_RE = re.compile(
@@ -100,10 +103,6 @@ def extract_json(raw: str) -> dict:
         return json.loads(slice_)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Could not parse JSON from model response: {exc}") from exc
-
-
-def _shape_ok(parsed: Any) -> bool:
-    return isinstance(parsed, dict) and all(key in parsed for key in _REQUIRED_KEYS)
 
 
 def profile_to_context(profile: dict) -> str:
@@ -164,7 +163,8 @@ async def generate_icp(env: Any, *, profile_id: str, prompt: str, title: str = "
     after repair: ...")` if both attempts fail to produce valid JSON with
     the expected shape.
     """
-    profile = await ProfilesRepo(D1(env.DB)).get(profile_id)
+    db = Database(env.DB)
+    profile = await ProfilesRepo(db).get(profile_id)
     if profile is None:
         raise ValueError("profile not found")
 
@@ -193,18 +193,14 @@ async def generate_icp(env: Any, *, profile_id: str, prompt: str, title: str = "
             operation="icp_generation",
         )
     except Exception as exc:
-        raise ValueError(f"LLM call failed for icp_generation: {exc}") from exc
+        raise ValueError(f"LLM call failed for icp_generation: {error_text(exc)}") from exc
 
     parsed: dict | None = None
     first_error: Exception | None = None
     try:
         candidate = extract_json(raw)
-        if not _shape_ok(candidate):
-            raise ValueError(
-                f"model response missing required keys {_REQUIRED_KEYS}"
-            )
-        parsed = candidate
-    except (ValueError, TypeError) as exc:
+        parsed = validate_icp_llm_output(candidate)
+    except (ValueError, TypeError, ValidationError) as exc:
         first_error = exc
 
     if parsed is None:
@@ -224,12 +220,8 @@ async def generate_icp(env: Any, *, profile_id: str, prompt: str, title: str = "
                 operation="icp_generation_repair",
             )
             candidate = extract_json(repaired_raw)
-            if not _shape_ok(candidate):
-                raise ValueError(
-                    f"repaired model response missing required keys {_REQUIRED_KEYS}"
-                )
-            parsed = candidate
-        except (ValueError, TypeError) as exc:
+            parsed = validate_icp_llm_output(candidate, repaired=True)
+        except (ValueError, TypeError, ValidationError) as exc:
             raise ValueError(f"ICP generation failed after repair: {exc}") from exc
 
     parsed["call_opener"] = _drop_noticed_sentences(
@@ -244,6 +236,6 @@ async def generate_icp(env: Any, *, profile_id: str, prompt: str, title: str = "
         suffix = "\u2026" if len(prompt) > 48 else ""
         title = f"{profile['name']} ICP \u2014 {prompt[:48]}{suffix}"
 
-    return await IcpsRepo(D1(env.DB)).create(
+    return await IcpsRepo(db).create(
         profile_id=profile_id, title=title, prompt=prompt, icp=parsed
     )

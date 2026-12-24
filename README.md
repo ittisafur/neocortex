@@ -96,8 +96,8 @@ brand guard + verify → deploy → smoke). Repo secrets required: `CLOUDFLARE_A
 
 - `GET /api/health` — service status + registered route modules
 - `POST /api/spike/workflow` — kicks off `SpikeWorkflow`, returns an `instance_id`
-- `POST /api/auth/seed` — one-time bootstrap of the admin user from `env.SEED_ADMIN_EMAIL`/`SEED_ADMIN_PASSWORD`; requires `Authorization: Bearer <SEED_ADMIN_PASSWORD>` (`SEED_ADMIN_PASSWORD` must be set via `wrangler secret put`; ignores request body by design — no public signup)
-- `POST /api/auth/login` / `GET /api/auth/me` / `POST /api/auth/logout`
+- `POST /api/auth/seed` — one-time bootstrap of the admin user from `env.SEED_ADMIN_EMAIL`/`SEED_ADMIN_PASSWORD`; requires `Authorization: Bearer <SEED_ADMIN_PASSWORD>` (`SEED_ADMIN_PASSWORD` must be set via `wrangler secret put`; ignores request body by design — no public signup). IP-rate-limited (10 / 60 s) with a seed-specific key so it does not share the login budget.
+- `POST /api/auth/login` / `GET /api/auth/me` / `POST /api/auth/logout` — login is rate-limited per client IP (10 / 60 s, `cf-connecting-ip` only) and per normalized email (20 / 60 s); blocked attempts return 429.
 - `GET /api/llm/budget` — today's per-provider usage against budget caps
 - `GET /` — SPA placeholder (real UI lands in Phase 4)
 

@@ -170,6 +170,8 @@ def world(monkeypatch):
     workers = sys.modules["workers"]
     monkeypatch.setattr(workers, "WorkerEntrypoint", _Entrypoint, raising=False)
     monkeypatch.setattr(workers, "WorkflowEntrypoint", _Entrypoint, raising=False)
+    if not hasattr(workers, "asgi"):
+        monkeypatch.setattr(workers, "asgi", SimpleNamespace(), raising=False)
     spec = importlib.util.spec_from_file_location("entry_e2e", _ROOT / "src/entry.py")
     w.entry = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(w.entry)

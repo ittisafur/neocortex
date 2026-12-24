@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any
 
 import pytest
+
+from sqlite_fakes import IcpGenerationDb as _FakeDB
 
 from neocortex.knowledge.icp_generation import extract_json, generate_icp, profile_to_context
 
@@ -123,30 +124,6 @@ _VALID_ICP_JSON = {
 }
 
 
-class _FakeResult:
-    def __init__(self, success: bool = True, results: list | None = None, meta: dict | None = None) -> None:
-        self.success = success
-        self.results = results if results is not None else []
-        self.meta = meta or {}
-
-
-class _FakeStmt:
-    def __init__(self, binding: "_FakeDB", sql: str) -> None:
-        self._binding = binding
-        self._sql = sql
-        self._params: tuple[Any, ...] = ()
-
-    def bind(self, *params: Any) -> "_FakeStmt":
-        self._params = params
-        return self
-
-    async def run(self) -> _FakeResult:
-        return self._binding._run(self._sql, self._params)
-
-    async def first(self):
-        return self._binding._first(self._sql, self._params)
-
-
 def _profile_row(profile_id: str, name: str = "Acme Plumbing") -> dict:
     now = datetime.now(timezone.utc).isoformat()
     return {
@@ -171,93 +148,6 @@ def _profile_row(profile_id: str, name: str = "Acme Plumbing") -> dict:
         "created_at": now,
         "updated_at": now,
     }
-
-
-class _FakeDB:
-    """Fake `env.DB` backing `ProfilesRepo.get`, `IcpsRepo.create/get`, the
-    `ChunksRepo.list_for_profile` query `search_knowledge` issues on its
-    keyword-fallback path, and `budget.record_usage`'s insert."""
-
-    def __init__(self, profiles: dict[str, dict] | None = None) -> None:
-        self.profiles = profiles or {}
-        self.icps: dict[str, dict] = {}
-        self.usage_rows: list[dict] = []
-
-    def prepare(self, sql: str) -> _FakeStmt:
-        return _FakeStmt(self, sql)
-
-    def _run(self, sql: str, params: tuple[Any, ...]) -> _FakeResult:
-        normalized = " ".join(sql.split()).upper()
-
-        if normalized.startswith("SELECT C.ID, C.TEXT, C.DOCUMENT_ID"):
-            return _FakeResult(results=[])  # no chunks in these tests
-
-        if normalized.startswith("SELECT CREDITS_USED, ESTIMATED_COST_USD"):
-            provider, created_at_like = params
-            prefix = str(created_at_like).rstrip("%")
-            rows = [
-                {
-                    "credits_used": row["credits_used"],
-                    "estimated_cost_usd": row["estimated_cost_usd"],
-                }
-                for row in self.usage_rows
-                if row["provider"] == provider
-                and str(row["created_at"]).startswith(prefix)
-            ]
-            return _FakeResult(results=rows)
-
-        if normalized.startswith("INSERT INTO ICPS"):
-            icp_id, profile_id, version, title, prompt, icp_json, created_at, updated_at = params
-            self.icps[icp_id] = {
-                "id": icp_id,
-                "profile_id": profile_id,
-                "version": version,
-                "status": "draft",
-                "title": title,
-                "prompt": prompt,
-                "icp_json": icp_json,
-                "approved_at": "",
-                "created_at": created_at,
-                "updated_at": updated_at,
-            }
-            return _FakeResult(meta={"changes": 1, "last_row_id": None})
-
-        if normalized.startswith("INSERT INTO PROVIDER_USAGE"):
-            row_id, provider, operation, credits, cost_usd, meta_json, created_at = params
-            self.usage_rows.append(
-                {
-                    "id": row_id,
-                    "provider": provider,
-                    "operation": operation,
-                    "credits_used": credits,
-                    "estimated_cost_usd": cost_usd,
-                    "meta_json": meta_json,
-                    "created_at": created_at,
-                }
-            )
-            return _FakeResult(meta={"changes": 1, "last_row_id": None})
-
-        raise NotImplementedError(f"_FakeDB._run doesn't know how to handle: {sql!r}")
-
-    def _first(self, sql: str, params: tuple[Any, ...]):
-        normalized = " ".join(sql.split()).upper()
-
-        if normalized.startswith("SELECT * FROM COMPANY_PROFILES WHERE ID"):
-            (profile_id,) = params
-            row = self.profiles.get(profile_id)
-            return dict(row) if row else None
-
-        if normalized.startswith("SELECT * FROM ICPS WHERE ID"):
-            (icp_id,) = params
-            row = self.icps.get(icp_id)
-            return dict(row) if row else None
-
-        if normalized.startswith("SELECT MAX(VERSION) AS MAX_V FROM ICPS WHERE PROFILE_ID"):
-            (profile_id,) = params
-            versions = [r["version"] for r in self.icps.values() if r["profile_id"] == profile_id]
-            return {"max_v": max(versions) if versions else None}
-
-        raise NotImplementedError(f"_FakeDB._first doesn't know how to handle: {sql!r}")
 
 
 class _FakeAI:
@@ -416,3 +306,35 @@ async def test_title_reaches_the_model(monkeypatch):
         env, profile_id="p1", prompt="Help with turnover", title="Texas Home Services"
     )
     assert "Operator title:\nTexas Home Services" in sent[0]
+
+
+@pytest.mark.asyncio
+async def test_generate_icp_llm_database_error_hides_sql(monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    import neocortex.knowledge.icp_generation as mod
+
+    leak = OperationalError(
+        "SELECT daily_cap FROM provider_usage",
+        {},
+        Exception("D1 Worker query failed: D1_ERROR: no"),
+    )
+
+    async def chat(*_a, **_kw):
+        raise leak
+
+    async def no_snippets(*_a, **_kw):
+        return {"snippets": mod.NO_COMPANY_INFO}
+
+    monkeypatch.setattr(mod, "chat_complete", chat)
+    monkeypatch.setattr(mod, "search_knowledge", no_snippets)
+    env = type("Env", (), {"DB": _FakeDB({"p1": _profile_row("p1")})})()
+
+    with pytest.raises(ValueError) as caught:
+        await mod.generate_icp(env, profile_id="p1", prompt="x")
+
+    message = str(caught.value)
+    assert message.startswith("LLM call failed for icp_generation:")
+    assert "D1 Worker query failed: D1_ERROR: no" in message
+    assert "SELECT daily_cap" not in message
+    assert "[SQL:" not in message

@@ -19,9 +19,11 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from neocortex.db.d1 import D1, _to_py
+from neocortex.db.d1 import _to_py
 from neocortex.db.repos.chunks import ChunksRepo
+from neocortex.db.session import Database
 from neocortex.knowledge.embeddings import embed_texts
+from neocortex.knowledge.schemas import VectorizeMatch, VectorizeMetadata, VectorizeQueryResult
 
 NO_COMPANY_INFO = "No approved company information found."
 
@@ -90,39 +92,44 @@ async def _vector_search(env: Any, profile_id: str, query: str, top_k: int) -> l
         return []
 
     result = _to_py(result)
-    matches = result.get("matches") if isinstance(result, dict) else getattr(result, "matches", None)
-    matches = _to_py(matches) or []
+    if not isinstance(result, dict):
+        result = {"matches": getattr(result, "matches", None)}
+    parsed = VectorizeQueryResult.model_validate(result)
+    matches = _to_py(parsed.matches) or []
 
     hits: list[dict] = []
-    for match in matches:
-        match = _to_py(match)
-        if isinstance(match, dict):
-            score = match.get("score", 0) or 0
-            chunk_id = match.get("id", "")
-            metadata = _to_py(match.get("metadata")) or {}
-        else:
-            score = getattr(match, "score", 0) or 0
-            chunk_id = getattr(match, "id", "")
-            metadata = _to_py(getattr(match, "metadata", None)) or {}
-
-        text = str(metadata.get("text", "")) if isinstance(metadata, dict) else str(
-            getattr(metadata, "text", "")
-        )
-        if not text.strip():
+    for raw_match in matches:
+        raw_match = _to_py(raw_match)
+        if not isinstance(raw_match, dict):
+            raw_match = {
+                "score": getattr(raw_match, "score", 0),
+                "id": getattr(raw_match, "id", ""),
+                "metadata": getattr(raw_match, "metadata", None),
+            }
+        match = VectorizeMatch.model_validate(raw_match)
+        metadata_raw = _to_py(match.metadata) or {}
+        if not isinstance(metadata_raw, dict):
+            metadata_raw = {
+                "text": getattr(metadata_raw, "text", ""),
+                "document_id": getattr(metadata_raw, "document_id", ""),
+                "profile_id": getattr(metadata_raw, "profile_id", ""),
+            }
+        metadata = VectorizeMetadata.model_validate(metadata_raw)
+        if not metadata.text.strip():
             continue
-        document_id = (
-            str(metadata.get("document_id", "")) if isinstance(metadata, dict) else str(
-                getattr(metadata, "document_id", "")
-            )
-        )
         hits.append(
-            {"text": text, "score": score, "chunk_id": chunk_id, "document_id": document_id}
+            {
+                "text": metadata.text,
+                "score": match.score,
+                "chunk_id": match.id,
+                "document_id": metadata.document_id,
+            }
         )
     return hits
 
 
 async def _keyword_search(env: Any, profile_id: str, query: str, top_k: int) -> list[dict]:
-    chunks = await ChunksRepo(D1(env.DB)).list_for_profile(profile_id)
+    chunks = await ChunksRepo(Database(env.DB)).list_for_profile(profile_id)
     scored = [
         {
             "text": chunk["text"],

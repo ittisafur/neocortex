@@ -15,7 +15,19 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy import create_engine, delete, select, update
+from sqlalchemy.engine import Engine
+from sqlalchemy.pool import StaticPool
+
 from neocortex.db.d1 import D1
+from neocortex.db.models import CompanyProfile, Icp, KnowledgeChunk, KnowledgeDocument
+from neocortex.db.session import Database, as_database, row_to_dict
+from neocortex.knowledge.schemas import (
+    DEFAULT_PROFILE_KIND,
+    PROFILE_KINDS,
+    normalize_kind,
+    parse_stored_json_list,
+)
 
 # Columns whose DB storage is a JSON-encoded string (`<name>_json`) but whose
 # public dict shape (returned to callers / serialized in HTTP responses) is
@@ -28,21 +40,6 @@ _JSON_FIELDS = (
     "qualification_questions",
     "objection_responses",
 )
-
-# What kind of seller a profile describes (`0013_profile_kind.sql`). Prompts
-# use it to choose "I" (freelancer) vs "we / our team" (agency) framing.
-PROFILE_KINDS = ("freelancer", "agency")
-DEFAULT_PROFILE_KIND = "freelancer"
-
-
-def normalize_kind(value: Any) -> str | None:
-    """Return the canonical kind for `value`, or None if it isn't one of
-    `PROFILE_KINDS` (case/whitespace-insensitive)."""
-    if not isinstance(value, str):
-        return None
-    kind = value.strip().lower()
-    return kind if kind in PROFILE_KINDS else None
-
 
 # Plain string columns that accept a partial-update override in `update()`.
 _STRING_FIELDS = (
@@ -63,6 +60,36 @@ _STRING_FIELDS = (
 )
 
 
+def bind_database(db: Any) -> Database:
+    """Accept `Database`, `D1`, a raw binding, or a sqlite test fake with `_conn`.
+
+    Kept until scout `FakeD1` exposes `sqlalchemy_engine`. Bindings that
+    implement `prepare()` keep the production D1 dialect.
+    """
+    target = db._db if isinstance(db, D1) else db
+    if (
+        not isinstance(target, Database)
+        and not isinstance(target, Engine)
+        and getattr(target, "sqlalchemy_engine", None) is None
+        and getattr(target, "_conn", None) is not None
+        and getattr(target, "prepare", None) is None
+    ):
+        conn = target._conn
+        engine = create_engine(
+            "sqlite://",
+            creator=lambda: conn,
+            poolclass=StaticPool,
+            isolation_level="AUTOCOMMIT",
+            hide_parameters=True,
+        )
+        engine.dialect.insert_returning = False
+        engine.dialect.update_returning = False
+        engine.dialect.delete_returning = False
+        engine.dialect.use_insertmanyvalues = False
+        target.sqlalchemy_engine = engine
+    return as_database(db)
+
+
 def _map_row(row: dict[str, Any]) -> dict[str, Any]:
     """Convert a raw `company_profiles` row into the public dict shape:
     `<field>_json` columns are parsed into `<field>` keys holding real
@@ -70,27 +97,33 @@ def _map_row(row: dict[str, Any]) -> dict[str, Any]:
     mapped = dict(row)
     for field in _JSON_FIELDS:
         raw = mapped.pop(f"{field}_json", "[]")
-        mapped[field] = json.loads(raw) if raw else []
+        mapped[field] = parse_stored_json_list(raw)
     mapped["kind"] = normalize_kind(mapped.get("kind")) or DEFAULT_PROFILE_KIND
     return mapped
 
 
+def _profile_dict(row: CompanyProfile) -> dict[str, Any]:
+    return _map_row(row_to_dict(row))
+
+
 class ProfilesRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = bind_database(db)
 
     async def list(self) -> list[dict[str, Any]]:
         """All profiles, newest `updated_at` first."""
-        rows = await self._db.all(
-            "SELECT * FROM company_profiles ORDER BY updated_at DESC"
-        )
-        return [_map_row(row) for row in rows]
+        with self._db.session() as session:
+            rows = session.scalars(
+                select(CompanyProfile).order_by(CompanyProfile.updated_at.desc())
+            ).all()
+            return [_profile_dict(row) for row in rows]
 
     async def get(self, profile_id: str) -> dict[str, Any] | None:
-        row = await self._db.first(
-            "SELECT * FROM company_profiles WHERE id = ?", profile_id
-        )
-        return _map_row(row) if row else None
+        with self._db.session() as session:
+            row = session.scalars(
+                select(CompanyProfile).where(CompanyProfile.id == profile_id)
+            ).first()
+            return _profile_dict(row) if row is not None else None
 
     async def create(
         self,
@@ -117,38 +150,34 @@ class ProfilesRepo:
         """Insert a new profile and return the created row via `get()`."""
         profile_id = "prof_" + uuid.uuid4().hex
         now = datetime.now(timezone.utc).isoformat()
-        await self._db.run(
-            """
-            INSERT INTO company_profiles (
-                id, name, description, service_areas, pricing, hours, guarantees,
-                benefits, booking_rules, prohibited_claims, sales_tone,
-                services_json, faqs_json, qualification_questions_json,
-                objection_responses_json, escalation_phone, escalation_email,
-                website_url, kind, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            profile_id,
-            name,
-            description,
-            service_areas,
-            pricing,
-            hours,
-            guarantees,
-            benefits,
-            booking_rules,
-            prohibited_claims,
-            sales_tone,
-            json.dumps(services or []),
-            json.dumps(faqs or []),
-            json.dumps(qualification_questions or []),
-            json.dumps(objection_responses or []),
-            escalation_phone,
-            escalation_email,
-            website_url,
-            kind,
-            now,
-            now,
-        )
+        with self._db.session() as session:
+            session.add(
+                CompanyProfile(
+                    id=profile_id,
+                    name=name,
+                    description=description,
+                    service_areas=service_areas,
+                    pricing=pricing,
+                    hours=hours,
+                    guarantees=guarantees,
+                    benefits=benefits,
+                    booking_rules=booking_rules,
+                    prohibited_claims=prohibited_claims,
+                    sales_tone=sales_tone,
+                    services_json=json.dumps(services or []),
+                    faqs_json=json.dumps(faqs or []),
+                    qualification_questions_json=json.dumps(
+                        qualification_questions or []
+                    ),
+                    objection_responses_json=json.dumps(objection_responses or []),
+                    escalation_phone=escalation_phone,
+                    escalation_email=escalation_email,
+                    website_url=website_url,
+                    kind=kind,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
         created = await self.get(profile_id)
         assert created is not None  # just inserted; must exist
         return created
@@ -172,38 +201,36 @@ class ProfilesRepo:
         }
         now = datetime.now(timezone.utc).isoformat()
 
-        await self._db.run(
-            """
-            UPDATE company_profiles SET
-                name = ?, description = ?, service_areas = ?, pricing = ?, hours = ?,
-                guarantees = ?, benefits = ?, booking_rules = ?, prohibited_claims = ?,
-                sales_tone = ?, services_json = ?, faqs_json = ?,
-                qualification_questions_json = ?, objection_responses_json = ?,
-                escalation_phone = ?, escalation_email = ?, website_url = ?,
-                kind = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            merged_strings["name"],
-            merged_strings["description"],
-            merged_strings["service_areas"],
-            merged_strings["pricing"],
-            merged_strings["hours"],
-            merged_strings["guarantees"],
-            merged_strings["benefits"],
-            merged_strings["booking_rules"],
-            merged_strings["prohibited_claims"],
-            merged_strings["sales_tone"],
-            json.dumps(merged_json["services"]),
-            json.dumps(merged_json["faqs"]),
-            json.dumps(merged_json["qualification_questions"]),
-            json.dumps(merged_json["objection_responses"]),
-            merged_strings["escalation_phone"],
-            merged_strings["escalation_email"],
-            merged_strings["website_url"],
-            merged_strings["kind"],
-            now,
-            profile_id,
-        )
+        with self._db.session() as session:
+            session.execute(
+                update(CompanyProfile)
+                .where(CompanyProfile.id == profile_id)
+                .values(
+                    name=merged_strings["name"],
+                    description=merged_strings["description"],
+                    service_areas=merged_strings["service_areas"],
+                    pricing=merged_strings["pricing"],
+                    hours=merged_strings["hours"],
+                    guarantees=merged_strings["guarantees"],
+                    benefits=merged_strings["benefits"],
+                    booking_rules=merged_strings["booking_rules"],
+                    prohibited_claims=merged_strings["prohibited_claims"],
+                    sales_tone=merged_strings["sales_tone"],
+                    services_json=json.dumps(merged_json["services"]),
+                    faqs_json=json.dumps(merged_json["faqs"]),
+                    qualification_questions_json=json.dumps(
+                        merged_json["qualification_questions"]
+                    ),
+                    objection_responses_json=json.dumps(
+                        merged_json["objection_responses"]
+                    ),
+                    escalation_phone=merged_strings["escalation_phone"],
+                    escalation_email=merged_strings["escalation_email"],
+                    website_url=merged_strings["website_url"],
+                    kind=merged_strings["kind"],
+                    updated_at=now,
+                )
+            )
         return await self.get(profile_id)
 
     async def delete(self, profile_id: str) -> bool:
@@ -224,14 +251,26 @@ class ProfilesRepo:
         existing = await self.get(profile_id)
         if existing is None:
             return False
-        await self._db.run(
-            "DELETE FROM knowledge_chunks WHERE profile_id = ?", profile_id
-        )
-        await self._db.run(
-            "DELETE FROM knowledge_documents WHERE profile_id = ?", profile_id
-        )
-        await self._db.run("DELETE FROM icps WHERE profile_id = ?", profile_id)
-        await self._db.run(
-            "DELETE FROM company_profiles WHERE id = ?", profile_id
-        )
+        with self._db.session() as session:
+            session.execute(
+                delete(KnowledgeChunk).where(KnowledgeChunk.profile_id == profile_id)
+            )
+            session.execute(
+                delete(KnowledgeDocument).where(
+                    KnowledgeDocument.profile_id == profile_id
+                )
+            )
+            session.execute(delete(Icp).where(Icp.profile_id == profile_id))
+            session.execute(
+                delete(CompanyProfile).where(CompanyProfile.id == profile_id)
+            )
         return True
+
+
+__all__ = [
+    "DEFAULT_PROFILE_KIND",
+    "PROFILE_KINDS",
+    "ProfilesRepo",
+    "bind_database",
+    "normalize_kind",
+]

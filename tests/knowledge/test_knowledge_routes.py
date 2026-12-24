@@ -7,287 +7,22 @@ module installed for this test package only).
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from neocortex.knowledge.routes import handle
+import sys
 
-_PROFILE_COLUMNS = (
-    "id",
-    "name",
-    "description",
-    "service_areas",
-    "pricing",
-    "hours",
-    "guarantees",
-    "benefits",
-    "booking_rules",
-    "prohibited_claims",
-    "sales_tone",
-    "services_json",
-    "faqs_json",
-    "qualification_questions_json",
-    "objection_responses_json",
-    "escalation_phone",
-    "escalation_email",
-    "website_url",
-    "kind",
-    "created_at",
-    "updated_at",
-)
+_API_TESTS = Path(__file__).resolve().parents[1] / "api"
+if str(_API_TESTS) not in sys.path:
+    sys.path.insert(0, str(_API_TESTS))
 
-_UPDATE_SET_COLUMNS = (
-    "name",
-    "description",
-    "service_areas",
-    "pricing",
-    "hours",
-    "guarantees",
-    "benefits",
-    "booking_rules",
-    "prohibited_claims",
-    "sales_tone",
-    "services_json",
-    "faqs_json",
-    "qualification_questions_json",
-    "objection_responses_json",
-    "escalation_phone",
-    "escalation_email",
-    "website_url",
-    "kind",
-    "updated_at",
-)
+from sqlite_fakes import KnowledgeSqlite as FakeD1
+from support import call as handle
 
-_DOC_COLUMNS = ("id", "profile_id", "filename", "r2_key", "content_type", "byte_size", "uploaded_at")
-
-_ICP_COLUMNS = ("id", "profile_id", "version", "title", "prompt", "icp_json", "created_at", "updated_at")
-
-_JOB_COLUMNS = (
-    "id",
-    "type",
-    "entity_type",
-    "entity_id",
-    "workflow_instance_id",
-    "payload_json",
-    "error",
-    "created_at",
-    "updated_at",
-)
-
-
-class _FakeD1Result:
-    def __init__(self, success: bool = True, results: list | None = None, meta: dict | None = None) -> None:
-        self.success = success
-        self.results = results if results is not None else []
-        self.meta = meta or {}
-
-
-class _FakeD1Stmt:
-    def __init__(self, binding: "FakeD1", sql: str) -> None:
-        self._binding = binding
-        self._sql = sql
-        self._params: tuple[Any, ...] = ()
-
-    def bind(self, *params: Any) -> "_FakeD1Stmt":
-        self._params = params
-        return self
-
-    async def run(self) -> _FakeD1Result:
-        return self._binding._run(self._sql, self._params)
-
-    async def first(self) -> dict | None:
-        return self._binding._first(self._sql, self._params)
-
-
-class FakeD1:
-    """Raw-binding-level fake for `env.DB` — just enough of the real D1
-    binding surface (`prepare().bind().run()/.first()`) to drive the real
-    `neocortex.db.d1.D1` wrapper (including its None-param guard) for every
-    query `ProfilesRepo`/`DocumentsRepo`/`IcpsRepo` issue — the three repos
-    `neocortex.knowledge.routes` constructs internally via `D1(env.DB)`.
-    Mirrors the `_FakeD1Binding` style in `tests/jobs/test_routes.py`.
-    """
-
-    def __init__(self) -> None:
-        self.profiles: dict[str, dict] = {}
-        self.documents: dict[str, dict] = {}
-        self.chunks: dict[str, dict] = {}
-        self.icps: dict[str, dict] = {}
-        self.jobs: dict[str, dict] = {}
-
-    def prepare(self, sql: str) -> _FakeD1Stmt:
-        return _FakeD1Stmt(self, sql)
-
-    def _assert_no_none(self, sql: str, params: tuple[Any, ...]) -> None:
-        for i, value in enumerate(params):
-            assert value is not None, f"FakeD1 received None at position {i} for SQL: {sql!r}"
-
-    def _run(self, sql: str, params: tuple[Any, ...]) -> _FakeD1Result:
-        self._assert_no_none(sql, params)
-        n = " ".join(sql.split()).upper()
-
-        if n.startswith("INSERT INTO COMPANY_PROFILES"):
-            row = dict(zip(_PROFILE_COLUMNS, params))
-            self.profiles[row["id"]] = row
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-        if n.startswith("UPDATE COMPANY_PROFILES SET"):
-            *set_values, profile_id = params
-            self.profiles[profile_id].update(dict(zip(_UPDATE_SET_COLUMNS, set_values)))
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-        if n.startswith("DELETE FROM COMPANY_PROFILES"):
-            (profile_id,) = params
-            self.profiles.pop(profile_id, None)
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-        if n.startswith("DELETE FROM KNOWLEDGE_CHUNKS WHERE PROFILE_ID") or n.startswith(
-            "DELETE FROM KNOWLEDGE_CHUNKS WHERE DOCUMENT_ID"
-        ):
-            key = "profile_id" if "PROFILE_ID" in n else "document_id"
-            (value,) = params
-            self.chunks = {cid: c for cid, c in self.chunks.items() if c[key] != value}
-            return _FakeD1Result(meta={"changes": 0, "last_row_id": None})
-        if n.startswith("DELETE FROM KNOWLEDGE_DOCUMENTS WHERE PROFILE_ID"):
-            (profile_id,) = params
-            self.documents = {d: r for d, r in self.documents.items() if r["profile_id"] != profile_id}
-            return _FakeD1Result(meta={"changes": 0, "last_row_id": None})
-        if n.startswith("DELETE FROM KNOWLEDGE_DOCUMENTS WHERE ID"):
-            (document_id,) = params
-            self.documents.pop(document_id, None)
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-        if n.startswith("DELETE FROM ICPS"):
-            (profile_id,) = params
-            self.icps = {i: r for i, r in self.icps.items() if r["profile_id"] != profile_id}
-            return _FakeD1Result(meta={"changes": 0, "last_row_id": None})
-
-        if n.startswith("INSERT INTO KNOWLEDGE_DOCUMENTS"):
-            row = dict(zip(_DOC_COLUMNS, params))
-            row.update({"status": "pending", "version": 1, "active": 1, "error": "", "processed_at": ""})
-            self.documents[row["id"]] = row
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-        if n.startswith("UPDATE KNOWLEDGE_DOCUMENTS SET R2_KEY"):
-            r2_key, document_id = params
-            self.documents[document_id]["r2_key"] = r2_key
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-        if n.startswith("UPDATE KNOWLEDGE_DOCUMENTS SET"):
-            document_id = params[-1]
-            row = self.documents[document_id]
-            i = 0
-            parts = n.split("UPDATE KNOWLEDGE_DOCUMENTS SET ", 1)[1].split(" WHERE ")[0]
-            for clause in [c.strip() for c in parts.split(",")]:
-                col = clause.split("=")[0].strip().lower()
-                if col == "version":
-                    row["version"] = row.get("version", 1) + 1
-                    continue
-                row[col] = params[i]
-                i += 1
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-
-        if n.startswith("INSERT INTO JOBS"):
-            (
-                job_id,
-                type_,
-                entity_type,
-                entity_id,
-                workflow_instance_id,
-                payload_json,
-                error,
-                created_at,
-                updated_at,
-            ) = params
-            self.jobs[job_id] = {
-                "id": job_id,
-                "type": type_,
-                "status": "queued",
-                "entity_type": entity_type,
-                "entity_id": entity_id,
-                "workflow_instance_id": workflow_instance_id,
-                "payload_json": payload_json,
-                "error": error,
-                "created_at": created_at,
-                "updated_at": updated_at,
-            }
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-        if n.startswith("UPDATE JOBS SET WORKFLOW_INSTANCE_ID"):
-            workflow_instance_id, updated_at, job_id = params
-            row = self.jobs[job_id]
-            row["workflow_instance_id"] = workflow_instance_id
-            row["updated_at"] = updated_at
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-        if n.startswith("UPDATE JOBS SET STATUS"):
-            status, error, updated_at, job_id = params
-            row = self.jobs[job_id]
-            row["status"] = status
-            row["error"] = error
-            row["updated_at"] = updated_at
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-
-        if n.startswith("INSERT INTO ICPS"):
-            row = dict(zip(_ICP_COLUMNS, params))
-            row["status"] = "draft"
-            row["approved_at"] = ""
-            self.icps[row["id"]] = row
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-        if n.startswith("UPDATE ICPS SET STATUS"):
-            status, approved_at, updated_at, icp_id = params
-            row = self.icps[icp_id]
-            row["status"] = status
-            row["approved_at"] = approved_at
-            row["updated_at"] = updated_at
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-
-        # SELECT queries issued via `D1.all()` also go through `stmt.run()`
-        # (see `neocortex.db.d1.D1.all`), so they're handled here too, not in
-        # `_first`.
-        if n.startswith("SELECT * FROM COMPANY_PROFILES ORDER BY UPDATED_AT"):
-            results = sorted(
-                (dict(r) for r in self.profiles.values()), key=lambda r: r["updated_at"], reverse=True
-            )
-            return _FakeD1Result(results=results)
-        if n.startswith("SELECT * FROM KNOWLEDGE_DOCUMENTS WHERE PROFILE_ID"):
-            (profile_id,) = params
-            results = sorted(
-                (dict(r) for r in self.documents.values() if r["profile_id"] == profile_id),
-                key=lambda r: r["uploaded_at"],
-                reverse=True,
-            )
-            return _FakeD1Result(results=results)
-        if n.startswith("SELECT * FROM ICPS WHERE PROFILE_ID"):
-            (profile_id,) = params
-            results = sorted(
-                (dict(r) for r in self.icps.values() if r["profile_id"] == profile_id),
-                key=lambda r: (r["version"], r["updated_at"]),
-                reverse=True,
-            )
-            return _FakeD1Result(results=results)
-        if n.startswith("SELECT * FROM ICPS ORDER BY UPDATED_AT"):
-            results = sorted((dict(r) for r in self.icps.values()), key=lambda r: r["updated_at"], reverse=True)
-            return _FakeD1Result(results=results)
-
-        raise NotImplementedError(f"FakeD1._run doesn't know how to handle: {sql!r}")
-
-    def _first(self, sql: str, params: tuple[Any, ...]) -> dict | None:
-        self._assert_no_none(sql, params)
-        n = " ".join(sql.split()).upper()
-
-        if n.startswith("SELECT * FROM COMPANY_PROFILES WHERE ID"):
-            (profile_id,) = params
-            row = self.profiles.get(profile_id)
-            return dict(row) if row else None
-        if n.startswith("SELECT * FROM KNOWLEDGE_DOCUMENTS WHERE ID"):
-            (document_id,) = params
-            row = self.documents.get(document_id)
-            return dict(row) if row else None
-        if n.startswith("SELECT * FROM ICPS WHERE ID"):
-            (icp_id,) = params
-            row = self.icps.get(icp_id)
-            return dict(row) if row else None
-        if n.startswith("SELECT MAX(VERSION) AS MAX_V FROM ICPS WHERE PROFILE_ID"):
-            (profile_id,) = params
-            versions = [r["version"] for r in self.icps.values() if r["profile_id"] == profile_id]
-            return {"max_v": max(versions) if versions else None}
-
-        raise NotImplementedError(f"FakeD1._first doesn't know how to handle: {sql!r}")
 
 
 class _FakeR2Object:
@@ -384,9 +119,12 @@ def _auth_headers(env: FakeEnv) -> dict[str, str]:
 @pytest.mark.asyncio
 async def test_unrecognized_path_falls_through_to_none():
     env = FakeEnv(FakeD1())
-    assert await handle(FakeRequest(), env, "/api/not-ours", "GET") is None
-    assert await handle(FakeRequest(), env, "/api/icps/generate", "POST") is None
-    assert await handle(FakeRequest(), env, "/api/profiles/prof_1/search", "POST") is None
+    other = await handle(FakeRequest(), env, "/api/not-ours", "GET")
+    assert other.status == 404
+    generate = await handle(FakeRequest(), env, "/api/icps/generate", "POST")
+    assert generate.status == 401
+    search = await handle(FakeRequest(), env, "/api/profiles/prof_1/search", "POST")
+    assert search.status == 404
 
 
 @pytest.mark.asyncio
@@ -1077,3 +815,171 @@ async def test_patch_document_reindex_only_without_meta_change():
     assert payload["document"]["version"] == 3
     assert payload["document"]["status"] == "ready"
     assert "job_id" in payload
+
+
+@pytest.mark.asyncio
+async def test_delete_document_leaves_an_unrelated_document_untouched():
+    db = FakeD1()
+    env = FakeEnv(db)
+    db.documents["doc_1"] = {
+        "id": "doc_1",
+        "profile_id": "prof_1",
+        "filename": "a.pdf",
+        "r2_key": "k/a",
+        "content_type": "application/pdf",
+        "byte_size": 10,
+        "status": "ready",
+        "version": 1,
+        "active": 1,
+        "error": "",
+        "uploaded_at": "2026-01-01T00:00:00+00:00",
+        "processed_at": "",
+    }
+    db.documents["doc_2"] = {
+        "id": "doc_2",
+        "profile_id": "prof_1",
+        "filename": "b.pdf",
+        "r2_key": "k/b",
+        "content_type": "application/pdf",
+        "byte_size": 10,
+        "status": "ready",
+        "version": 1,
+        "active": 1,
+        "error": "",
+        "uploaded_at": "2026-01-01T00:00:00+00:00",
+        "processed_at": "",
+    }
+
+    resp = await handle(FakeRequest(headers=_auth_headers(env)), env, "/api/documents/doc_1", "DELETE")
+
+    assert resp.status == 200
+    assert "doc_1" not in db.documents
+    assert db.documents["doc_2"]["filename"] == "b.pdf"
+
+
+@pytest.mark.asyncio
+async def test_patch_profile_leaves_an_unrelated_profile_untouched():
+    env = FakeEnv(FakeD1())
+    first = json.loads(
+        (await handle(FakeRequest(body={"name": "One"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")).body
+    )["profile"]
+    second = json.loads(
+        (await handle(FakeRequest(body={"name": "Two"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")).body
+    )["profile"]
+
+    resp = await handle(
+        FakeRequest(body={"name": "One renamed"}, headers=_auth_headers(env)),
+        env,
+        f"/api/profiles/{first['id']}",
+        "PATCH",
+    )
+
+    assert resp.status == 200
+    leftover = await handle(
+        FakeRequest(headers=_auth_headers(env)), env, f"/api/profiles/{second['id']}", "GET"
+    )
+    assert json.loads(leftover.body)["profile"]["name"] == "Two"
+
+
+@pytest.mark.asyncio
+async def test_upload_document_404_before_reading_an_invalid_body():
+    env = FakeEnv(FakeD1())
+
+    resp = await handle(
+        FakeRequest(body="{not json", headers=_auth_headers(env)),
+        env,
+        "/api/profiles/does-not-exist/documents",
+        "POST",
+    )
+
+    assert resp.status == 404
+    assert json.loads(resp.body) == {"ok": False, "error": "not found"}
+
+
+@pytest.mark.asyncio
+async def test_patch_document_404_before_reading_an_invalid_body():
+    env = FakeEnv(FakeD1())
+
+    resp = await handle(
+        FakeRequest(body="{not json", headers=_auth_headers(env)),
+        env,
+        "/api/documents/does-not-exist",
+        "PATCH",
+    )
+
+    assert resp.status == 404
+    assert json.loads(resp.body) == {"ok": False, "error": "not found"}
+
+
+@pytest.mark.asyncio
+async def test_patch_profile_null_is_not_treated_as_absent():
+    env = FakeEnv(FakeD1())
+    created = json.loads(
+        (
+            await handle(
+                FakeRequest(
+                    body={"name": "Acme", "description": "keep me"},
+                    headers=_auth_headers(env),
+                ),
+                env,
+                "/api/profiles",
+                "POST",
+            )
+        ).body
+    )["profile"]
+
+    with pytest.raises(Exception):
+        await handle(
+            FakeRequest(body={"description": None}, headers=_auth_headers(env)),
+            env,
+            f"/api/profiles/{created['id']}",
+            "PATCH",
+        )
+
+    fetched = await handle(
+        FakeRequest(headers=_auth_headers(env)),
+        env,
+        f"/api/profiles/{created['id']}",
+        "GET",
+    )
+    assert json.loads(fetched.body)["profile"]["description"] == "keep me"
+
+
+@pytest.mark.asyncio
+async def test_patch_document_list_profile_id_does_not_write_r2():
+    db = FakeD1()
+    env = FakeEnv(db)
+    prof_a = json.loads(
+        (await handle(FakeRequest(body={"name": "A"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")).body
+    )["profile"]["id"]
+    prof_b = json.loads(
+        (await handle(FakeRequest(body={"name": "B"}, headers=_auth_headers(env)), env, "/api/profiles", "POST")).body
+    )["profile"]["id"]
+    old_key = f"knowledge/{prof_a}/doc_1/file.pdf"
+    env.KNOWLEDGE.objects[old_key] = b"%PDF-bytes"
+    db.documents["doc_1"] = {
+        "id": "doc_1",
+        "profile_id": prof_a,
+        "filename": "file.pdf",
+        "r2_key": old_key,
+        "content_type": "application/pdf",
+        "byte_size": 10,
+        "status": "ready",
+        "version": 1,
+        "active": 1,
+        "error": "",
+        "uploaded_at": "2026-01-01T00:00:00+00:00",
+        "processed_at": "",
+    }
+
+    with pytest.raises(Exception):
+        await handle(
+            FakeRequest(body={"profile_id": [prof_b]}, headers=_auth_headers(env)),
+            env,
+            "/api/documents/doc_1",
+            "PATCH",
+        )
+
+    assert list(env.KNOWLEDGE.objects) == [old_key]
+    assert db.documents["doc_1"]["profile_id"] == prof_a
+    assert db.documents["doc_1"]["r2_key"] == old_key

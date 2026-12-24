@@ -15,133 +15,17 @@ regression in `ProfilesRepo` (accidentally defaulting an optional field to
 
 from __future__ import annotations
 
+import importlib.util
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from neocortex.db.repos.profiles import ProfilesRepo
+from sqlite_fakes import ProfileRepoDb as FakeD1
 
-_PROFILE_COLUMNS = (
-    "id",
-    "name",
-    "description",
-    "service_areas",
-    "pricing",
-    "hours",
-    "guarantees",
-    "benefits",
-    "booking_rules",
-    "prohibited_claims",
-    "sales_tone",
-    "services_json",
-    "faqs_json",
-    "qualification_questions_json",
-    "objection_responses_json",
-    "escalation_phone",
-    "escalation_email",
-    "website_url",
-    "kind",
-    "created_at",
-    "updated_at",
-)
-
-_UPDATE_SET_COLUMNS = (
-    "name",
-    "description",
-    "service_areas",
-    "pricing",
-    "hours",
-    "guarantees",
-    "benefits",
-    "booking_rules",
-    "prohibited_claims",
-    "sales_tone",
-    "services_json",
-    "faqs_json",
-    "qualification_questions_json",
-    "objection_responses_json",
-    "escalation_phone",
-    "escalation_email",
-    "website_url",
-    "kind",
-    "updated_at",
-)
-
-
-class FakeD1:
-    """Minimal in-memory stand-in for `neocortex.db.d1.D1`."""
-
-    def __init__(self) -> None:
-        self.rows: dict[str, dict] = {}
-        self.chunks: list[dict] = []
-        self.documents: list[dict] = []
-        self.icps: list[dict] = []
-
-    def _assert_no_none(self, sql: str, params: tuple[Any, ...]) -> None:
-        for i, value in enumerate(params):
-            assert value is not None, (
-                f"FakeD1 received None at position {i} for SQL: {sql!r} — "
-                "this would raise D1Error against the real D1 binding "
-                "(see neocortex.db.d1 module docstring)."
-            )
-
-    async def run(self, sql: str, *params: Any) -> dict:
-        self._assert_no_none(sql, params)
-        normalized = " ".join(sql.split()).upper()
-
-        if normalized.startswith("INSERT INTO COMPANY_PROFILES"):
-            row = dict(zip(_PROFILE_COLUMNS, params))
-            self.rows[row["id"]] = row
-            return {"changes": 1, "last_row_id": None}
-
-        if normalized.startswith("UPDATE COMPANY_PROFILES SET"):
-            *set_values, profile_id = params
-            row = self.rows[profile_id]
-            row.update(dict(zip(_UPDATE_SET_COLUMNS, set_values)))
-            return {"changes": 1, "last_row_id": None}
-
-        if normalized.startswith("DELETE FROM COMPANY_PROFILES"):
-            (profile_id,) = params
-            self.rows.pop(profile_id, None)
-            return {"changes": 1, "last_row_id": None}
-
-        if normalized.startswith("DELETE FROM KNOWLEDGE_CHUNKS"):
-            (profile_id,) = params
-            self.chunks = [c for c in self.chunks if c["profile_id"] != profile_id]
-            return {"changes": 0, "last_row_id": None}
-
-        if normalized.startswith("DELETE FROM KNOWLEDGE_DOCUMENTS"):
-            (profile_id,) = params
-            self.documents = [d for d in self.documents if d["profile_id"] != profile_id]
-            return {"changes": 0, "last_row_id": None}
-
-        if normalized.startswith("DELETE FROM ICPS"):
-            (profile_id,) = params
-            self.icps = [i for i in self.icps if i["profile_id"] != profile_id]
-            return {"changes": 0, "last_row_id": None}
-
-        raise NotImplementedError(f"FakeD1.run doesn't know how to handle: {sql!r}")
-
-    async def first(self, sql: str, *params: Any) -> dict | None:
-        self._assert_no_none(sql, params)
-        normalized = " ".join(sql.split()).upper()
-        if normalized.startswith("SELECT * FROM COMPANY_PROFILES WHERE ID"):
-            (profile_id,) = params
-            row = self.rows.get(profile_id)
-            return dict(row) if row else None
-        raise NotImplementedError(f"FakeD1.first doesn't know how to handle: {sql!r}")
-
-    async def all(self, sql: str, *params: Any) -> list[dict]:
-        self._assert_no_none(sql, params)
-        normalized = " ".join(sql.split()).upper()
-        if normalized.startswith("SELECT * FROM COMPANY_PROFILES ORDER BY UPDATED_AT"):
-            return sorted(
-                (dict(r) for r in self.rows.values()),
-                key=lambda r: r["updated_at"],
-                reverse=True,
-            )
-        raise NotImplementedError(f"FakeD1.all doesn't know how to handle: {sql!r}")
+from neocortex.db.repos.profiles import ProfilesRepo, _map_row, bind_database
+from neocortex.db.session import Database
 
 
 @pytest.mark.asyncio
@@ -265,17 +149,33 @@ async def test_delete_removes_profile_and_cascades_to_dependents():
     db = FakeD1()
     repo = ProfilesRepo(db)
     created = await repo.create(name="Acme")
-    db.chunks.append({"profile_id": created["id"]})
-    db.documents.append({"profile_id": created["id"]})
-    db.icps.append({"profile_id": created["id"]})
+    other = await repo.create(name="Other")
+    db.chunks.append({"id": "chk_gone", "profile_id": created["id"]})
+    db.documents.append({"id": "doc_gone", "profile_id": created["id"]})
+    db.icps.append({"id": "icp_gone", "profile_id": created["id"]})
+    db.chunks.append({"id": "chk_keep", "profile_id": other["id"]})
+    db.documents.append({"id": "doc_keep", "profile_id": other["id"]})
+    db.icps.append({"id": "icp_keep", "profile_id": other["id"]})
+    # Manual cascade must still run when SQLite/D1 FK enforcement is off.
+    db.disable_foreign_keys()
 
     deleted = await repo.delete(created["id"])
 
     assert deleted is True
     assert await repo.get(created["id"]) is None
-    assert db.chunks == []
-    assert db.documents == []
-    assert db.icps == []
+    remaining_chunks = {
+        row[0] for row in db._conn.execute("SELECT id FROM knowledge_chunks")
+    }
+    remaining_docs = {
+        row[0] for row in db._conn.execute("SELECT id FROM knowledge_documents")
+    }
+    remaining_icps = {row[0] for row in db._conn.execute("SELECT id FROM icps")}
+    assert remaining_chunks == {"chk_keep"}
+    assert remaining_docs == {"doc_keep"}
+    assert remaining_icps == {"icp_keep"}
+    leftover = await repo.get(other["id"])
+    assert leftover is not None
+    assert leftover["name"] == "Other"
 
 
 @pytest.mark.asyncio
@@ -313,12 +213,98 @@ async def test_kind_defaults_to_freelancer_and_round_trips_agency():
 
 
 @pytest.mark.asyncio
+async def test_update_leaves_an_unrelated_profile_untouched():
+    db = FakeD1()
+    repo = ProfilesRepo(db)
+    first = await repo.create(name="One")
+    second = await repo.create(name="Two")
+
+    await repo.update(first["id"], name="One renamed")
+
+    untouched = await repo.get(second["id"])
+    assert untouched is not None
+    assert untouched["name"] == "Two"
+
+
+@pytest.mark.asyncio
+async def test_delete_leaves_an_unrelated_profile_untouched():
+    db = FakeD1()
+    repo = ProfilesRepo(db)
+    first = await repo.create(name="One")
+    second = await repo.create(name="Two")
+    db.chunks.append({"id": "chk_two", "profile_id": second["id"]})
+    db.documents.append({"id": "doc_two", "profile_id": second["id"]})
+    db.icps.append({"id": "icp_two", "profile_id": second["id"]})
+
+    assert await repo.delete(first["id"]) is True
+    leftover = await repo.get(second["id"])
+    assert leftover is not None
+    assert leftover["name"] == "Two"
+    assert db._conn.execute(
+        "SELECT id FROM knowledge_chunks WHERE id = 'chk_two'"
+    ).fetchone()
+    assert db._conn.execute(
+        "SELECT id FROM knowledge_documents WHERE id = 'doc_two'"
+    ).fetchone()
+    assert db._conn.execute("SELECT id FROM icps WHERE id = 'icp_two'").fetchone()
+
+
+@pytest.mark.asyncio
+async def test_get_does_not_treat_a_list_or_object_as_an_id():
+    db = FakeD1()
+    repo = ProfilesRepo(db)
+    created = await repo.create(name="Acme")
+
+    for probe in ([created["id"]], {"id": created["id"]}):
+        try:
+            found = await repo.get(probe)
+        except Exception:
+            found = None
+        assert found is None
+
+
+@pytest.mark.asyncio
 async def test_row_without_kind_reads_as_freelancer():
     """Rows written before `0013_profile_kind.sql` (or a fake without the
     column) still read as the default kind."""
     db = FakeD1()
     repo = ProfilesRepo(db)
     created = await repo.create(name="Legacy Co")
-    db.rows[created["id"]].pop("kind")
+    row = dict(db.rows[created["id"]])
+    row.pop("kind")
 
-    assert (await repo.get(created["id"]))["kind"] == "freelancer"
+    assert _map_row(row)["kind"] == "freelancer"
+
+
+def test_knowledge_sqlite_engine_keeps_foreign_keys_on():
+    db = FakeD1()
+    enabled = db._conn.execute("PRAGMA foreign_keys").fetchone()[0]
+    assert enabled == 1
+
+
+def test_bind_database_does_not_hijack_a_d1_binding_with_prepare():
+    support_path = Path(__file__).resolve().parents[1] / "db" / "db_support.py"
+    spec = importlib.util.spec_from_file_location(
+        "neocortex_test_db_support_bind_database", support_path
+    )
+    support = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(support)
+
+    binding = support.make_d1_binding()
+    database = bind_database(binding)
+
+    assert isinstance(database, Database)
+    assert database._engine.dialect.name == "cloudflare_d1"
+    assert getattr(binding, "sqlalchemy_engine", None) is None
+
+
+@pytest.mark.asyncio
+async def test_bind_database_still_accepts_a_conn_only_fake():
+    class ConnOnly:
+        def __init__(self) -> None:
+            self._conn = FakeD1()._conn
+
+    repo = ProfilesRepo(ConnOnly())
+    created = await repo.create(name="Shim Co")
+    assert created["name"] == "Shim Co"

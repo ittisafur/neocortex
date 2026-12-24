@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from neocortex.knowledge.schemas import EmbeddingApiResult
+
 EMBEDDING_MODEL = "@cf/baai/bge-m3"
 
 
@@ -31,9 +33,9 @@ async def embed_texts(env: Any, texts: list[str]) -> list[list[float]]:
     if not texts:
         return []
     result = await env.AI.run(EMBEDDING_MODEL, {"text": texts})
-    data = getattr(result, "data", None)
-    if data is None and isinstance(result, dict):
-        data = result.get("data")
+    if not isinstance(result, dict):
+        result = {"data": getattr(result, "data", None)}
+    data = EmbeddingApiResult.model_validate(result).data
     to_py = getattr(data, "to_py", None)
     if callable(to_py):
         data = to_py()

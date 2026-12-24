@@ -165,6 +165,15 @@ class _Stmt:
 class _RawDB:
     def __init__(self, fake: FakeD1) -> None:
         self._conn = fake._conn
+        import importlib.util
+        from pathlib import Path
+
+        support_path = Path(__file__).resolve().parents[1] / "db" / "db_support.py"
+        spec = importlib.util.spec_from_file_location("neocortex_test_db_support_zadarma", support_path)
+        support = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(support)
+        self.sqlalchemy_engine = support.engine_from_connection(self._conn)
 
     def prepare(self, sql: str) -> _Stmt:
         return _Stmt(self._conn, sql)

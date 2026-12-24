@@ -13,6 +13,9 @@ from typing import Any
 
 import pytest
 
+
+from sqlite_fakes import IngestionDb as FakeD1Binding
+
 from neocortex.knowledge.ingestion import (
     chunk_text,
     document_object_key,
@@ -99,87 +102,6 @@ def test_document_object_key_keeps_already_safe_filename():
 # ---------------------------------------------------------------------------
 # process_document — fake env
 # ---------------------------------------------------------------------------
-
-
-class _FakeD1Result:
-    def __init__(self, success: bool = True, results: list | None = None, meta: dict | None = None) -> None:
-        self.success = success
-        self.results = results if results is not None else []
-        self.meta = meta or {}
-
-
-class _FakeD1Stmt:
-    def __init__(self, binding: "FakeD1Binding", sql: str) -> None:
-        self._binding = binding
-        self._sql = sql
-        self._params: tuple[Any, ...] = ()
-
-    def bind(self, *params: Any) -> "_FakeD1Stmt":
-        self._params = params
-        return self
-
-    async def run(self) -> _FakeD1Result:
-        return self._binding._run(self._sql, self._params)
-
-    async def first(self) -> dict | None:
-        return self._binding._first(self._sql, self._params)
-
-
-class FakeD1Binding:
-    """Raw-binding-level fake for `env.DB`, just enough for the exact
-    `DocumentsRepo`/`ChunksRepo` queries `process_document` issues."""
-
-    def __init__(self, document: dict) -> None:
-        self.documents: dict[str, dict] = {document["id"]: dict(document)}
-        self.chunks: dict[str, dict] = {}
-        self._chunk_seq = 0
-
-    def prepare(self, sql: str) -> _FakeD1Stmt:
-        return _FakeD1Stmt(self, sql)
-
-    def _assert_no_none(self, sql: str, params: tuple[Any, ...]) -> None:
-        for i, value in enumerate(params):
-            assert value is not None, f"None bound at position {i} for SQL: {sql!r}"
-
-    def _run(self, sql: str, params: tuple[Any, ...]) -> _FakeD1Result:
-        self._assert_no_none(sql, params)
-        n = " ".join(sql.split()).upper()
-
-        if n.startswith("UPDATE KNOWLEDGE_DOCUMENTS SET STATUS"):
-            status, error, processed_at, document_id = params
-            row = self.documents[document_id]
-            row["status"] = status
-            row["error"] = error
-            row["processed_at"] = processed_at
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-
-        if n.startswith("DELETE FROM KNOWLEDGE_CHUNKS WHERE DOCUMENT_ID"):
-            (document_id,) = params
-            self.chunks = {cid: c for cid, c in self.chunks.items() if c["document_id"] != document_id}
-            return _FakeD1Result(meta={"changes": 0, "last_row_id": None})
-
-        if n.startswith("INSERT INTO KNOWLEDGE_CHUNKS"):
-            chunk_id, document_id, profile_id, chunk_index, text, created_at = params
-            self.chunks[chunk_id] = {
-                "id": chunk_id,
-                "document_id": document_id,
-                "profile_id": profile_id,
-                "chunk_index": chunk_index,
-                "text": text,
-                "created_at": created_at,
-            }
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-
-        raise NotImplementedError(f"FakeD1Binding._run doesn't know how to handle: {sql!r}")
-
-    def _first(self, sql: str, params: tuple[Any, ...]) -> dict | None:
-        self._assert_no_none(sql, params)
-        n = " ".join(sql.split()).upper()
-        if n.startswith("SELECT * FROM KNOWLEDGE_DOCUMENTS WHERE ID"):
-            (document_id,) = params
-            row = self.documents.get(document_id)
-            return dict(row) if row else None
-        raise NotImplementedError(f"FakeD1Binding._first doesn't know how to handle: {sql!r}")
 
 
 class FakeR2Blob:
@@ -288,6 +210,26 @@ async def test_process_document_happy_path_marks_ready():
 
 
 @pytest.mark.asyncio
+async def test_process_document_reads_object_shaped_tomarkdown_results():
+    class _Converted:
+        format = "text"
+        error = None
+        data = _LONG_TEXT
+
+    doc = _base_document()
+    db = FakeD1Binding(doc)
+    r2 = FakeR2Bucket()
+    r2.objects[doc["r2_key"]] = FakeR2Object(b"%PDF-1.4 fake bytes")
+    ai = FakeAI(markdown_result=_Converted())
+    env = FakeEnv(db, r2, ai)
+
+    await process_document(env, doc["id"])
+
+    assert db.documents["doc_1"]["status"] == "ready"
+    assert len(db.chunks) > 0
+
+
+@pytest.mark.asyncio
 async def test_process_document_missing_document_returns_without_error():
     db = FakeD1Binding(_base_document())
     env = FakeEnv(db, FakeR2Bucket(), FakeAI())
@@ -371,3 +313,36 @@ async def test_process_document_toMarkdown_error_result_shape_marks_error():
 
     assert db.documents["doc_1"]["status"] == "error"
     assert "corrupt pdf" in db.documents["doc_1"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_process_document_database_error_does_not_include_sql(monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    import neocortex.knowledge.ingestion as ingestion
+
+    leak = OperationalError(
+        "INSERT INTO knowledge_chunks (id, document_id) VALUES (?, ?)",
+        {},
+        Exception("D1 Worker query failed: D1_ERROR: no"),
+    )
+
+    async def boom(*_args, **_kwargs):
+        raise leak
+
+    monkeypatch.setattr(ingestion.ChunksRepo, "replace_for_document", boom)
+
+    doc = _base_document()
+    db = FakeD1Binding(doc)
+    r2 = FakeR2Bucket()
+    r2.objects[doc["r2_key"]] = FakeR2Object(b"%PDF-1.4 fake bytes")
+    ai = FakeAI(markdown_result={"format": "text", "data": _LONG_TEXT})
+    env = FakeEnv(db, r2, ai)
+
+    with pytest.raises(RuntimeError) as caught:
+        await process_document(env, doc["id"])
+
+    message = str(caught.value)
+    assert "D1 Worker query failed: D1_ERROR: no" in message
+    assert "INSERT INTO knowledge_chunks" not in message
+    assert "[SQL:" not in message

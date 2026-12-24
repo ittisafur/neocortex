@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from scout_fakes import FakeRawD1Binding, _new_sqlite_conn
-from neocortex.scout.insights_routes import handle
+
+_API_TESTS = Path(__file__).resolve().parents[1] / "api"
+if str(_API_TESTS) not in sys.path:
+    sys.path.insert(0, str(_API_TESTS))
+
+from support import call as handle
 
 _ROOT = Path(__file__).resolve().parents[2]
 _SCOUT_AI_MIGRATION = _ROOT / "infra" / "migrations" / "0004_scout_ai.sql"
@@ -141,7 +147,9 @@ def _body(response: Any) -> dict:
 @pytest.mark.asyncio
 async def test_handle_returns_none_for_unowned_path():
     env = _FakeEnv()
-    assert await handle(_FakeRequest(), env, "/api/other", "GET") is None
+    response = await handle(_FakeRequest(), env, "/api/other", "GET")
+    assert response.status == 404
+    assert json.loads(response.body) == {"error": "not found", "path": "/api/other"}
 
 
 @pytest.mark.asyncio

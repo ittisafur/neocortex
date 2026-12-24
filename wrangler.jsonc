@@ -2,7 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "neocortex",
   "main": "src/entry.py",
-  "compatibility_date": "2025-09-01",
+  "compatibility_date": "2026-12-17",
   "compatibility_flags": ["python_workers", "python_workflows"],
   "limits": {
     "cpu_ms": 300000
@@ -26,6 +26,18 @@
     {
       "binding": "CACHE",
       "id": "4bf5d6d66959417a8d66df8388d946a9"
+    }
+  ],
+  "ratelimits": [
+    {
+      "name": "LOGIN_IP_LIMITER",
+      "namespace_id": "7403101",
+      "simple": {"limit": 10, "period": 60}
+    },
+    {
+      "name": "LOGIN_EMAIL_LIMITER",
+      "namespace_id": "7403102",
+      "simple": {"limit": 20, "period": 60}
     }
   ],
   "r2_buckets": [

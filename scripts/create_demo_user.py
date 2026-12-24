@@ -10,6 +10,7 @@ Usage:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import uuid
@@ -52,7 +53,7 @@ def main() -> None:
     now = datetime.now(timezone.utc).isoformat()
     expires = demo_expires_at_iso(now)
     user_id = uuid.uuid4().hex
-    pw_hash = hash_password(password)
+    pw_hash = asyncio.run(hash_password(password))
 
     subprocess.run(
         [

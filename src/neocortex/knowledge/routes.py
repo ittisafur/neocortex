@@ -12,45 +12,40 @@ Workflow job type (`neocortex.jobs.routes`) — this module only validates the
 upload, writes the R2 object, and kicks off that job. Semantic search and
 ICP generation (`POST /api/icps/generate`) are explicitly NOT handled here
 — they're built separately, later, in this same file, by someone else.
-Routing below is written to fall through to `None` cleanly for any
-path/method it doesn't recognize, so those additions are safe.
-
-Mirrors the route-module conventions in `neocortex.auth.routes` /
-`neocortex.llm.routes`: `handle(request, env, path, method) -> Response | None`,
-JSON responses via `Response(json.dumps(...), ...)`, and `_read_json_body`
-copied verbatim from `neocortex.auth.routes` (same Request shape tolerance).
 """
 
 from __future__ import annotations
 
 import base64
-import json
 from typing import Any
-from urllib.parse import parse_qs, urlparse
 
-from workers import Response
+from fastapi import Depends, Request
+from starlette.responses import Response
 
-from neocortex.auth.middleware import require_operator_auth
-from neocortex.db.d1 import D1
+from neocortex.api.deps import get_db, get_env, json_body, query_param, require_operator
+from neocortex.api.errors import ApiError, ErrorStyle, domain_router
+from neocortex.api.responses import json_response
 from neocortex.db.repos.documents import DocumentsRepo
-from neocortex.db.repos.icps import VALID_STATUSES, IcpsRepo
+from neocortex.db.repos.icps import IcpsRepo
 from neocortex.db.repos.jobs import JobsRepo
-from neocortex.db.repos.profiles import (
-    DEFAULT_PROFILE_KIND,
-    PROFILE_KINDS,
-    ProfilesRepo,
-    normalize_kind,
-)
+from neocortex.db.repos.profiles import ProfilesRepo
 from neocortex.knowledge.ingestion import _read_r2_object_bytes, document_object_key
+from neocortex.knowledge.schemas import (
+    CreateProfileBody,
+    KnowledgeIndexJobPayload,
+    PatchDocumentBody,
+    PatchProfileBody,
+    SetIcpStatusBody,
+    UploadDocumentBody,
+)
 
 # Port of `MAX_DOC_BYTES` in `atlas-legacy/src/services/knowledge.ts`.
 MAX_DOC_BYTES = 4 * 1024 * 1024
 
-
-def _json_response(body: dict[str, Any], status: int = 200) -> Response:
-    return Response(
-        json.dumps(body), status=status, headers={"content-type": "application/json"}
-    )
+router = domain_router(
+    errors=ErrorStyle(shape="ok_error"),
+    auth=require_operator,
+)
 
 
 async def _put_knowledge_object(env: Any, key: str, raw: bytes, content_type: str) -> None:
@@ -60,242 +55,123 @@ async def _put_knowledge_object(env: Any, key: str, raw: bytes, content_type: st
         await env.KNOWLEDGE.put(key, raw)
 
 
-async def _kickoff_knowledge_index(env: Any, document_id: str) -> str:
-    jobs = JobsRepo(D1(env.DB))
+async def _kickoff_knowledge_index(env: Any, db: Any, document_id: str) -> str:
+    payload = KnowledgeIndexJobPayload(document_id=document_id).model_dump()
+    jobs = JobsRepo(db)
     job_id = await jobs.create(
         type="knowledge_index",
         entity_type="document",
         entity_id=document_id,
-        payload={"document_id": document_id},
+        payload=payload,
     )
     if hasattr(env, "KNOWLEDGE_INDEX_WORKFLOW"):
         await jobs.start_workflow(
-            job_id, env.KNOWLEDGE_INDEX_WORKFLOW, {"document_id": document_id}
+            job_id, env.KNOWLEDGE_INDEX_WORKFLOW, payload
         )
     return job_id
 
 
-async def _read_json_body(request: Any) -> dict[str, Any]:
-    """Parse a JSON request body, tolerant of either Request API shape.
-
-    Copied from `neocortex.auth.routes._read_json_body`: `workers.Request.json()`
-    (python_modules/workers/request.py) always exists and is itself
-    implemented as `json.loads(await self.text())`, but we guard with
-    `getattr` in case a different Request shape is ever wired in here.
-    """
-    json_method = getattr(request, "json", None)
-    if callable(json_method):
-        return await json_method()
-    return json.loads(await request.text())
+async def _load_profile(profile_id: str, db: Any = Depends(get_db)) -> dict:
+    profile = await ProfilesRepo(db).get(profile_id)
+    if profile is None:
+        raise ApiError(404, {"ok": False, "error": "not found"})
+    return profile
 
 
-def _query_param(request: Any, name: str) -> str:
-    """Extract a single query-string parameter.
-
-    Nothing else in this codebase parses query strings yet (checked
-    `neocortex.auth.routes` and `neocortex.llm.routes` — neither does). This
-    mirrors `src/entry.py::_path_of`'s URL-shape tolerance (full URL string
-    vs. an object exposing attributes) and uses the same stdlib
-    `urllib.parse.urlparse` already imported there, paired with `parse_qs`.
-    Returns "" (never None) if the param is absent — consistent with this
-    codebase's "no None" convention for optional values.
-    """
-    url = getattr(request, "url", None)
-    raw = url if isinstance(url, str) else str(url) if url is not None else ""
-    query = urlparse(raw).query
-    values = parse_qs(query).get(name)
-    return values[0] if values else ""
+async def _load_document(document_id: str, db: Any = Depends(get_db)) -> dict:
+    doc = await DocumentsRepo(db).get(document_id)
+    if doc is None:
+        raise ApiError(404, {"ok": False, "error": "not found"})
+    return doc
 
 
-def _owns(path: str, method: str) -> bool:
-    if path == "/api/profiles":
-        return method in ("GET", "POST")
-
-    if path.startswith("/api/profiles/"):
-        rest = path.removeprefix("/api/profiles/")
-        parts = [p for p in rest.split("/") if p]
-        if len(parts) == 1:
-            return method in ("GET", "PATCH", "DELETE")
-        if len(parts) == 2 and parts[1] == "documents":
-            return method in ("GET", "POST")
-        return False
-
-    if path.startswith("/api/documents/"):
-        rest = path.removeprefix("/api/documents/")
-        if not rest or "/" in rest:
-            return False
-        return method in ("DELETE", "PATCH")
-
-    if path == "/api/icps" and method == "GET":
-        return True
-
-    if path.startswith("/api/icps/"):
-        rest = path.removeprefix("/api/icps/")
-        parts = [p for p in rest.split("/") if p]
-        if len(parts) == 1 and method == "GET":
-            return True
-        if len(parts) == 2 and parts[1] == "status" and method == "POST":
-            return True
-        return False
-
-    return False
+@router.get("/api/profiles")
+async def list_profiles(db: Any = Depends(get_db)) -> Response:
+    profiles = ProfilesRepo(db)
+    return json_response({"ok": True, "profiles": await profiles.list()})
 
 
-async def handle(request: Any, env: Any, path: str, method: str) -> Response | None:
-    """Dispatch a `/api/profiles/*`, `/api/documents/*`, or `/api/icps/*`
-    route owned by this phase, or return None so `src/entry.py`'s dispatch
-    loop can try the next module / fall through to 404 or ASSETS.
-    """
-    if not _owns(path, method):
-        return None
-
-    denied = await require_operator_auth(request, env)
-    if denied is not None:
-        return denied
-
-    if path == "/api/profiles":
-        if method == "GET":
-            return await _handle_list_profiles(env)
-        return await _handle_create_profile(request, env)
-
-    if path.startswith("/api/profiles/"):
-        rest = path.removeprefix("/api/profiles/")
-        parts = [p for p in rest.split("/") if p]
-
-        if len(parts) == 1:
-            profile_id = parts[0]
-            if method == "GET":
-                return await _handle_get_profile(env, profile_id)
-            if method == "PATCH":
-                return await _handle_update_profile(request, env, profile_id)
-            return await _handle_delete_profile(env, profile_id)
-
-        if len(parts) == 2 and parts[1] == "documents":
-            if method == "GET":
-                return await _handle_list_documents(env, parts[0])
-            return await _handle_upload_document(request, env, parts[0])
-
-        return None
-
-    if path.startswith("/api/documents/"):
-        rest = path.removeprefix("/api/documents/")
-        if method == "DELETE":
-            return await _handle_delete_document(env, rest)
-        return await _handle_patch_document(request, env, rest)
-
-    if path == "/api/icps" and method == "GET":
-        return await _handle_list_icps(request, env)
-
-    if path.startswith("/api/icps/"):
-        rest = path.removeprefix("/api/icps/")
-        parts = [p for p in rest.split("/") if p]
-
-        if len(parts) == 1 and method == "GET":
-            return await _handle_get_icp(env, parts[0])
-
-        if len(parts) == 2 and parts[1] == "status" and method == "POST":
-            return await _handle_set_icp_status(request, env, parts[0])
-
-        return None
-
-    return None
-
-
-_INVALID_KIND = "kind must be one of: " + ", ".join(PROFILE_KINDS)
-
-
-async def _handle_list_profiles(env: Any) -> Response:
-    profiles = ProfilesRepo(D1(env.DB))
-    return _json_response({"ok": True, "profiles": await profiles.list()})
-
-
-async def _handle_create_profile(request: Any, env: Any) -> Response:
-    try:
-        body = await _read_json_body(request)
-    except (ValueError, TypeError):
-        return _json_response({"ok": False, "error": "invalid json body"}, status=400)
-
-    name = (body or {}).get("name")
-    if not name:
-        return _json_response({"ok": False, "error": "name required"}, status=400)
-
-    kind = normalize_kind(body.get("kind", DEFAULT_PROFILE_KIND))
-    if kind is None:
-        return _json_response({"ok": False, "error": _INVALID_KIND}, status=400)
-
-    profiles = ProfilesRepo(D1(env.DB))
+@router.post("/api/profiles")
+async def create_profile(
+    body: CreateProfileBody = json_body(CreateProfileBody),
+    db: Any = Depends(get_db),
+) -> Response:
+    profiles = ProfilesRepo(db)
     created = await profiles.create(
-        name=name,
-        description=body.get("description", ""),
-        service_areas=body.get("service_areas", ""),
-        pricing=body.get("pricing", ""),
-        hours=body.get("hours", ""),
-        guarantees=body.get("guarantees", ""),
-        benefits=body.get("benefits", ""),
-        booking_rules=body.get("booking_rules", ""),
-        prohibited_claims=body.get("prohibited_claims", ""),
-        sales_tone=body.get("sales_tone", ""),
-        services=body.get("services"),
-        faqs=body.get("faqs"),
-        qualification_questions=body.get("qualification_questions"),
-        objection_responses=body.get("objection_responses"),
-        escalation_phone=body.get("escalation_phone", ""),
-        escalation_email=body.get("escalation_email", ""),
-        website_url=body.get("website_url", ""),
-        kind=kind,
+        name=body.name,
+        description=body.description,
+        service_areas=body.service_areas,
+        pricing=body.pricing,
+        hours=body.hours,
+        guarantees=body.guarantees,
+        benefits=body.benefits,
+        booking_rules=body.booking_rules,
+        prohibited_claims=body.prohibited_claims,
+        sales_tone=body.sales_tone,
+        services=body.services,
+        faqs=body.faqs,
+        qualification_questions=body.qualification_questions,
+        objection_responses=body.objection_responses,
+        escalation_phone=body.escalation_phone,
+        escalation_email=body.escalation_email,
+        website_url=body.website_url,
+        kind=body.kind,
     )
-    return _json_response({"ok": True, "profile": created}, status=201)
+    return json_response({"ok": True, "profile": created}, status=201)
 
 
-async def _handle_get_profile(env: Any, profile_id: str) -> Response:
-    profiles = ProfilesRepo(D1(env.DB))
+@router.get("/api/profiles/{profile_id}")
+async def get_profile(profile_id: str, db: Any = Depends(get_db)) -> Response:
+    profiles = ProfilesRepo(db)
     profile = await profiles.get(profile_id)
     if profile is None:
-        return _json_response({"ok": False, "error": "not found"}, status=404)
-    return _json_response({"ok": True, "profile": profile})
+        return json_response({"ok": False, "error": "not found"}, status=404)
+    return json_response({"ok": True, "profile": profile})
 
 
-async def _handle_update_profile(request: Any, env: Any, profile_id: str) -> Response:
-    try:
-        body = await _read_json_body(request)
-    except (ValueError, TypeError):
-        return _json_response({"ok": False, "error": "invalid json body"}, status=400)
-
-    patch = dict(body or {})
-    if "kind" in patch:
-        kind = normalize_kind(patch["kind"])
-        if kind is None:
-            return _json_response({"ok": False, "error": _INVALID_KIND}, status=400)
-        patch["kind"] = kind
-
-    profiles = ProfilesRepo(D1(env.DB))
+@router.patch("/api/profiles/{profile_id}")
+async def update_profile(
+    profile_id: str,
+    body: PatchProfileBody = json_body(PatchProfileBody),
+    db: Any = Depends(get_db),
+) -> Response:
+    patch = body.model_dump(exclude_unset=True)
+    profiles = ProfilesRepo(db)
     updated = await profiles.update(profile_id, **patch)
     if updated is None:
-        return _json_response({"ok": False, "error": "not found"}, status=404)
-    return _json_response({"ok": True, "profile": updated})
+        return json_response({"ok": False, "error": "not found"}, status=404)
+    return json_response({"ok": True, "profile": updated})
 
 
-async def _handle_delete_profile(env: Any, profile_id: str) -> Response:
-    profiles = ProfilesRepo(D1(env.DB))
+@router.delete("/api/profiles/{profile_id}")
+async def delete_profile(profile_id: str, db: Any = Depends(get_db)) -> Response:
+    profiles = ProfilesRepo(db)
     deleted = await profiles.delete(profile_id)
     if not deleted:
-        return _json_response({"ok": False, "error": "not found"}, status=404)
-    return _json_response({"ok": True})
+        return json_response({"ok": False, "error": "not found"}, status=404)
+    return json_response({"ok": True})
 
 
-async def _handle_list_documents(env: Any, profile_id: str) -> Response:
-    documents = DocumentsRepo(D1(env.DB))
-    return _json_response(
+@router.get("/api/profiles/{profile_id}/documents")
+async def list_documents(profile_id: str, db: Any = Depends(get_db)) -> Response:
+    documents = DocumentsRepo(db)
+    return json_response(
         {"ok": True, "documents": await documents.list(profile_id)}
     )
 
 
-async def _handle_upload_document(request: Any, env: Any, profile_id: str) -> Response:
+@router.post("/api/profiles/{profile_id}/documents")
+async def upload_document(
+    request: Request,
+    profile: dict = Depends(_load_profile),
+    body: UploadDocumentBody = json_body(UploadDocumentBody),
+    db: Any = Depends(get_db),
+) -> Response:
     """`POST /api/profiles/{id}/documents` — kicks off durable ingestion.
 
     Takes a JSON body (NOT multipart/form-data) on purpose: multipart
     parsing against this repo's Pyodide `Request` API has no precedent
-    anywhere else in this codebase (checked), while `_read_json_body` is
+    anywhere else in this codebase (checked), while JSON bodies are
     already proven to work for every other route in this file. Body shape:
 
         { "filename": "contract.pdf",
@@ -312,37 +188,29 @@ async def _handle_upload_document(request: Any, env: Any, profile_id: str) -> Re
     (UNVERIFIED `.create()` params shape — see final report) -> 201 with
     `{document, job_id}` for the caller to poll via `GET /api/jobs/{job_id}`.
     """
-    profiles = ProfilesRepo(D1(env.DB))
-    profile = await profiles.get(profile_id)
-    if profile is None:
-        return _json_response({"ok": False, "error": "not found"}, status=404)
-
-    try:
-        body = await _read_json_body(request)
-    except (ValueError, TypeError):
-        return _json_response({"ok": False, "error": "invalid json body"}, status=400)
-
-    body = body or {}
-    filename = body.get("filename")
-    content_base64 = body.get("content_base64")
+    filename = body.filename
+    content_base64 = body.content_base64
     if not filename or not content_base64:
-        return _json_response(
+        return json_response(
             {"ok": False, "error": "filename and content_base64 required"}, status=400
         )
 
     try:
         raw = base64.b64decode(content_base64)
     except (ValueError, TypeError):
-        return _json_response({"ok": False, "error": "content_base64 is not valid base64"}, status=400)
+        return json_response(
+            {"ok": False, "error": "content_base64 is not valid base64"}, status=400
+        )
 
     if len(raw) > MAX_DOC_BYTES:
-        return _json_response(
+        return json_response(
             {"ok": False, "error": f"file exceeds {MAX_DOC_BYTES} bytes"}, status=400
         )
 
-    content_type = body.get("content_type") or "application/octet-stream"
+    content_type = body.content_type or "application/octet-stream"
+    profile_id = profile["id"]
 
-    documents = DocumentsRepo(D1(env.DB))
+    documents = DocumentsRepo(db)
     # Placeholder r2_key — `document_object_key` needs the row's generated
     # id, which only exists after `create()`. Re-keyed immediately below.
     doc = await documents.create(
@@ -357,46 +225,47 @@ async def _handle_upload_document(request: Any, env: Any, profile_id: str) -> Re
     if final_key != doc["r2_key"]:
         await documents.set_r2_key(doc["id"], final_key)
 
-    # UNVERIFIED BINDING CALL SHAPE: `env.KNOWLEDGE.put()`'s documented JS
-    # API accepts an `httpMetadata: { contentType }` options object as a
-    # third positional/keyword arg; no R2 usage precedent elsewhere in
-    # this repo to confirm the exact Python call shape against. Flagged
-    # for live-deploy verification (same category as the other binding
-    # guesses in `neocortex.knowledge.ingestion`).
+    env = get_env(request)
     await _put_knowledge_object(env, final_key, raw, content_type)
 
-    job_id = await _kickoff_knowledge_index(env, doc["id"])
+    job_id = await _kickoff_knowledge_index(env, db, doc["id"])
 
     refreshed = await documents.get(doc["id"])
-    return _json_response({"ok": True, "document": refreshed, "job_id": job_id}, status=201)
+    return json_response(
+        {"ok": True, "document": refreshed, "job_id": job_id}, status=201
+    )
 
 
-async def _handle_patch_document(request: Any, env: Any, document_id: str) -> Response:
+@router.patch("/api/documents/{document_id}")
+async def patch_document(
+    request: Request,
+    document_id: str,
+    doc: dict = Depends(_load_document),
+    body: PatchDocumentBody = json_body(PatchDocumentBody),
+    db: Any = Depends(get_db),
+) -> Response:
     """`PATCH /api/documents/{id}` — edit metadata, move profile, replace bytes."""
-    documents = DocumentsRepo(D1(env.DB))
-    doc = await documents.get(document_id)
-    if doc is None:
-        return _json_response({"ok": False, "error": "not found"}, status=404)
+    documents = DocumentsRepo(db)
+    fields = body.model_fields_set
+    raw_body = body.model_dump()
 
-    try:
-        body = await _read_json_body(request)
-    except (ValueError, TypeError):
-        return _json_response({"ok": False, "error": "invalid json body"}, status=400)
+    new_filename = raw_body.get("filename") if "filename" in fields else doc["filename"]
+    if "filename" in fields and not new_filename:
+        return json_response(
+            {"ok": False, "error": "filename must be non-empty"}, status=400
+        )
 
-    body = body or {}
-    old_profile_id = doc["profile_id"]
-
-    new_filename = body.get("filename") if "filename" in body else doc["filename"]
-    if "filename" in body and not new_filename:
-        return _json_response({"ok": False, "error": "filename must be non-empty"}, status=400)
-
-    target_profile_id = body.get("profile_id") if "profile_id" in body else doc["profile_id"]
+    target_profile_id = (
+        raw_body.get("profile_id") if "profile_id" in fields else doc["profile_id"]
+    )
     if target_profile_id != doc["profile_id"]:
-        profiles = ProfilesRepo(D1(env.DB))
+        profiles = ProfilesRepo(db)
         if await profiles.get(target_profile_id) is None:
-            return _json_response({"ok": False, "error": "profile not found"}, status=404)
+            return json_response(
+                {"ok": False, "error": "profile not found"}, status=404
+            )
 
-    content_base64 = body.get("content_base64")
+    content_base64 = raw_body.get("content_base64")
     content_changed = content_base64 is not None
     raw: bytes | None = None
     content_type = doc["content_type"]
@@ -406,14 +275,20 @@ async def _handle_patch_document(request: Any, env: Any, document_id: str) -> Re
         try:
             raw = base64.b64decode(content_base64)
         except (ValueError, TypeError):
-            return _json_response(
-                {"ok": False, "error": "content_base64 is not valid base64"}, status=400
+            return json_response(
+                {"ok": False, "error": "content_base64 is not valid base64"},
+                status=400,
             )
         if len(raw) > MAX_DOC_BYTES:
-            return _json_response(
-                {"ok": False, "error": f"file exceeds {MAX_DOC_BYTES} bytes"}, status=400
+            return json_response(
+                {"ok": False, "error": f"file exceeds {MAX_DOC_BYTES} bytes"},
+                status=400,
             )
-        content_type = body.get("content_type") or doc["content_type"] or "application/octet-stream"
+        content_type = (
+            raw_body.get("content_type")
+            or doc["content_type"]
+            or "application/octet-stream"
+        )
         byte_size = len(raw)
 
     new_r2_key = document_object_key(target_profile_id, document_id, new_filename)
@@ -426,21 +301,22 @@ async def _handle_patch_document(request: Any, env: Any, document_id: str) -> Re
         or r2_key_changed
     )
 
-    if "reindex" in body:
-        do_reindex = bool(body["reindex"])
+    if "reindex" in fields:
+        do_reindex = bool(raw_body["reindex"])
     else:
         do_reindex = content_changed
 
     if not meta_changed and not do_reindex:
-        return _json_response({"ok": False, "error": "no updates"}, status=400)
+        return json_response({"ok": False, "error": "no updates"}, status=400)
 
+    env = get_env(request)
     if content_changed:
         assert raw is not None
         await _put_knowledge_object(env, new_r2_key, raw, content_type)
     elif r2_key_changed:
         obj = await env.KNOWLEDGE.get(doc["r2_key"])
         if obj is None:
-            return _json_response(
+            return json_response(
                 {"ok": False, "error": "document missing from storage"}, status=400
             )
         existing_bytes = await _read_r2_object_bytes(obj)
@@ -464,52 +340,50 @@ async def _handle_patch_document(request: Any, env: Any, document_id: str) -> Re
 
     response: dict[str, Any] = {"ok": True, "document": updated}
     if do_reindex:
-        response["job_id"] = await _kickoff_knowledge_index(env, document_id)
-    return _json_response(response)
+        response["job_id"] = await _kickoff_knowledge_index(env, db, document_id)
+    return json_response(response)
 
 
-async def _handle_delete_document(env: Any, document_id: str) -> Response:
-    documents = DocumentsRepo(D1(env.DB))
+@router.delete("/api/documents/{document_id}")
+async def delete_document(
+    document_id: str, db: Any = Depends(get_db)
+) -> Response:
+    documents = DocumentsRepo(db)
     doc = await documents.get(document_id)
     if doc is None:
-        return _json_response({"ok": False, "error": "not found"}, status=404)
+        return json_response({"ok": False, "error": "not found"}, status=404)
 
     # TODO(knowledge-pipeline): also delete the R2 object at doc["r2_key"]
     # once the R2 binding's exact Python API is confirmed (out of scope for
     # this phase — CRUD only).
     await documents.delete(document_id)
-    return _json_response({"ok": True})
+    return json_response({"ok": True})
 
 
-async def _handle_list_icps(request: Any, env: Any) -> Response:
-    profile_id = _query_param(request, "profile_id")
-    icps = IcpsRepo(D1(env.DB))
-    return _json_response({"ok": True, "icps": await icps.list(profile_id)})
+@router.get("/api/icps")
+async def list_icps(request: Request, db: Any = Depends(get_db)) -> Response:
+    profile_id = query_param(request, "profile_id")
+    icps = IcpsRepo(db)
+    return json_response({"ok": True, "icps": await icps.list(profile_id)})
 
 
-async def _handle_get_icp(env: Any, icp_id: str) -> Response:
-    icps = IcpsRepo(D1(env.DB))
+@router.get("/api/icps/{icp_id}")
+async def get_icp(icp_id: str, db: Any = Depends(get_db)) -> Response:
+    icps = IcpsRepo(db)
     icp = await icps.get(icp_id)
     if icp is None:
-        return _json_response({"ok": False, "error": "not found"}, status=404)
-    return _json_response({"ok": True, "icp": icp})
+        return json_response({"ok": False, "error": "not found"}, status=404)
+    return json_response({"ok": True, "icp": icp})
 
 
-async def _handle_set_icp_status(request: Any, env: Any, icp_id: str) -> Response:
-    try:
-        body = await _read_json_body(request)
-    except (ValueError, TypeError):
-        return _json_response({"ok": False, "error": "invalid json body"}, status=400)
-
-    status = (body or {}).get("status")
-    if status not in VALID_STATUSES:
-        return _json_response(
-            {"ok": False, "error": f"status must be one of {VALID_STATUSES}"},
-            status=400,
-        )
-
-    icps = IcpsRepo(D1(env.DB))
-    updated = await icps.set_status(icp_id, status)
+@router.post("/api/icps/{icp_id}/status")
+async def set_icp_status(
+    icp_id: str,
+    body: SetIcpStatusBody = json_body(SetIcpStatusBody),
+    db: Any = Depends(get_db),
+) -> Response:
+    icps = IcpsRepo(db)
+    updated = await icps.set_status(icp_id, body.status)
     if updated is None:
-        return _json_response({"ok": False, "error": "not found"}, status=404)
-    return _json_response({"ok": True, "icp": updated})
+        return json_response({"ok": False, "error": "not found"}, status=404)
+    return json_response({"ok": True, "icp": updated})

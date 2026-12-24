@@ -34,12 +34,16 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy.exc import DBAPIError
 from workers import Blob
 
-from neocortex.db.d1 import D1, _to_py
+from neocortex.db.d1 import _to_py
 from neocortex.db.repos.chunks import ChunksRepo
 from neocortex.db.repos.documents import DocumentsRepo
+from neocortex.db.session import Database
 from neocortex.knowledge.embeddings import embed_texts
+from neocortex.knowledge.errors import error_text
+from neocortex.knowledge.schemas import ToMarkdownResult
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -122,14 +126,16 @@ async def extract_text(env: Any, r2_object_bytes: bytes, filename: str, content_
     if not result:
         raise RuntimeError(f"AI.toMarkdown returned an empty result for {filename!r}")
 
-    if isinstance(result, dict):
-        fmt = result.get("format")
-        error = result.get("error")
-        data = result.get("data")
-    else:
-        fmt = getattr(result, "format", None)
-        error = getattr(result, "error", None)
-        data = getattr(result, "data", None)
+    if not isinstance(result, dict):
+        result = {
+            "format": getattr(result, "format", None),
+            "error": getattr(result, "error", None),
+            "data": getattr(result, "data", None),
+        }
+    parsed = ToMarkdownResult.model_validate(result)
+    fmt = parsed.format
+    error = parsed.error
+    data = parsed.data
 
     if fmt == "error":
         raise RuntimeError(f"AI.toMarkdown conversion failed for {filename!r}: {error or 'unknown error'}")
@@ -179,7 +185,16 @@ async def process_document(env: Any, document_id: str) -> None:
     real branching/error-handling logic lives here where it's unit-testable
     against a fake `env` with no Workflow runtime at all.
     """
-    documents = DocumentsRepo(D1(env.DB))
+    try:
+        await _process_document(env, document_id)
+    except DBAPIError as exc:
+        # `entry.py` stores `str(exc)` on the job; keep SQL out of that text.
+        raise RuntimeError(error_text(exc)) from exc
+
+
+async def _process_document(env: Any, document_id: str) -> None:
+    db = Database(env.DB)
+    documents = DocumentsRepo(db)
 
     doc = await documents.get(document_id)
     if doc is None:
@@ -199,7 +214,7 @@ async def process_document(env: Any, document_id: str) -> None:
     try:
         text = await extract_text(env, raw_bytes, doc["filename"], doc["content_type"])
     except Exception as exc:  # noqa: BLE001 - message surfaced to the document row
-        await documents.update_status(document_id, status="error", error=str(exc))
+        await documents.update_status(document_id, status="error", error=error_text(exc))
         return
 
     chunks = chunk_text(text)
@@ -209,7 +224,7 @@ async def process_document(env: Any, document_id: str) -> None:
         )
         return
 
-    chunk_ids = await ChunksRepo(D1(env.DB)).replace_for_document(
+    chunk_ids = await ChunksRepo(db).replace_for_document(
         document_id, doc["profile_id"], chunks
     )
 

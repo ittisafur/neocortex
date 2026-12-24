@@ -10,131 +10,9 @@ from typing import Any
 
 import pytest
 
+from sqlite_fakes import DocumentRepoDb as FakeD1
+
 from neocortex.db.repos.documents import DocumentsRepo
-
-_DOC_COLUMNS = (
-    "id",
-    "profile_id",
-    "filename",
-    "r2_key",
-    "content_type",
-    "byte_size",
-    "uploaded_at",
-)
-
-
-class FakeD1:
-    """Minimal in-memory stand-in for `neocortex.db.d1.D1`."""
-
-    def __init__(self) -> None:
-        self.rows: dict[str, dict] = {}
-        self.chunks: list[dict] = []
-
-    def _assert_no_none(self, sql: str, params: tuple[Any, ...]) -> None:
-        for i, value in enumerate(params):
-            assert value is not None, (
-                f"FakeD1 received None at position {i} for SQL: {sql!r} — "
-                "this would raise D1Error against the real D1 binding "
-                "(see neocortex.db.d1 module docstring)."
-            )
-
-    async def run(self, sql: str, *params: Any) -> dict:
-        self._assert_no_none(sql, params)
-        normalized = " ".join(sql.split()).upper()
-
-        if normalized.startswith("INSERT INTO KNOWLEDGE_DOCUMENTS"):
-            row = dict(zip(_DOC_COLUMNS, params))
-            row.update(
-                {
-                    "status": "pending",
-                    "version": 1,
-                    "active": 1,
-                    "error": "",
-                    "processed_at": "",
-                }
-            )
-            self.rows[row["id"]] = row
-            return {"changes": 1, "last_row_id": None}
-
-        if normalized.startswith("UPDATE KNOWLEDGE_DOCUMENTS SET STATUS"):
-            status, error, processed_at, document_id = params
-            row = self.rows[document_id]
-            row["status"] = status
-            row["error"] = error
-            row["processed_at"] = processed_at
-            return {"changes": 1, "last_row_id": None}
-
-        if normalized.startswith("UPDATE KNOWLEDGE_DOCUMENTS SET ACTIVE"):
-            active, document_id = params
-            self.rows[document_id]["active"] = active
-            return {"changes": 1, "last_row_id": None}
-
-        if normalized.startswith("UPDATE KNOWLEDGE_DOCUMENTS SET R2_KEY"):
-            r2_key, document_id = params
-            self.rows[document_id]["r2_key"] = r2_key
-            return {"changes": 1, "last_row_id": None}
-
-        if normalized.startswith("UPDATE KNOWLEDGE_DOCUMENTS SET"):
-            document_id = params[-1]
-            row = self.rows[document_id]
-            i = 0
-            parts = normalized.removeprefix("UPDATE KNOWLEDGE_DOCUMENTS SET ").split(" WHERE ")[0]
-            for clause in [c.strip() for c in parts.split(",")]:
-                col = clause.split("=")[0].strip().lower()
-                if col == "version":
-                    row["version"] = row.get("version", 1) + 1
-                    continue
-                row[col] = params[i]
-                i += 1
-            return {"changes": 1, "last_row_id": None}
-
-        if normalized.startswith("DELETE FROM KNOWLEDGE_CHUNKS"):
-            (document_id,) = params
-            self.chunks = [c for c in self.chunks if c["document_id"] != document_id]
-            return {"changes": 0, "last_row_id": None}
-
-        if normalized.startswith("DELETE FROM KNOWLEDGE_DOCUMENTS"):
-            (document_id,) = params
-            self.rows.pop(document_id, None)
-            return {"changes": 1, "last_row_id": None}
-
-        raise NotImplementedError(f"FakeD1.run doesn't know how to handle: {sql!r}")
-
-    async def first(self, sql: str, *params: Any) -> dict | None:
-        self._assert_no_none(sql, params)
-        normalized = " ".join(sql.split()).upper()
-        if normalized.startswith("SELECT * FROM KNOWLEDGE_DOCUMENTS WHERE ID"):
-            (document_id,) = params
-            row = self.rows.get(document_id)
-            return dict(row) if row else None
-        raise NotImplementedError(f"FakeD1.first doesn't know how to handle: {sql!r}")
-
-    async def all(self, sql: str, *params: Any) -> list[dict]:
-        self._assert_no_none(sql, params)
-        normalized = " ".join(sql.split()).upper()
-        if normalized.startswith(
-            "SELECT * FROM KNOWLEDGE_DOCUMENTS WHERE PROFILE_ID = ? AND ACTIVE = 1 AND STATUS = 'READY'"
-        ):
-            (profile_id,) = params
-            return sorted(
-                (
-                    dict(r)
-                    for r in self.rows.values()
-                    if r["profile_id"] == profile_id
-                    and r["active"] == 1
-                    and r["status"] == "ready"
-                ),
-                key=lambda r: r["uploaded_at"],
-                reverse=True,
-            )
-        if normalized.startswith("SELECT * FROM KNOWLEDGE_DOCUMENTS WHERE PROFILE_ID"):
-            (profile_id,) = params
-            return sorted(
-                (dict(r) for r in self.rows.values() if r["profile_id"] == profile_id),
-                key=lambda r: r["uploaded_at"],
-                reverse=True,
-            )
-        raise NotImplementedError(f"FakeD1.all doesn't know how to handle: {sql!r}")
 
 
 @pytest.mark.asyncio
@@ -216,12 +94,18 @@ async def test_delete_removes_document_and_its_chunks():
     db = FakeD1()
     repo = DocumentsRepo(db)
     created = await repo.create(profile_id="prof_1", filename="a.pdf", r2_key="k/a")
-    db.chunks.append({"document_id": created["id"]})
+    other = await repo.create(profile_id="prof_1", filename="b.pdf", r2_key="k/b")
+    db.chunks.append({"id": "chk_gone", "document_id": created["id"]})
+    db.chunks.append({"id": "chk_keep", "document_id": other["id"]})
 
     await repo.delete(created["id"])
 
     assert await repo.get(created["id"]) is None
-    assert db.chunks == []
+    remaining = {row[0] for row in db._conn.execute("SELECT id FROM knowledge_chunks")}
+    assert remaining == {"chk_keep"}
+    leftover = await repo.get(other["id"])
+    assert leftover is not None
+    assert leftover["filename"] == "b.pdf"
 
 
 @pytest.mark.asyncio
@@ -280,3 +164,121 @@ async def test_list_active_ready_only_returns_active_and_ready_documents():
     results = await repo.list_active_ready("prof_1")
 
     assert [d["id"] for d in results] == [ready["id"]]
+
+
+@pytest.mark.asyncio
+async def test_update_status_leaves_an_unrelated_document_untouched():
+    db = FakeD1()
+    repo = DocumentsRepo(db)
+    first = await repo.create(profile_id="prof_1", filename="a.pdf", r2_key="k/a")
+    second = await repo.create(profile_id="prof_1", filename="b.pdf", r2_key="k/b")
+
+    await repo.update_status(first["id"], status="ready")
+
+    leftover = await repo.get(second["id"])
+    assert leftover is not None
+    assert leftover["status"] == "pending"
+    assert leftover["filename"] == "b.pdf"
+
+
+@pytest.mark.asyncio
+async def test_delete_leaves_an_unrelated_document_untouched():
+    db = FakeD1()
+    repo = DocumentsRepo(db)
+    first = await repo.create(profile_id="prof_1", filename="a.pdf", r2_key="k/a")
+    second = await repo.create(profile_id="prof_1", filename="b.pdf", r2_key="k/b")
+    db.chunks.append({"id": "chk_keep", "document_id": second["id"]})
+
+    await repo.delete(first["id"])
+
+    leftover = await repo.get(second["id"])
+    assert leftover is not None
+    assert leftover["filename"] == "b.pdf"
+    assert db._conn.execute(
+        "SELECT id FROM knowledge_chunks WHERE id = 'chk_keep'"
+    ).fetchone()
+
+
+@pytest.mark.asyncio
+async def test_set_r2_key_leaves_an_unrelated_document_untouched():
+    db = FakeD1()
+    repo = DocumentsRepo(db)
+    first = await repo.create(profile_id="prof_1", filename="a.pdf", r2_key="k/a")
+    second = await repo.create(profile_id="prof_1", filename="b.pdf", r2_key="k/b")
+
+    await repo.set_r2_key(first["id"], "k/a-new")
+
+    assert (await repo.get(first["id"]))["r2_key"] == "k/a-new"
+    leftover = await repo.get(second["id"])
+    assert leftover is not None
+    assert leftover["r2_key"] == "k/b"
+
+
+@pytest.mark.asyncio
+async def test_list_orders_newest_uploaded_at_first():
+    db = FakeD1()
+    repo = DocumentsRepo(db)
+    older = await repo.create(profile_id="prof_a", filename="old.pdf", r2_key="k/old")
+    newer = await repo.create(profile_id="prof_a", filename="new.pdf", r2_key="k/new")
+    db._conn.execute(
+        "UPDATE knowledge_documents SET uploaded_at = ? WHERE id = ?",
+        ("2026-01-01T00:00:00+00:00", older["id"]),
+    )
+    db._conn.execute(
+        "UPDATE knowledge_documents SET uploaded_at = ? WHERE id = ?",
+        ("2026-01-02T00:00:00+00:00", newer["id"]),
+    )
+
+    listed = await repo.list("prof_a")
+
+    assert [d["id"] for d in listed] == [newer["id"], older["id"]]
+
+
+@pytest.mark.asyncio
+async def test_list_active_ready_orders_newest_uploaded_at_first():
+    db = FakeD1()
+    repo = DocumentsRepo(db)
+    older = await repo.create(profile_id="prof_1", filename="old.pdf", r2_key="k/old")
+    newer = await repo.create(profile_id="prof_1", filename="new.pdf", r2_key="k/new")
+    await repo.update_status(older["id"], status="ready")
+    await repo.update_status(newer["id"], status="ready")
+    db._conn.execute(
+        "UPDATE knowledge_documents SET uploaded_at = ? WHERE id = ?",
+        ("2026-01-01T00:00:00+00:00", older["id"]),
+    )
+    db._conn.execute(
+        "UPDATE knowledge_documents SET uploaded_at = ? WHERE id = ?",
+        ("2026-01-02T00:00:00+00:00", newer["id"]),
+    )
+
+    listed = await repo.list_active_ready("prof_1")
+
+    assert [d["id"] for d in listed] == [newer["id"], older["id"]]
+
+
+@pytest.mark.asyncio
+async def test_get_does_not_treat_a_list_or_object_as_an_id():
+    db = FakeD1()
+    repo = DocumentsRepo(db)
+    created = await repo.create(profile_id="prof_1", filename="a.pdf", r2_key="k/a")
+
+    for probe in ([created["id"]], {"id": created["id"]}):
+        try:
+            found = await repo.get(probe)
+        except Exception:
+            found = None
+        assert found is None
+
+
+@pytest.mark.asyncio
+async def test_update_meta_leaves_an_unrelated_document_untouched():
+    db = FakeD1()
+    repo = DocumentsRepo(db)
+    first = await repo.create(profile_id="prof_1", filename="a.pdf", r2_key="k/a")
+    second = await repo.create(profile_id="prof_1", filename="b.pdf", r2_key="k/b")
+
+    await repo.update_meta(first["id"], filename="renamed.pdf")
+
+    leftover = await repo.get(second["id"])
+    assert leftover is not None
+    assert leftover["filename"] == "b.pdf"

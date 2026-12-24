@@ -18,108 +18,39 @@ outside a Pyodide runtime.
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from neocortex.jobs.routes import handle
+_API_TESTS = Path(__file__).resolve().parents[1] / "api"
+if str(_API_TESTS) not in sys.path:
+    sys.path.insert(0, str(_API_TESTS))
 
+from support import call as handle
 
-class _FakeD1Result:
-    def __init__(self, success: bool = True, results: list | None = None, meta: dict | None = None) -> None:
-        self.success = success
-        self.results = results if results is not None else []
-        self.meta = meta or {}
-
-
-class _FakeD1Stmt:
-    def __init__(self, binding: "_FakeD1Binding", sql: str) -> None:
-        self._binding = binding
-        self._sql = sql
-        self._params: tuple[Any, ...] = ()
-
-    def bind(self, *params: Any) -> "_FakeD1Stmt":
-        self._params = params
-        return self
-
-    async def run(self) -> _FakeD1Result:
-        return self._binding._run(self._sql, self._params)
-
-    async def first(self) -> dict | None:
-        return self._binding._first(self._sql, self._params)
+_SUPPORT_PATH = Path(__file__).resolve().parents[1] / "db" / "db_support.py"
+_support_spec = importlib.util.spec_from_file_location("neocortex_test_db_support_jobs_routes", _SUPPORT_PATH)
+_support = importlib.util.module_from_spec(_support_spec)
+assert _support_spec.loader is not None
+_support_spec.loader.exec_module(_support)
 
 
 class _FakeD1Binding:
-    """Raw-binding-level fake for `env.DB` — just enough of the real D1
-    binding surface (`prepare().bind().run()/.first()`) to drive
-    `neocortex.db.d1.D1` for the exact queries `JobsRepo` issues."""
+    """Raw-binding-level fake for `env.DB`, rebuilt on sqlite + make_binding."""
 
     def __init__(self) -> None:
-        self.rows: dict[str, dict] = {}
+        engine = _support.make_engine()
+        self._inner = _support.make_binding(engine)
+        self.sqlalchemy_engine = engine
+        self._conn = self._inner._conn
+        self.rows = _support.SqliteTableMap(self._conn, "jobs")
 
-    def prepare(self, sql: str) -> _FakeD1Stmt:
-        return _FakeD1Stmt(self, sql)
-
-    def _assert_no_none(self, sql: str, params: tuple[Any, ...]) -> None:
-        for i, value in enumerate(params):
-            assert value is not None, f"None bound at position {i} for SQL: {sql!r}"
-
-    def _run(self, sql: str, params: tuple[Any, ...]) -> _FakeD1Result:
-        self._assert_no_none(sql, params)
-        normalized = " ".join(sql.split()).upper()
-
-        if normalized.startswith("INSERT INTO JOBS"):
-            (
-                job_id,
-                type_,
-                entity_type,
-                entity_id,
-                workflow_instance_id,
-                payload_json,
-                error,
-                created_at,
-                updated_at,
-            ) = params
-            self.rows[job_id] = {
-                "id": job_id,
-                "type": type_,
-                "status": "queued",
-                "entity_type": entity_type,
-                "entity_id": entity_id,
-                "workflow_instance_id": workflow_instance_id,
-                "payload_json": payload_json,
-                "error": error,
-                "created_at": created_at,
-                "updated_at": updated_at,
-            }
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-
-        if normalized.startswith("UPDATE JOBS SET WORKFLOW_INSTANCE_ID"):
-            workflow_instance_id, updated_at, job_id = params
-            row = self.rows[job_id]
-            row["workflow_instance_id"] = workflow_instance_id
-            row["updated_at"] = updated_at
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-
-        if normalized.startswith("UPDATE JOBS SET STATUS"):
-            status, error, updated_at, job_id = params
-            row = self.rows[job_id]
-            row["status"] = status
-            row["error"] = error
-            row["updated_at"] = updated_at
-            return _FakeD1Result(meta={"changes": 1, "last_row_id": None})
-
-        raise NotImplementedError(f"_FakeD1Binding._run doesn't know how to handle: {sql!r}")
-
-    def _first(self, sql: str, params: tuple[Any, ...]) -> dict | None:
-        self._assert_no_none(sql, params)
-        normalized = " ".join(sql.split()).upper()
-        if normalized.startswith("SELECT * FROM JOBS WHERE ID"):
-            (job_id,) = params
-            row = self.rows.get(job_id)
-            return dict(row) if row else None
-        raise NotImplementedError(f"_FakeD1Binding._first doesn't know how to handle: {sql!r}")
+    def prepare(self, sql: str):
+        return self._inner.prepare(sql)
 
 
 class _FakeStatusResult:
@@ -183,9 +114,18 @@ def _auth_headers(env: _FakeEnv) -> dict[str, str]:
 @pytest.mark.asyncio
 async def test_handle_returns_none_for_unowned_path():
     env = _FakeEnv()
-    assert await handle(_FakeRequest(), env, "/api/other/thing", "GET") is None
-    assert await handle(_FakeRequest(), env, "/api/jobs/", "GET") is None  # empty id
-    assert await handle(_FakeRequest(), env, "/api/jobs/abc/extra", "GET") is None  # deeper subpath
+    other = await handle(_FakeRequest(), env, "/api/other/thing", "GET")
+    assert other.status == 404
+    assert json.loads(other.body) == {"error": "not found", "path": "/api/other/thing"}
+    empty = await handle(_FakeRequest(), env, "/api/jobs/", "GET")  # empty id
+    assert empty.status == 404
+    assert json.loads(empty.body) == {"error": "not found", "path": "/api/jobs/"}
+    deeper = await handle(_FakeRequest(), env, "/api/jobs/abc/extra", "GET")  # deeper subpath
+    assert deeper.status == 404
+    assert json.loads(deeper.body) == {
+        "error": "not found",
+        "path": "/api/jobs/abc/extra",
+    }
 
 
 @pytest.mark.asyncio

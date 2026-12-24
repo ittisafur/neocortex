@@ -3,12 +3,16 @@ name = "neocortex"
 version = "0.1.0"
 description = "Neocortex — a GTM for freelancers: knowledge, leads, and voice in one Cloudflare Worker"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "fastapi>=0.168.4",
+    "python-multipart>=0.0.20",
+    "sqlalchemy-cloudflare-d1==0.4.2",
+]
 
 [dependency-groups]
 dev = [
-    "workers-py>=1.17.0",
-    "workers-runtime-sdk>=1.9.0",
+    "workers-py>=1.17.10",
+    "workers-runtime-sdk>=1.9.7",
     "httpx>=0.28.0",
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",

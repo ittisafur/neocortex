@@ -284,7 +284,7 @@ async def _session(env: _FakeEnv, user_id: str, role: str) -> dict[str, str]:
     db = D1(env.DB)
     await UsersRepo(db).create(
         id=user_id, email=f"{user_id}@example.com", name=user_id,
-        password_hash=hash_password("x"), role=role,
+        password_hash=await hash_password("x"), role=role,
     )
     token = f"sess-{user_id}"
     await SessionsRepo(db).create(user_id=user_id, token=token, expires_at=new_expiry())

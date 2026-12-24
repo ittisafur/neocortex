@@ -3,8 +3,7 @@
 This module is the one place any domain (Atlas/Scout/Voice, later) needs to
 touch to let a Cloudflare Workflow run be polled by a stable job id, instead
 of each domain reinventing a job-status endpoint. It generalizes the
-one-off `/api/spike/workflow` endpoint in `src/entry.py` (left untouched —
-see that file's docstring) into a reusable pattern:
+one-off `/api/spike/workflow` endpoint into a reusable pattern:
 
     POST /api/jobs/spike   -> creates a `jobs` row + a SPIKE_WORKFLOW
                               instance, links them, returns the job id.
@@ -13,19 +12,19 @@ see that file's docstring) into a reusable pattern:
                               the Workflow binding before responding.
 
 Only this module (within `neocortex.jobs`) imports `neocortex.db.d1` /
-`neocortex.db.repos.jobs` and `workers.Response` — kept lightweight and
-stdlib-only beyond those two in-repo imports so it's cheap for `entry.py`
-to lazily import per the cold-start budget explained in that file's
-docstring.
+`neocortex.db.repos.jobs` — kept lightweight beyond those in-repo imports.
 """
 
 from __future__ import annotations
 
 import json
 
-from workers import Response
+from fastapi import Depends, Request
+from starlette.responses import Response
 
-from neocortex.auth.middleware import require_operator_auth
+from neocortex.api.deps import get_db, get_env, require_operator
+from neocortex.api.errors import ErrorStyle, domain_router
+from neocortex.api.responses import json_response
 from neocortex.db.d1 import D1, _to_py
 from neocortex.db.repos.jobs import JobsRepo
 
@@ -58,42 +57,24 @@ _JOB_STATUS = {
 }
 _TERMINAL = ("completed", "failed")
 
-
-def _json_response(body: dict, status: int = 200) -> Response:
-    return Response(json.dumps(body), status=status, headers={"content-type": "application/json"})
-
-
-async def handle(request, env, path: str, method: str) -> Response | None:
-    """Dispatch a `/api/jobs/*` route, or return None if this module doesn't
-    own `path`/`method`, so `entry.py`'s dispatch loop can try the next
-    module."""
-    owned = False
-    if path == "/api/jobs/spike" and method == "POST":
-        owned = True
-    elif path.startswith("/api/jobs/") and method == "GET":
-        job_id = path.removeprefix("/api/jobs/")
-        if job_id and "/" not in job_id:
-            owned = True
-    if not owned:
-        return None
-
-    denied = await require_operator_auth(request, env)
-    if denied is not None:
-        return denied
-
-    if path == "/api/jobs/spike" and method == "POST":
-        return await _handle_create_spike_job(env)
-
-    job_id = path.removeprefix("/api/jobs/")
-    return await _handle_get_job(env, job_id)
+router = domain_router(
+    errors=ErrorStyle(shape="ok_error"),
+    auth=require_operator,
+)
 
 
-async def _handle_create_spike_job(env) -> Response:
+@router.post("/api/jobs/spike")
+async def create_spike_job(
+    request: Request, db: D1 = Depends(get_db)
+) -> Response:
     """Demonstrates the harness end-to-end for the `spike` job type."""
+    env = get_env(request)
     if not hasattr(env, "SPIKE_WORKFLOW"):
-        return _json_response({"ok": False, "error": "SPIKE_WORKFLOW binding missing"}, status=503)
+        return json_response(
+            {"ok": False, "error": "SPIKE_WORKFLOW binding missing"}, status=503
+        )
 
-    jobs = JobsRepo(D1(env.DB))
+    jobs = JobsRepo(db)
     job_id = await jobs.create(type="spike")
 
     instance = await env.SPIKE_WORKFLOW.create()
@@ -102,7 +83,9 @@ async def _handle_create_spike_job(env) -> Response:
     await jobs.set_workflow_instance(job_id, instance_id)
     await jobs.update_status(job_id, "running")
 
-    return _json_response({"ok": True, "job_id": job_id, "workflow_instance_id": instance_id})
+    return json_response(
+        {"ok": True, "job_id": job_id, "workflow_instance_id": instance_id}
+    )
 
 
 async def _live_workflow_status(env, job: dict) -> tuple[str, str]:
@@ -143,16 +126,20 @@ async def _live_workflow_status(env, job: dict) -> tuple[str, str]:
         return fallback
 
 
-async def _handle_get_job(env, job_id: str) -> Response:
-    jobs = JobsRepo(D1(env.DB))
+@router.get("/api/jobs/{job_id}")
+async def get_job(
+    job_id: str, request: Request, db: D1 = Depends(get_db)
+) -> Response:
+    jobs = JobsRepo(db)
     job = await jobs.get(job_id)
     if job is None:
-        return _json_response({"ok": False, "error": "not found"}, status=404)
+        return json_response({"ok": False, "error": "not found"}, status=404)
 
+    env = get_env(request)
     live_status, live_error = await _live_workflow_status(env, job)
     if live_status != job.get("status"):
         await jobs.update_status(job_id, live_status, error=live_error)
         job["status"] = live_status
         job["error"] = live_error
 
-    return _json_response({"ok": True, "job": job})
+    return json_response({"ok": True, "job": job})

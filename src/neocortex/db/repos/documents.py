@@ -14,23 +14,32 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import delete, select, update
+
+from neocortex.db.models import KnowledgeChunk, KnowledgeDocument
+from neocortex.db.repos.profiles import bind_database
+from neocortex.db.session import row_to_dict
 
 
 class DocumentsRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = bind_database(db)
 
     async def list(self, profile_id: str) -> list[dict[str, Any]]:
-        return await self._db.all(
-            "SELECT * FROM knowledge_documents WHERE profile_id = ? ORDER BY uploaded_at DESC",
-            profile_id,
-        )
+        with self._db.session() as session:
+            rows = session.scalars(
+                select(KnowledgeDocument)
+                .where(KnowledgeDocument.profile_id == profile_id)
+                .order_by(KnowledgeDocument.uploaded_at.desc())
+            ).all()
+            return [row_to_dict(row) for row in rows]
 
     async def get(self, document_id: str) -> dict[str, Any] | None:
-        return await self._db.first(
-            "SELECT * FROM knowledge_documents WHERE id = ?", document_id
-        )
+        with self._db.session() as session:
+            row = session.scalars(
+                select(KnowledgeDocument).where(KnowledgeDocument.id == document_id)
+            ).first()
+            return row_to_dict(row) if row is not None else None
 
     async def create(
         self,
@@ -52,21 +61,23 @@ class DocumentsRepo:
         """
         document_id = "doc_" + uuid.uuid4().hex
         now = datetime.now(timezone.utc).isoformat()
-        await self._db.run(
-            """
-            INSERT INTO knowledge_documents (
-                id, profile_id, filename, r2_key, content_type, byte_size,
-                status, version, active, error, uploaded_at, processed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 1, 1, '', ?, '')
-            """,
-            document_id,
-            profile_id,
-            filename,
-            r2_key,
-            content_type,
-            byte_size,
-            now,
-        )
+        with self._db.session() as session:
+            session.add(
+                KnowledgeDocument(
+                    id=document_id,
+                    profile_id=profile_id,
+                    filename=filename,
+                    r2_key=r2_key,
+                    content_type=content_type,
+                    byte_size=byte_size,
+                    status="pending",
+                    version=1,
+                    active=1,
+                    error="",
+                    uploaded_at=now,
+                    processed_at="",
+                )
+            )
         created = await self.get(document_id)
         assert created is not None  # just inserted; must exist
         return created
@@ -79,13 +90,12 @@ class DocumentsRepo:
         error: str = "",
         processed_at: str = "",
     ) -> None:
-        await self._db.run(
-            "UPDATE knowledge_documents SET status = ?, error = ?, processed_at = ? WHERE id = ?",
-            status,
-            error,
-            processed_at,
-            document_id,
-        )
+        with self._db.session() as session:
+            session.execute(
+                update(KnowledgeDocument)
+                .where(KnowledgeDocument.id == document_id)
+                .values(status=status, error=error, processed_at=processed_at)
+            )
 
     async def update_meta(
         self,
@@ -104,38 +114,30 @@ class DocumentsRepo:
         if existing is None:
             return None
 
-        sets: list[str] = []
-        params: list[Any] = []
-
+        values: dict[str, Any] = {}
         if filename is not None:
-            sets.append("filename = ?")
-            params.append(filename)
+            values["filename"] = filename
         if profile_id is not None:
-            sets.append("profile_id = ?")
-            params.append(profile_id)
+            values["profile_id"] = profile_id
         if content_type is not None:
-            sets.append("content_type = ?")
-            params.append(content_type)
+            values["content_type"] = content_type
         if byte_size is not None:
-            sets.append("byte_size = ?")
-            params.append(byte_size)
-            sets.append("status = ?")
-            params.append("pending")
-            sets.append("error = ?")
-            params.append("")
-            sets.append("version = version + 1")
+            values["byte_size"] = byte_size
+            values["status"] = "pending"
+            values["error"] = ""
+            values["version"] = KnowledgeDocument.version + 1
         if r2_key is not None:
-            sets.append("r2_key = ?")
-            params.append(r2_key)
+            values["r2_key"] = r2_key
 
-        if not sets:
+        if not values:
             return existing
 
-        params.append(document_id)
-        await self._db.run(
-            f"UPDATE knowledge_documents SET {', '.join(sets)} WHERE id = ?",
-            *params,
-        )
+        with self._db.session() as session:
+            session.execute(
+                update(KnowledgeDocument)
+                .where(KnowledgeDocument.id == document_id)
+                .values(**values)
+            )
         return await self.get(document_id)
 
     async def set_r2_key(self, document_id: str, r2_key: str) -> None:
@@ -148,34 +150,40 @@ class DocumentsRepo:
         — mirrors the `UPDATE knowledge_documents SET r2_key = ?` follow-up
         in `atlas-legacy/src/routes/knowledge.ts`'s upload handler.
         """
-        await self._db.run(
-            "UPDATE knowledge_documents SET r2_key = ? WHERE id = ?",
-            r2_key,
-            document_id,
-        )
+        with self._db.session() as session:
+            session.execute(
+                update(KnowledgeDocument)
+                .where(KnowledgeDocument.id == document_id)
+                .values(r2_key=r2_key)
+            )
 
     async def set_active(self, document_id: str, active: bool) -> None:
-        await self._db.run(
-            "UPDATE knowledge_documents SET active = ? WHERE id = ?",
-            1 if active else 0,
-            document_id,
-        )
+        with self._db.session() as session:
+            session.execute(
+                update(KnowledgeDocument)
+                .where(KnowledgeDocument.id == document_id)
+                .values(active=1 if active else 0)
+            )
 
     async def delete(self, document_id: str) -> None:
         """Delete a document's chunks, then the document row itself."""
-        await self._db.run(
-            "DELETE FROM knowledge_chunks WHERE document_id = ?", document_id
-        )
-        await self._db.run(
-            "DELETE FROM knowledge_documents WHERE id = ?", document_id
-        )
+        with self._db.session() as session:
+            session.execute(
+                delete(KnowledgeChunk).where(KnowledgeChunk.document_id == document_id)
+            )
+            session.execute(
+                delete(KnowledgeDocument).where(KnowledgeDocument.id == document_id)
+            )
 
     async def list_active_ready(self, profile_id: str) -> list[dict[str, Any]]:
-        return await self._db.all(
-            """
-            SELECT * FROM knowledge_documents
-            WHERE profile_id = ? AND active = 1 AND status = 'ready'
-            ORDER BY uploaded_at DESC
-            """,
-            profile_id,
-        )
+        with self._db.session() as session:
+            rows = session.scalars(
+                select(KnowledgeDocument)
+                .where(
+                    KnowledgeDocument.profile_id == profile_id,
+                    KnowledgeDocument.active == 1,
+                    KnowledgeDocument.status == "ready",
+                )
+                .order_by(KnowledgeDocument.uploaded_at.desc())
+            ).all()
+            return [row_to_dict(row) for row in rows]

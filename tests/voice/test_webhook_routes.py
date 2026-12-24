@@ -120,6 +120,14 @@ class _Stmt:
 class FakeRawD1Binding:
     def __init__(self, conn: sqlite3.Connection | None = None) -> None:
         self._conn = conn or _new_conn()
+        import importlib.util
+
+        support_path = _ROOT / "tests" / "db" / "db_support.py"
+        spec = importlib.util.spec_from_file_location("neocortex_test_db_support_webhook", support_path)
+        support = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(support)
+        self.sqlalchemy_engine = support.engine_from_connection(self._conn)
 
     def prepare(self, sql: str) -> _Stmt:
         return _Stmt(self._conn, sql)
@@ -284,7 +292,7 @@ async def test_notify_forbidden_for_operator(monkeypatch):
     await UsersRepo(db).create(
         id="u1",
         email="op@example.com",
-        password_hash=hash_password("x"),
+        password_hash=await hash_password("x"),
         role="operator",
     )
     await SessionsRepo(db).create(
@@ -316,7 +324,7 @@ async def test_notify_superadmin_sends(monkeypatch):
     await UsersRepo(db).create(
         id="u2",
         email="boss@example.com",
-        password_hash=hash_password("x"),
+        password_hash=await hash_password("x"),
         role="superadmin",
     )
     await SessionsRepo(db).create(
