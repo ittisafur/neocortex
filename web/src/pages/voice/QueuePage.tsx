@@ -3,6 +3,8 @@ import { useState } from "react";
 import { PageHeader } from "@/features/voice/PageHeader";
 import { errMessage } from "@/features/voice/err";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { DemoUnavailable } from "@/components/DemoUnavailable";
+import { useIsDemo } from "@/lib/useCurrentUser";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -35,12 +37,14 @@ function TaskCard({
   dialPending,
   dialError,
   dialTaskId,
+  isDemo,
 }: {
   task: CallTask;
   onDial: (id: string) => void;
   dialPending: boolean;
   dialError: unknown;
   dialTaskId: string | undefined;
+  isDemo: boolean;
 }) {
   const qc = useQueryClient();
   const [editing, setEditing] = useState(false);
@@ -190,7 +194,8 @@ function TaskCard({
               ) : null}
               {task.outcome ? <p>Outcome: {task.outcome}</p> : null}
               {task.error ? <p className="text-danger">{task.error}</p> : null}
-              {editable ? (
+              {editable && isDemo ? <DemoUnavailable className="pt-1 text-xs text-ink/55" /> : null}
+              {editable && !isDemo ? (
                 <div className="flex flex-wrap gap-2 pt-1">
                   <Button
                     type="button"
@@ -237,6 +242,7 @@ function TaskCard({
 
 export function QueuePage() {
   const qc = useQueryClient();
+  const isDemo = useIsDemo();
   const tasks = useQuery({
     queryKey: ["call-tasks"],
     queryFn: async () => {
@@ -280,6 +286,7 @@ export function QueuePage() {
             dialPending={dial.isPending}
             dialError={dial.isError ? dial.error : null}
             dialTaskId={dial.variables}
+            isDemo={isDemo}
           />
         ))}
       </div>

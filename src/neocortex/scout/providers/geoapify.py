@@ -22,6 +22,7 @@ from neocortex.scout.enrichment.types import ProviderRotateError, error_detail
 from neocortex.scout.free_tier import FREE_TIERS, is_configured, secret, spend
 from neocortex.scout.geo import country_name, to_iso2
 from neocortex.scout.normalize import normalize_domain
+from neocortex.scout.enrichment.schemas import GEOAPIFY_PLACE, parse_geoapify
 from neocortex.scout.providers.google_places import _city_pairs
 
 GEOCODE_URL = "https://api.geoapify.com/v1/geocode/search"
@@ -283,38 +284,41 @@ def match_industry(industry: str) -> tuple[str, str]:
 
 
 def _map_place(place: dict, industry: str, name_word: str) -> dict:
-    raw = obj(obj(place.get("datasource")).get("raw"))
-    name = text(place.get("name"))
-    if place.get("disused") is True or name_word not in name.lower():
+    parsed = GEOAPIFY_PLACE.validate_python(place)
+    datasource = parsed.datasource
+    raw = obj(obj(datasource).get("raw"))
+    name = text(parsed.name)
+    if parsed.disused is True or name_word not in name.lower():
         return {}
     website = next(
         (
             url
             for url in map(
-                text, (place.get("website"), raw.get("website"), raw.get("contact:website"))
+                text, (parsed.website, raw.get("website"), raw.get("contact:website"))
             )
             if url
         ),
         "",
     )
+    contact_phone = obj(parsed.contact).get("phone")
     phone = (
-        text(obj(place.get("contact")).get("phone"))
+        text(contact_phone)
         or text(raw.get("phone"))
         or text(raw.get("contact:phone"))
     )
-    categories = place.get("categories")
+    categories = parsed.categories
     return business(
         "geoapify",
-        place.get("place_id"),
+        parsed.place_id,
         name,
         website,
-        address=text(place.get("formatted")),
-        city=text(place.get("city")),
-        state=text(place.get("state_code")) or text(place.get("state")),
-        country=text(place.get("country_code")).upper(),
-        postal_code=text(place.get("postcode")),
-        latitude=number(place.get("lat")),
-        longitude=number(place.get("lon")),
+        address=text(parsed.formatted),
+        city=text(parsed.city),
+        state=text(parsed.state_code) or text(parsed.state),
+        country=text(parsed.country_code).upper(),
+        postal_code=text(parsed.postcode),
+        latitude=number(parsed.lat),
+        longitude=number(parsed.lon),
         # OpenStreetMap separates several numbers with ";".
         phone=phone.split(";")[0].strip(),
         industry=industry,
@@ -351,7 +355,7 @@ class GeoapifyProvider(BackupSource):
         data = await self._get(PLACES_URL, params, math.ceil(limit / PLACES_PER_CREDIT))
         return [
             _map_place(obj(feature.get("properties")), industry, name_word)
-            for feature in rows(data.get("features"))
+            for feature in rows(data.features)
         ]
 
     async def _area_id(self, city: str, state: str, country: str) -> str:
@@ -366,12 +370,15 @@ class GeoapifyProvider(BackupSource):
         if country:
             params["filter"] = f"countrycode:{country.lower()}"
         data = await self._get(GEOCODE_URL, params, 1)
-        match = next(iter(rows(data.get("results"))), {})
-        if country and text(match.get("country_code")).upper() != country:
+        match = next(iter(rows(data.results)), {})
+        parsed = match if not isinstance(match, dict) else match
+        country_code = parsed.get("country_code") if isinstance(parsed, dict) else getattr(parsed, "country_code", "")
+        place_id = parsed.get("place_id") if isinstance(parsed, dict) else getattr(parsed, "place_id", "")
+        if country and text(country_code).upper() != country:
             return ""
-        return text(match.get("place_id"))
+        return text(place_id)
 
-    async def _get(self, url: str, params: dict[str, str], credits: int) -> dict:
+    async def _get(self, url: str, params: dict[str, str], credits: int):
         api_key = self._api_key
         await spend(self._env, self.name, credits)
         res = await fetch(
@@ -381,4 +388,4 @@ class GeoapifyProvider(BackupSource):
             raise ProviderRotateError(
                 f"Geoapify HTTP {res.status}{await error_detail(res, api_key)}", res.status
             )
-        return obj(await res.json())
+        return parse_geoapify(await res.json())

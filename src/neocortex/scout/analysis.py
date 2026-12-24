@@ -12,75 +12,71 @@ status).
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import select
+
+from neocortex.db.models import Campaign, CampaignLead
 from neocortex.db.repos.business_research import BusinessResearchRepo
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
 from neocortex.db.repos.lead_scores import LeadScoresRepo
 from neocortex.db.repos.opportunities import OpportunitiesRepo
 from neocortex.db.repos.pain_points import PainPointsRepo
+from neocortex.db.session import Database
 from neocortex.llm.router import route
 from neocortex.scout.ai_analysis import analyze_website
 from neocortex.scout.lifecycle import QUALIFY_THRESHOLD, after_analysis
+from neocortex.scout.pipeline_schemas import (
+    AtlasIcpColumn,
+    load_json_list,
+    load_json_object,
+    load_signals,
+)
 from neocortex.scout.scoring import compute_transparent_score, icp_fit_with_review_cap
 
 
-async def _target_customer(db: D1, business_id: str) -> dict[str, Any]:
+async def _target_customer(db: Database, business_id: str) -> dict[str, Any]:
     """Who the lead's newest campaign is looking for: its ICP when it has one,
     otherwise the industry and description typed on the campaign."""
-    campaign = await db.first(
-        """
-        SELECT c.industry, c.description, c.atlas_icp_json
-        FROM campaign_leads cl JOIN campaigns c ON c.id = cl.campaign_id
-        WHERE cl.business_id = ? ORDER BY cl.added_at DESC LIMIT 1
-        """,
-        business_id,
-    )
-    if not campaign:
+    with db.session() as session:
+        row = session.execute(
+            select(Campaign.industry, Campaign.description, Campaign.atlas_icp_json)
+            .join(CampaignLead, Campaign.id == CampaignLead.campaign_id)
+            .where(CampaignLead.business_id == business_id)
+            .order_by(CampaignLead.added_at.desc())
+            .limit(1)
+        ).first()
+    if not row:
         return {}
-    try:
-        icp = json.loads(campaign.get("atlas_icp_json") or "{}")
-    except (TypeError, ValueError):
-        icp = {}
+    icp = AtlasIcpColumn.model_validate(load_json_object(row.atlas_icp_json or "{}"))
     target: dict[str, Any] = {
-        "campaign_industry": campaign.get("industry") or "",
-        "campaign_description": str(campaign.get("description") or "")[:600],
+        "campaign_industry": row.industry or "",
+        "campaign_description": str(row.description or "")[:600],
     }
-    if isinstance(icp, dict):
-        for key in (
-            "target_industries",
-            "geographies",
-            "company_size_signals",
-            "disqualifiers",
-        ):
-            if icp.get(key):
-                target[key] = icp[key]
+    for key in (
+        "target_industries",
+        "geographies",
+        "company_size_signals",
+        "disqualifiers",
+    ):
+        value = getattr(icp, key)
+        if value:
+            target[key] = value
     return {k: v for k, v in target.items() if v}
 
 
 
 def _signals_from_research(research: dict[str, Any]) -> dict[str, Any]:
-    raw = research.get("signals_json") or "{}"
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
-    except (TypeError, ValueError):
-        return {}
+    return load_signals(research.get("signals_json") or "{}")
 
 
 def _evidence_from_research(research: dict[str, Any], signals: dict[str, Any]) -> list[str]:
     evidence = signals.get("evidence")
     if isinstance(evidence, list):
         return [str(e) for e in evidence]
-    raw = research.get("evidence_json") or "[]"
-    try:
-        parsed = json.loads(raw)
-        return [str(e) for e in parsed] if isinstance(parsed, list) else []
-    except (TypeError, ValueError):
-        return []
+    parsed = load_json_list(research.get("evidence_json") or "[]")
+    return [str(e) for e in parsed]
 
 
 async def run_business_analysis(
@@ -92,7 +88,7 @@ async def run_business_analysis(
     no TTL cache in the TS source, so it always re-runs when called.
     """
     del force  # accepted for signature parity; no TTL gate in TS runAnalyze
-    db = D1(env.DB)
+    db = Database(env.DB)
     businesses = BusinessesRepo(db)
     research_repo = BusinessResearchRepo(db)
     pains = PainPointsRepo(db)

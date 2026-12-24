@@ -11,12 +11,15 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import select, update
+
+from neocortex.db.models import CallLog
+from neocortex.db.session import Database, row_to_dict
 
 
 class CallLogsRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def create(
         self,
@@ -32,58 +35,81 @@ class CallLogsRepo:
         """Insert a call log row (`POST /internal/calls`). Returns the row."""
         call_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
-        await self._db.run(
-            """
-            INSERT INTO call_logs (
-                id, phone_number, lead_name, outcome, reason,
-                duration_seconds, timestamp, transcript, room
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            call_id,
-            phone_number,
-            lead_name,
-            outcome,
-            reason,
-            duration_seconds,
-            now,
-            transcript,
-            room,
-        )
+        with self._db.session() as session:
+            session.add(
+                CallLog(
+                    id=call_id,
+                    phone_number=phone_number,
+                    lead_name=lead_name,
+                    outcome=outcome,
+                    reason=reason,
+                    duration_seconds=duration_seconds,
+                    timestamp=now,
+                    transcript=transcript,
+                    room=room,
+                )
+            )
         created = await self.get(call_id)
         assert created is not None
         return created
 
     async def get(self, call_id: str) -> dict[str, Any] | None:
-        return await self._db.first("SELECT * FROM call_logs WHERE id = ?", call_id)
+        if not isinstance(call_id, str):
+            return None
+        with self._db.session() as session:
+            row = session.scalars(select(CallLog).where(CallLog.id == call_id)).first()
+            return row_to_dict(row) if row is not None else None
 
     async def get_by_room(self, room: str) -> dict[str, Any] | None:
-        return await self._db.first(
-            """
-            SELECT * FROM call_logs
-            WHERE room = ?
-            ORDER BY timestamp DESC LIMIT 1
-            """,
-            room,
-        )
+        with self._db.session() as session:
+            row = session.scalars(
+                select(CallLog)
+                .where(CallLog.room == room)
+                .order_by(CallLog.timestamp.desc())
+                .limit(1)
+            ).first()
+            return row_to_dict(row) if row is not None else None
+
+    async def list_by_rooms(self, rooms: list[str]) -> dict[str, dict[str, Any]]:
+        """Newest call log per room. Chunks `IN` lists under D1's 100-param cap."""
+        wanted = [room for room in rooms if room]
+        if not wanted:
+            return {}
+        newest: dict[str, dict[str, Any]] = {}
+        chunk_size = 90
+        with self._db.session() as session:
+            for start in range(0, len(wanted), chunk_size):
+                chunk = wanted[start : start + chunk_size]
+                rows = session.scalars(
+                    select(CallLog)
+                    .where(CallLog.room.in_(chunk))
+                    .order_by(CallLog.timestamp.desc())
+                ).all()
+                for row in rows:
+                    mapped = row_to_dict(row)
+                    room = str(mapped.get("room") or "")
+                    if room and room not in newest:
+                        newest[room] = mapped
+        return newest
 
     async def list(self, *, page: int = 1, limit: int = 20) -> list[dict[str, Any]]:
         offset = max(0, (page - 1) * limit)
-        return await self._db.all(
-            """
-            SELECT * FROM call_logs
-            ORDER BY timestamp DESC LIMIT ? OFFSET ?
-            """,
-            limit,
-            offset,
-        )
+        with self._db.session() as session:
+            rows = session.scalars(
+                select(CallLog)
+                .order_by(CallLog.timestamp.desc())
+                .limit(limit)
+                .offset(offset)
+            ).all()
+            return [row_to_dict(row) for row in rows]
 
     async def set_outcome(self, call_id: str, *, outcome: str, reason: str) -> None:
-        await self._db.run(
-            "UPDATE call_logs SET outcome = ?, reason = ? WHERE id = ?",
-            outcome,
-            reason,
-            call_id,
-        )
+        with self._db.session() as session:
+            session.execute(
+                update(CallLog)
+                .where(CallLog.id == call_id)
+                .values(outcome=outcome, reason=reason)
+            )
 
     async def complete_by_room(
         self,
@@ -104,25 +130,21 @@ class CallLogsRepo:
         existing = await self.get_by_room(room) if room else None
         open_row = existing and not str(existing.get("outcome") or "").strip()
         if existing and open_row:
-            await self._db.run(
-                """
-                UPDATE call_logs SET
-                    phone_number = ?,
-                    lead_name = ?,
-                    outcome = ?,
-                    reason = ?,
-                    duration_seconds = ?,
-                    transcript = ?
-                WHERE id = ?
-                """,
-                phone_number or existing.get("phone_number") or "",
-                lead_name or existing.get("lead_name") or "",
-                outcome,
-                reason,
-                duration_seconds,
-                transcript,
-                existing["id"],
-            )
+            with self._db.session() as session:
+                session.execute(
+                    update(CallLog)
+                    .where(CallLog.id == existing["id"])
+                    .values(
+                        phone_number=phone_number
+                        or existing.get("phone_number")
+                        or "",
+                        lead_name=lead_name or existing.get("lead_name") or "",
+                        outcome=outcome,
+                        reason=reason,
+                        duration_seconds=duration_seconds,
+                        transcript=transcript,
+                    )
+                )
             updated = await self.get(existing["id"])
             assert updated is not None
             return updated

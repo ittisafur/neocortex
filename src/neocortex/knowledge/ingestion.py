@@ -14,7 +14,7 @@ Ported from `atlas-legacy/src/services/knowledge.ts`
 (`chunkText`/`processKnowledgeIndex`) and
 `atlas-legacy/src/db/documents.ts` (`knowledgeObjectKey`) — logic only,
 not code; adapted to this repo's conventions (`DocumentsRepo`/`ChunksRepo`,
-`neocortex.db.d1.D1`'s "never bind None" rule, `embed_texts`).
+the schema's "never bind None" rule, `embed_texts`).
 
 UNVERIFIED BINDING CALL SHAPES (flagged again at each call site below, and
 summarized in the final report) — same category as the D1/Workflow
@@ -37,13 +37,19 @@ from typing import Any
 from sqlalchemy.exc import DBAPIError
 from workers import Blob
 
-from neocortex.db.d1 import _to_py
 from neocortex.db.repos.chunks import ChunksRepo
 from neocortex.db.repos.documents import DocumentsRepo
 from neocortex.db.session import Database
 from neocortex.knowledge.embeddings import embed_texts
 from neocortex.knowledge.errors import error_text
 from neocortex.knowledge.schemas import ToMarkdownResult
+
+def _to_py(value: Any) -> Any:
+    to_py = getattr(value, "to_py", None)
+    if callable(to_py):
+        return to_py()
+    return value
+
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")

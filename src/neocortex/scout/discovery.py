@@ -42,12 +42,13 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from neocortex.db.d1 import D1
 from neocortex.db.repos.business_sources import BusinessSourcesRepo
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.campaign_leads import CampaignLeadsRepo
 from neocortex.db.repos.campaigns import CampaignsRepo
-from neocortex.obs import log_error
+from neocortex.db.session import Database
+from neocortex.obs import error_text, log_error
+from neocortex.scout.pipeline_schemas import DISCOVERY_CANDIDATE_ADAPTER
 from neocortex.scout.dedupe import find_duplicate_business_id
 from neocortex.scout.free_tier import FREE_TIERS, REFUSED, secret, void_rejected
 from neocortex.scout.gbp_claim import infer_claim_from_places_signals, scrape_gbp_claim_status
@@ -107,7 +108,7 @@ async def _find_businesses(
             )
         except Exception as exc:  # noqa: BLE001 - the next source may still answer
             log_error("discovery_source_failed", exc, provider=source.name)
-            failures.append(str(exc))
+            failures.append(error_text(exc))
             if getattr(exc, "status", None) in REFUSED and source.name in FREE_TIERS:
                 await void_rejected(env, source.name)
             continue
@@ -171,9 +172,10 @@ _CANDIDATE_NUMS = frozenset(
 
 
 def compact_candidate(item: dict[str, Any]) -> dict[str, Any]:
+    parsed = DISCOVERY_CANDIDATE_ADAPTER.validate_python(item)
     out: dict[str, Any] = {}
     for key in _CANDIDATE_KEYS:
-        value = item.get(key)
+        value = getattr(parsed, key)
         out[key] = (value or 0) if key in _CANDIDATE_NUMS else (value or "")
     return out
 
@@ -285,7 +287,7 @@ async def ingest_candidate(
     gbp_state: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
     """Create or link one candidate and attach it. A retry reuses the duplicate."""
-    db = D1(env.DB)
+    db = Database(env.DB)
     businesses = BusinessesRepo(db)
     sources = BusinessSourcesRepo(db)
     leads = CampaignLeadsRepo(db)
@@ -354,7 +356,7 @@ async def attach_spare_candidate(
     env: Any, campaign_id: str, item: dict[str, Any]
 ) -> dict[str, Any]:
     """Create, link and attach one spare. Safe if the workflow step retries."""
-    campaign = await CampaignsRepo(D1(env.DB)).get(campaign_id)
+    campaign = await CampaignsRepo(Database(env.DB)).get(campaign_id)
     industry = (campaign or {}).get("industry") or ""
     return await ingest_candidate(env, campaign_id, item, industry=industry)
 
@@ -382,7 +384,7 @@ async def run_campaign_discovery(
     earlier runs, and `"spare_candidates"` are compact dicts used only to
     replace an unreadable site (`DiscoveryWorkflow` runs one step per business).
     """
-    db = D1(env.DB)
+    db = Database(env.DB)
     campaigns = CampaignsRepo(db)
     businesses = BusinessesRepo(db)
     leads = CampaignLeadsRepo(db)

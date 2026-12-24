@@ -2,6 +2,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { PageHeader } from "@/features/voice/PageHeader";
 import { errMessage } from "@/features/voice/err";
+import { DemoUnavailable } from "@/components/DemoUnavailable";
+import { useIsDemo } from "@/lib/useCurrentUser";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -100,6 +102,7 @@ function isBangla(market: string, language: string): boolean {
 
 export function SettingsPage() {
   const qc = useQueryClient();
+  const isDemo = useIsDemo();
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
@@ -183,7 +186,7 @@ export function SettingsPage() {
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!current) return;
+    if (!current || isDemo) return;
     const form = new FormData(event.currentTarget);
     const slotRaw = String(form.get("slot_value_usd") || "").trim();
     let slot_value_usd: number | null = null;
@@ -241,6 +244,8 @@ export function SettingsPage() {
             </CardHeader>
             <CardContent>
               <form className="space-y-4" onSubmit={onSubmit} key={JSON.stringify(current)}>
+                {isDemo ? <DemoUnavailable /> : null}
+                <fieldset disabled={isDemo} className="space-y-4">
                 <div className="space-y-1.5">
                   <Label htmlFor="persona_name">Persona name</Label>
                   <Input
@@ -423,12 +428,13 @@ export function SettingsPage() {
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
-                  <Button type="submit" variant="accent" disabled={save.isPending}>
+                  <Button type="submit" variant="accent" disabled={isDemo || save.isPending}>
                     {save.isPending ? "Saving…" : "Save for next call"}
                   </Button>
                   {message ? <span className="text-sm text-ok">{message}</span> : null}
                   {error ? <span className="text-sm text-danger">{error}</span> : null}
                 </div>
+                </fieldset>
                 <p className="text-xs text-ink/45">
                   Market now: {market}
                   {unlocked ? "" : " · Bangla locked until English hello and booking pass"}

@@ -12,13 +12,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from neocortex.db.d1 import D1
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.call_tasks import CallTasksRepo
 from neocortex.db.repos.contacts import ContactsRepo
 from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
 from neocortex.db.repos.profiles import ProfilesRepo
+from neocortex.db.session import Database
 from neocortex.scout.compliance import can_ai_call, national_to_e164
+from neocortex.scout.schemas import DossierContact, DossierSnapshot
 
 
 def _contact_phones(
@@ -29,7 +30,8 @@ def _contact_phones(
     if dossier:
         contact = dossier.get("contact") or {}
         if isinstance(contact, dict):
-            phones.append(str(contact.get("phone") or "").strip())
+            parsed = DossierContact.model_validate(contact)
+            phones.append(str(parsed.phone or "").strip())
     return [p for p in phones if p]
 
 
@@ -46,9 +48,8 @@ def _contact_name(contacts: list[dict[str, Any]], dossier: dict[str, Any] | None
     if dossier:
         contact = dossier.get("contact") or {}
         if isinstance(contact, dict):
-            name = str(
-                contact.get("fullName") or contact.get("full_name") or ""
-            ).strip()
+            parsed = DossierContact.model_validate(contact)
+            name = str(parsed.fullName or parsed.full_name or "").strip()
             if name:
                 return name
     return ""
@@ -60,7 +61,8 @@ def _dossier_questions(dossier: dict[str, Any] | None) -> list:
     snapshot = dossier.get("icp_snapshot") or {}
     if not isinstance(snapshot, dict):
         return []
-    raw = snapshot.get("qualification_questions")
+    parsed = DossierSnapshot.model_validate(snapshot)
+    raw = parsed.qualification_questions
     if isinstance(raw, list):
         return [str(q) for q in raw]
     return []
@@ -98,7 +100,7 @@ async def handoff_to_voice(
     # dossier_id / campaign_id accepted for API compatibility; not stored on call_tasks.
     _ = (dossier_id, campaign_id)
 
-    db = D1(env.DB)
+    db = Database(env.DB)
     business = await BusinessesRepo(db).get(business_id)
     if business is None:
         raise ValueError("Business not found")

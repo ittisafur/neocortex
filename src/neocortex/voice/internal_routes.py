@@ -1,10 +1,4 @@
-"""Agent-facing `/internal/*` routes — port of sales-agent internal handlers.
-
-`async def handle(request, env, path, method) -> Response | None` matches
-`src/entry.py`'s dispatch convention. Wire with:
-
-    from neocortex.voice.internal_routes import handle as handle_voice_internal
-"""
+"""Agent-facing `/internal/*` routes — port of sales-agent internal handlers."""
 
 from __future__ import annotations
 
@@ -13,12 +7,14 @@ import json
 import re
 from datetime import datetime, timedelta
 from typing import Any
-from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
-from workers import Response
+from fastapi import Depends, Request
+from starlette.responses import Response
 
-from neocortex.db.d1 import D1
+from neocortex.api.deps import get_db, get_env, json_body, query_model, require_agent
+from neocortex.api.errors import ApiError, ErrorStyle, domain_router
+from neocortex.api.responses import json_response
 from neocortex.db.repos.appointments import AppointmentsRepo
 from neocortex.db.repos.call_logs import CallLogsRepo
 from neocortex.db.repos.call_tasks import CallTasksRepo
@@ -30,9 +26,9 @@ from neocortex.db.repos.profiles import ProfilesRepo
 from neocortex.db.repos.prompt_templates import PromptTemplatesRepo
 from neocortex.db.repos.recordings import RecordingsRepo
 from neocortex.db.repos.runtime_settings import RuntimeSettingsRepo
+from neocortex.obs import error_text
 from neocortex.knowledge.search import search_knowledge
 from neocortex.llm.prompts import BANGLA_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT
-from neocortex.voice.auth import require_agent_auth
 from neocortex.voice.gates import (
     bangla_lock_message,
     get_gates,
@@ -42,6 +38,19 @@ from neocortex.voice.gates import (
     wants_bangla,
 )
 from neocortex.voice.phone import to_e164
+from neocortex.voice.schemas import (
+    AppointmentCheckBody,
+    AppointmentCreateBody,
+    AppointmentNextBody,
+    ErrorLogBody,
+    GateReportBody,
+    InternalCallBody,
+    KnowledgeSearchBody,
+    MetricsBody,
+    ProfileQuery,
+    RecordingUploadBody,
+    RedialBody,
+)
 
 SETTING_KEYS = (
     "persona_name",
@@ -202,30 +211,8 @@ _ZONE_ALIASES = {
 }
 
 
-def _json(body: dict[str, Any] | Any, status: int = 200) -> Response:
-    return Response(
-        json.dumps(body), status=status, headers={"content-type": "application/json"}
-    )
-
-
-def _fail(detail: str, status: int = 400) -> Response:
-    return _json({"detail": detail}, status=status)
-
-
-async def _read_json_body(request: Any) -> dict[str, Any]:
-    json_method = getattr(request, "json", None)
-    if callable(json_method):
-        data = await json_method()
-    else:
-        data = json.loads(await request.text())
-    return data if isinstance(data, dict) else {}
-
-
-def _query_param(request: Any, name: str) -> str:
-    url = getattr(request, "url", None)
-    raw = url if isinstance(url, str) else str(url) if url is not None else ""
-    values = parse_qs(urlparse(raw).query).get(name)
-    return values[0] if values else ""
+def _fail(detail: str, status: int = 400) -> None:
+    raise ApiError(status, {"detail": detail})
 
 
 def _default_timezone(market: str) -> str:
@@ -271,7 +258,7 @@ def default_settings(env: Any) -> dict[str, Any]:
     }
 
 
-async def get_settings(db: D1, env: Any) -> dict[str, Any]:
+async def get_settings(db: Any, env: Any) -> dict[str, Any]:
     merged = default_settings(env)
     rows = await RuntimeSettingsRepo(db).list()
     for row in rows:
@@ -302,7 +289,9 @@ async def get_settings(db: D1, env: Any) -> dict[str, Any]:
 
 
 async def coerce_unlocked_settings(env: Any, settings: dict[str, Any]) -> dict[str, Any]:
-    state = await get_gates(D1(env.DB))
+    from neocortex.db.session import Database
+
+    state = await get_gates(Database(env.DB))
     if state["bangla_unlocked"] or not wants_bangla(
         settings.get("language"), settings.get("market")
     ):
@@ -338,7 +327,7 @@ def _template_body_ok(body: str) -> bool:
     )
 
 
-async def get_prompt_template(db: D1, language: str | None) -> str:
+async def get_prompt_template(db: Any, language: str | None) -> str:
     expected = _prompt_template_for(language)
     template_id = "bn-IN" if str(language or "").lower().startswith("bn") else "default"
     repo = PromptTemplatesRepo(db)
@@ -357,7 +346,7 @@ def agent_recording_key(room: str, kind: str, ext: str = "wav") -> str:
 
 
 async def next_available(
-    db: D1,
+    db: Any,
     date: str,
     time: str,
     *,
@@ -390,265 +379,275 @@ async def next_available(
     return "no open slots found in the next 7 days"
 
 
-async def handle(request: Any, env: Any, path: str, method: str) -> Response | None:
-    """Dispatch `/internal/*` agent routes, or None for unrelated paths."""
-    if not path.startswith("/internal/"):
-        return None
+router = domain_router(errors=ErrorStyle(shape="detail"), auth=require_agent)
 
-    denied = require_agent_auth(request, env)
-    if denied is not None:
-        return denied
+_CATCH_ALL_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 
-    db = D1(env.DB)
 
-    if path == "/internal/settings" and method == "GET":
-        settings = await coerce_unlocked_settings(env, await get_settings(db, env))
-        return _json(settings)
+async def _recordings_bound(request: Request) -> None:
+    if getattr(get_env(request), "RECORDINGS", None) is None:
+        _fail("R2 recordings bucket is not bound", 503)
 
-    if path == "/internal/prompt" and method == "GET":
-        settings = await coerce_unlocked_settings(env, await get_settings(db, env))
-        template = await get_prompt_template(db, settings.get("language"))
-        return _json({"template": template})
 
-    if path == "/internal/profile" and method == "GET":
-        profile_id = _query_param(request, "id")
-        if not profile_id:
-            return _fail("id is required")
-        profile = await ProfilesRepo(db).get(profile_id)
-        if not profile:
-            return _fail("unknown company profile", 404)
-        return _json(profile)
+async def _redial_dispatch_available() -> None:
+    try:
+        from neocortex.scout.compliance import CallBlockedError as _CallBlockedError
+        from neocortex.voice.dispatch import dispatch_outbound_call as _dispatch
+    except ImportError:
+        _fail("use /api/call via LiveKit dispatch module", 501)
+    _ = (_CallBlockedError, _dispatch)
 
-    if path == "/internal/knowledge/search" and method == "POST":
-        try:
-            body = await _read_json_body(request)
-        except (ValueError, TypeError):
-            return _fail("invalid json body")
-        profile_id = str(body.get("profile_id") or "").strip()
-        question = str(body.get("question") or "").strip()
-        if not profile_id or not question:
-            return _fail("profile_id and question required")
-        result = await search_knowledge(env, profile_id, question)
-        return _json({"text": result.get("snippets") or ""})
 
-    if path == "/internal/gates" and method == "POST":
-        try:
-            body = await _read_json_body(request)
-        except (ValueError, TypeError):
-            return _fail("invalid json body")
-        gate = str(body.get("gate") or "")
-        room = str(body.get("room") or "")
-        jake_voiced = bool(body.get("jake_voiced"))
-        if not is_gate_id(gate):
-            return _fail("invalid gate")
-        if not room.strip():
-            return _fail("String must contain at least 1 character(s)")
-        result = await report_gate(db, gate, room, jake_voiced)
-        if not result["ok"]:
-            return _fail(result.get("detail") or "gate not passed", 400)
-        return _json({"ok": True, **result["state"]})
+@router.get("/internal/settings")
+async def internal_settings(
+    request: Request, db: Any = Depends(get_db)
+) -> Response:
+    env = get_env(request)
+    settings = await coerce_unlocked_settings(env, await get_settings(db, env))
+    return json_response(settings)
 
-    if path == "/internal/metrics" and method == "POST":
-        try:
-            body = await _read_json_body(request)
-        except (ValueError, TypeError):
-            return _fail("invalid json body")
-        await LatencyMetricsRepo(db).create(
-            type=str(body.get("type") or ""),
-            reply_gap_ms=float(body.get("reply_gap_ms") or 0),
-            speech_ms=float(body.get("speech_ms") or 0),
-            completion_tokens=int(body.get("completion_tokens") or 0),
-            prompt_tokens=int(body.get("prompt_tokens") or 0),
-        )
-        return _json({"ok": True})
 
-    if path == "/internal/appointments" and method == "POST":
-        try:
-            body = await _read_json_body(request)
-        except (ValueError, TypeError):
-            return _fail("invalid json body")
-        created = await AppointmentsRepo(db).create(
-            name=str(body.get("name") or ""),
-            phone=str(body.get("phone") or ""),
-            date=str(body.get("date") or ""),
-            time=str(body.get("time") or ""),
-            service=str(body.get("service") or ""),
-            tz=str(body.get("timezone") or ""),
-        )
-        return _json({"booking_id": str(created["id"])[:8].upper()})
+@router.get("/internal/prompt")
+async def internal_prompt(
+    request: Request, db: Any = Depends(get_db)
+) -> Response:
+    env = get_env(request)
+    settings = await coerce_unlocked_settings(env, await get_settings(db, env))
+    template = await get_prompt_template(db, settings.get("language"))
+    return json_response({"template": template})
 
-    if path == "/internal/appointments/check" and method == "POST":
-        try:
-            body = await _read_json_body(request)
-        except (ValueError, TypeError):
-            return _fail("invalid json body")
-        available = await AppointmentsRepo(db).check_slot(
-            str(body.get("date") or ""), str(body.get("time") or "")
-        )
-        return _json({"available": available})
 
-    if path == "/internal/appointments/next" and method == "POST":
-        try:
-            body = await _read_json_body(request)
-        except (ValueError, TypeError):
-            return _fail("invalid json body")
-        settings = await get_settings(db, env)
-        nxt = await next_available(
-            db,
-            str(body.get("date") or ""),
-            str(body.get("time") or ""),
-            timezone=body.get("timezone") or settings.get("timezone"),
-            market=body.get("market") or settings.get("market"),
-        )
-        return _json({"next": nxt})
+@router.get("/internal/profile")
+async def internal_profile(
+    query: ProfileQuery = query_model(ProfileQuery),
+    db: Any = Depends(get_db),
+) -> Response:
+    profile_id = query.id
+    if not profile_id:
+        _fail("id is required")
+    profile = await ProfilesRepo(db).get(profile_id)
+    if not profile:
+        _fail("unknown company profile", 404)
+    return json_response(profile)
 
-    if path == "/internal/calls" and method == "POST":
-        try:
-            body = await _read_json_body(request)
-        except (ValueError, TypeError):
-            return _fail("invalid json body")
-        phone_number = str(body.get("phone_number") or "")
-        outcome = str(body.get("outcome") or "")
-        reason = str(body.get("reason") or "")
-        room = str(body.get("room") or "")
-        if is_removal_request(outcome, reason):
-            # "Stop calling me" must stick: suppress the number so no later
-            # task, redial or handoff can dial it again (checked in the gate).
-            parsed_number = to_e164(phone_number)
-            if parsed_number["ok"]:
-                await SuppressionsRepo(db).add(
-                    "phone",
-                    parsed_number["phone"],
-                    reason="requested removal on call",
-                    source=f"call:{room}",
-                )
-        await CallLogsRepo(db).complete_by_room(
-            room,
-            phone_number=phone_number,
-            lead_name=str(body.get("lead_name") or ""),
-            outcome=outcome,
-            reason=reason,
-            duration_seconds=int(body.get("duration_seconds") or 0),
-            transcript=str(body.get("transcript") or ""),
-        )
-        if outcome in FINAL_OUTCOMES:
-            tasks = CallTasksRepo(db)
-            # Prefer the exact task the agent was dispatched for; phone match
-            # is the legacy fallback (it picks the newest open task for that
-            # number, which is wrong when one number has several tasks).
-            call_task_id = str(body.get("call_task_id") or "").strip()
-            task = await tasks.get(call_task_id) if call_task_id else None
-            if task is None:
-                task = await tasks.find_by_phone(phone_number)
-            if task:
-                await tasks.update(
-                    task["id"],
-                    status="done",
-                    outcome=outcome,
-                    room=room or task.get("room") or "",
-                )
-        return _json({"ok": True})
 
-    if path == "/internal/errors" and method == "POST":
-        try:
-            body = await _read_json_body(request)
-        except (ValueError, TypeError):
-            return _fail("invalid json body")
-        await ErrorLogsRepo(db).create(
-            source=str(body.get("source") or ""),
-            message=str(body.get("message") or ""),
-            detail=str(body.get("detail") or ""),
-            level=str(body.get("level") or "error"),
-        )
-        return _json({"ok": True})
+@router.post("/internal/knowledge/search")
+async def internal_knowledge_search(
+    request: Request,
+    body: KnowledgeSearchBody = json_body(KnowledgeSearchBody),
+) -> Response:
+    result = await search_knowledge(get_env(request), body.profile_id, body.question)
+    return json_response({"text": result.get("snippets") or ""})
 
-    if path == "/internal/recordings" and method == "POST":
-        recordings = getattr(env, "RECORDINGS", None)
-        if recordings is None:
-            return _fail("R2 recordings bucket is not bound", 503)
-        try:
-            body = await _read_json_body(request)
-        except (ValueError, TypeError):
-            return _fail("invalid json body")
-        room = str(body.get("room") or "").strip()
-        if not _ROOM_RE.match(room):
-            return _fail("invalid room")
-        kind = body.get("kind") if body.get("kind") in ("jake", "lead", "mix") else ""
-        if not kind:
-            return _fail("kind must be jake, lead, or mix")
-        b64 = str(body.get("data_base64") or "")
-        if not b64:
-            return _fail("data_base64 required")
-        try:
-            raw = base64.b64decode(b64, validate=False)
-        except Exception:
-            return _fail("invalid base64")
-        if not raw:
-            return _fail("empty recording")
-        content_type = (
-            "audio/ogg" if body.get("content_type") == "audio/ogg" else "audio/wav"
-        )
-        key = agent_recording_key(
-            room, kind, "ogg" if content_type == "audio/ogg" else "wav"
-        )
-        try:
-            await recordings.put(
-                key, raw, httpMetadata={"contentType": content_type}
+
+@router.post("/internal/gates")
+async def internal_gates(
+    body: GateReportBody = json_body(GateReportBody),
+    db: Any = Depends(get_db),
+) -> Response:
+    result = await report_gate(db, body.gate, body.room, bool(body.jake_voiced))
+    if not result["ok"]:
+        _fail(result.get("detail") or "gate not passed", 400)
+    return json_response({"ok": True, **result["state"]})
+
+
+@router.post("/internal/metrics")
+async def internal_metrics(
+    body: MetricsBody = json_body(MetricsBody),
+    db: Any = Depends(get_db),
+) -> Response:
+    await LatencyMetricsRepo(db).create(
+        type=body.type,
+        reply_gap_ms=float(body.reply_gap_ms or 0),
+        speech_ms=float(body.speech_ms or 0),
+        completion_tokens=int(body.completion_tokens or 0),
+        prompt_tokens=int(body.prompt_tokens or 0),
+    )
+    return json_response({"ok": True})
+
+
+@router.post("/internal/appointments")
+async def internal_appointments(
+    body: AppointmentCreateBody = json_body(AppointmentCreateBody),
+    db: Any = Depends(get_db),
+) -> Response:
+    created = await AppointmentsRepo(db).create(
+        name=body.name,
+        phone=body.phone,
+        date=body.date,
+        time=body.time,
+        service=body.service,
+        tz=body.timezone,
+    )
+    return json_response({"booking_id": str(created["id"])[:8].upper()})
+
+
+@router.post("/internal/appointments/check")
+async def internal_appointments_check(
+    body: AppointmentCheckBody = json_body(AppointmentCheckBody),
+    db: Any = Depends(get_db),
+) -> Response:
+    available = await AppointmentsRepo(db).check_slot(body.date, body.time)
+    return json_response({"available": available})
+
+
+@router.post("/internal/appointments/next")
+async def internal_appointments_next(
+    request: Request,
+    body: AppointmentNextBody = json_body(AppointmentNextBody),
+    db: Any = Depends(get_db),
+) -> Response:
+    settings = await get_settings(db, get_env(request))
+    nxt = await next_available(
+        db,
+        body.date,
+        body.time,
+        timezone=body.timezone or settings.get("timezone"),
+        market=body.market or settings.get("market"),
+    )
+    return json_response({"next": nxt})
+
+
+@router.post("/internal/calls")
+async def internal_calls(
+    body: InternalCallBody = json_body(InternalCallBody),
+    db: Any = Depends(get_db),
+) -> Response:
+    phone_number = body.phone_number
+    outcome = body.outcome
+    reason = body.reason
+    room = body.room
+    # Stop calling me must stick: a removal request becomes a suppression.
+    if is_removal_request(outcome, reason):
+        parsed_number = to_e164(phone_number)
+        if parsed_number["ok"]:
+            await SuppressionsRepo(db).add(
+                "phone",
+                parsed_number["phone"],
+                reason="requested removal on call",
+                source=f"call:{room}",
             )
-        except TypeError:
-            await recordings.put(key, raw)
-        try:
-            await RecordingsRepo(db).create(
-                room=room,
-                phone=str(body.get("phone") or ""),
-                kind=kind,
-                r2_key=key,
+    await CallLogsRepo(db).complete_by_room(
+        room,
+        phone_number=phone_number,
+        lead_name=body.lead_name,
+        outcome=outcome,
+        reason=reason,
+        duration_seconds=int(body.duration_seconds or 0),
+        transcript=body.transcript,
+    )
+    if outcome in FINAL_OUTCOMES:
+        tasks = CallTasksRepo(db)
+        call_task_id = body.call_task_id.strip()
+        task = await tasks.get(call_task_id) if call_task_id else None
+        # Prefer the exact task the agent was given over a phone match.
+        if task is None:
+            task = await tasks.find_by_phone(phone_number)
+        if task:
+            await tasks.update(
+                task["id"],
+                status="done",
+                outcome=outcome,
+                room=room or task.get("room") or "",
             )
-        except Exception:
-            pass
-        return _json({"ok": True, "key": key, "bytes": len(raw)})
+    return json_response({"ok": True})
 
-    if path == "/internal/redial" and method == "POST":
-        try:
-            from neocortex.scout.compliance import CallBlockedError
-            from neocortex.voice.dispatch import dispatch_outbound_call
-        except ImportError:
-            return _fail(
-                "use /api/call via LiveKit dispatch module",
-                501,
-            )
-        try:
-            body = await _read_json_body(request)
-        except (ValueError, TypeError):
-            return _fail("invalid json body")
-        parsed = to_e164(body.get("phone"))
-        if not parsed["ok"]:
-            return _fail(parsed["error"])
-        phone = parsed["phone"]
-        attempt = max(1, int(body.get("attempt") or 1))
-        if attempt > 3:
-            return _fail("Max redial attempts reached", 409)
-        if wants_bangla(body.get("language"), body.get("market")):
-            state = await get_gates(db)
-            if not state["bangla_unlocked"]:
-                return _fail(
-                    bangla_lock_message(state)
-                    or "Bangla is locked until English hello and booking pass.",
-                    403,
-                )
-        try:
-            result = await dispatch_outbound_call(
-                env, {**body, "phone": phone, "attempt": attempt}
-            )
-            return _json(result)
-        except CallBlockedError as err:
-            return _fail(str(err), 403)
-        except Exception as err:
-            msg = str(err)
-            if "company profile" in msg or "company_profile_id" in msg:
-                return _fail(msg)
-            if "not configured" in msg.lower() or "credential" in msg.lower():
-                return _fail(msg, 503)
-            return _fail(f"Redial failed: {msg}", 500)
 
-    return _fail("Not found", 404)
+@router.post("/internal/errors")
+async def internal_errors(
+    body: ErrorLogBody = json_body(ErrorLogBody),
+    db: Any = Depends(get_db),
+) -> Response:
+    await ErrorLogsRepo(db).create(
+        source=body.source,
+        message=body.message,
+        detail=body.detail,
+        level=str(body.level or "error"),
+    )
+    return json_response({"ok": True})
+
+
+@router.post("/internal/recordings")
+async def internal_recordings(
+    request: Request,
+    _: None = Depends(_recordings_bound),
+    body: RecordingUploadBody = json_body(RecordingUploadBody),
+    db: Any = Depends(get_db),
+) -> Response:
+    recordings = getattr(get_env(request), "RECORDINGS", None)
+    room = body.room
+    kind = body.kind if body.kind in ("jake", "lead", "mix") else ""
+    b64 = body.data_base64
+    try:
+        raw = base64.b64decode(b64, validate=False)
+    except Exception:
+        _fail("invalid base64")
+    if not raw:
+        _fail("empty recording")
+    content_type = (
+        "audio/ogg" if body.content_type == "audio/ogg" else "audio/wav"
+    )
+    key = agent_recording_key(
+        room, kind, "ogg" if content_type == "audio/ogg" else "wav"
+    )
+    try:
+        await recordings.put(
+            key, raw, httpMetadata={"contentType": content_type}
+        )
+    except TypeError:
+        await recordings.put(key, raw)
+    try:
+        await RecordingsRepo(db).create(
+            room=room,
+            phone=body.phone,
+            kind=kind,
+            r2_key=key,
+        )
+    except Exception:
+        pass
+    return json_response({"ok": True, "key": key, "bytes": len(raw)})
+
+
+@router.post("/internal/redial")
+async def internal_redial(
+    request: Request,
+    _: None = Depends(_redial_dispatch_available),
+    body: RedialBody = json_body(RedialBody),
+    db: Any = Depends(get_db),
+) -> Response:
+    from neocortex.scout.compliance import CallBlockedError
+    from neocortex.voice.dispatch import dispatch_outbound_call
+
+    raw = body.model_dump()
+    parsed = to_e164(body.phone)
+    phone = parsed["phone"]
+    attempt = max(1, int(body.attempt or 1))
+    if attempt > 3:
+        _fail("Max redial attempts reached", 409)
+    if wants_bangla(body.language, body.market):
+        state = await get_gates(db)
+        if not state["bangla_unlocked"]:
+            _fail(
+                bangla_lock_message(state)
+                or "Bangla is locked until English hello and booking pass.",
+                403,
+            )
+    try:
+        result = await dispatch_outbound_call(
+            get_env(request), {**raw, "phone": phone, "attempt": attempt}
+        )
+        return json_response(result)
+    except CallBlockedError as err:
+        _fail(error_text(err), 403)
+    except Exception as err:
+        msg = error_text(err)
+        if "company profile" in msg or "company_profile_id" in msg:
+            _fail(msg)
+        if "not configured" in msg.lower() or "credential" in msg.lower():
+            _fail(msg, 503)
+        _fail(f"Redial failed: {msg}", 500)
+
+
+@router.api_route("/internal/{full_path:path}", methods=_CATCH_ALL_METHODS)
+async def internal_not_found(full_path: str) -> Response:
+    _fail("Not found", 404)

@@ -17,8 +17,7 @@ from typing import Any
 from sqlalchemy import func, select, update
 
 from neocortex.db.models import Icp
-from neocortex.db.repos.profiles import bind_database
-from neocortex.db.session import row_to_dict
+from neocortex.db.session import Database, row_to_dict
 from neocortex.knowledge.schemas import VALID_ICP_STATUSES, parse_stored_icp
 
 VALID_STATUSES = VALID_ICP_STATUSES
@@ -40,7 +39,7 @@ def _icp_dict(row: Icp) -> dict[str, Any]:
 
 class IcpsRepo:
     def __init__(self, db: Any) -> None:
-        self._db = bind_database(db)
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def list(self, profile_id: str = "") -> list[dict[str, Any]]:
         """All icps, optionally filtered by `profile_id`. Newest version

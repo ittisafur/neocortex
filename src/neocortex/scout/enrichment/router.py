@@ -22,8 +22,13 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import select
+
+from neocortex.db.models import Contact, ProviderUsage
+from neocortex.db.session import Database
+from neocortex.obs import error_text
 from neocortex.scout.enrichment.decision_makers import DecisionMakerFinder
+from neocortex.scout.enrichment.schemas import EnrichmentInput
 from neocortex.scout.enrichment.hunter import HunterProvider
 from neocortex.scout.enrichment.millionverifier import MillionVerifierProvider
 from neocortex.scout.enrichment.myaddr import MyAddrProvider
@@ -78,7 +83,7 @@ def _listed_company(
 class EnrichmentRouter:
     def __init__(self, env: Any) -> None:
         self._env = env
-        self._db = D1(env.DB)
+        self._db = Database(env.DB)
         # Finders that listed the company during this run (even with no
         # results), so contacts they no longer return can be marked stale.
         self.succeeded: set[str] = set()
@@ -107,9 +112,11 @@ class EnrichmentRouter:
         on_progress: EnrichmentProgressFn | None = None,
     ) -> list[dict[str, Any]]:
         collected: list[dict[str, Any]] = []
-        entity_name = input.get("company_name") or ""
+        parsed_input = EnrichmentInput.model_validate(input)
+        input = {**input, **parsed_input.model_dump()}
+        entity_name = parsed_input.company_name or ""
 
-        website_only = bool(input.get("website_only"))
+        website_only = bool(parsed_input.website_only)
 
         for finder in self.finders:
             if not finder.is_configured():
@@ -201,7 +208,7 @@ class EnrichmentRouter:
                         and bool(
                             re.search(
                                 r"429|402|403|401|400|quota|rate|failed",
-                                str(error),
+                                error_text(error),
                                 re.I,
                             )
                         )
@@ -227,7 +234,7 @@ class EnrichmentRouter:
                     "findPeople",
                     0,
                     {
-                        "error": str(error),
+                        "error": error_text(error),
                         "rotated": rotate,
                     },
                 )
@@ -361,7 +368,7 @@ class EnrichmentRouter:
                 detail = (
                     f"verify timed out after {_VERIFY_TIMEOUT_SEC}s"
                     if isinstance(error, (TimeoutError, asyncio.TimeoutError))
-                    else (str(error) or type(error).__name__)
+                    else (error_text(error) or type(error).__name__)
                 )
                 await self._record_usage(
                     business_id,
@@ -377,13 +384,20 @@ class EnrichmentRouter:
         """A recent valid/catch_all for this address is still good. Invalid
         is not reused: one checker has returned false invalids."""
         try:
-            row = await self._db.first(
-                """
-                SELECT email_status, verified_at FROM contacts
-                WHERE email = ? AND email_status IN ('valid', 'catch_all')
-                ORDER BY verified_at DESC LIMIT 1
-                """,
-                email,
+            with self._db.session() as session:
+                found = session.execute(
+                    select(Contact.email_status, Contact.verified_at)
+                    .where(
+                        Contact.email == email,
+                        Contact.email_status.in_(("valid", "catch_all")),
+                    )
+                    .order_by(Contact.verified_at.desc())
+                    .limit(1)
+                ).first()
+            row = (
+                {"email_status": found[0], "verified_at": found[1]}
+                if found
+                else None
             )
         except Exception:  # noqa: BLE001 - verify rather than fail the lead
             return ""
@@ -418,21 +432,18 @@ class EnrichmentRouter:
         row_id = "usage_" + uuid.uuid4().hex
         created_at = datetime.now(timezone.utc).isoformat()
         try:
-            await self._db.run(
-                """
-                INSERT INTO provider_usage
-                    (id, provider, operation, credits_used, estimated_cost_usd,
-                     meta_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                row_id,
-                provider,
-                operation,
-                float(credits_used),
-                0.0,
-                json.dumps(meta),
-                created_at,
-            )
+            with self._db.session() as session:
+                session.add(
+                    ProviderUsage(
+                        id=row_id,
+                        provider=provider,
+                        operation=operation,
+                        credits_used=float(credits_used),
+                        estimated_cost_usd=0.0,
+                        meta_json=json.dumps(meta),
+                        created_at=created_at,
+                    )
+                )
         except Exception:  # noqa: BLE001 - usage is best-effort
             pass
 

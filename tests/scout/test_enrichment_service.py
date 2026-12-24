@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from scout_fakes import FakeRawD1Binding
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.business_enrichment import BusinessEnrichmentRepo
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.contacts import ContactsRepo
@@ -31,7 +31,7 @@ class _StubRouter:
 @pytest.mark.asyncio
 async def test_enrichment_requires_domain(monkeypatch):
     env = _FakeEnv()
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(name="No Domain")
 
     with pytest.raises(ValueError, match="no domain"):
@@ -41,7 +41,7 @@ async def test_enrichment_requires_domain(monkeypatch):
 @pytest.mark.asyncio
 async def test_enrichment_persists_contacts_and_primary(monkeypatch):
     env = _FakeEnv()
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(
         name="Acme", domain="acme.example", website_url="https://acme.example"
     )
@@ -102,7 +102,7 @@ async def test_enrichment_persists_contacts_and_primary(monkeypatch):
 @pytest.mark.asyncio
 async def test_enrichment_ttl_skip(monkeypatch):
     env = _FakeEnv()
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(
         name="Acme", domain="acme.example", website_url="https://acme.example"
     )
@@ -158,7 +158,7 @@ async def _enrich_with(monkeypatch, env, biz_id: str, people: list[dict]):
 @pytest.mark.asyncio
 async def test_reenrich_merges_instead_of_wiping(monkeypatch):
     env = _FakeEnv()
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(
         name="Acme", domain="acme.example", website_url="https://acme.example"
     )
@@ -203,7 +203,7 @@ async def test_reenrich_merges_instead_of_wiping(monkeypatch):
 @pytest.mark.asyncio
 async def test_reenrich_never_touches_manual_override(monkeypatch):
     env = _FakeEnv()
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(
         name="Acme", domain="acme.example", website_url="https://acme.example"
     )
@@ -212,12 +212,10 @@ async def test_reenrich_never_touches_manual_override(monkeypatch):
         monkeypatch, env, biz["id"], [_person("ada@acme.example", "Ada Owner")]
     )
     row = (await repo.list_for_business(biz["id"]))[0]
-    await db.run(
+    env.DB._conn.execute(
         "UPDATE contacts SET full_name = ?, title = ?, manual_override = 1, "
         "is_primary = 1 WHERE id = ?",
-        "Ada Edited",
-        "Chairwoman",
-        row["id"],
+        ("Ada Edited", "Chairwoman", row["id"]),
     )
 
     await _enrich_with(
@@ -255,7 +253,7 @@ async def _reenrich(monkeypatch, env, business_id, people, succeeded):
 @pytest.mark.asyncio
 async def test_provider_outage_keeps_its_earlier_contacts(monkeypatch):
     env = _FakeEnv()
-    biz = await BusinessesRepo(D1(env.DB)).create(name="A", domain="a.test")
+    biz = await BusinessesRepo(Database(env.DB)).create(name="A", domain="a.test")
     ada = {"email": "ada@a.test", "source_provider": "hunter", "confidence": 0.9}
     await _reenrich(monkeypatch, env, biz["id"], [ada], {"website", "hunter"})
 
@@ -269,7 +267,7 @@ async def test_provider_outage_keeps_its_earlier_contacts(monkeypatch):
 @pytest.mark.asyncio
 async def test_verification_counts_even_from_a_weaker_source(monkeypatch):
     env = _FakeEnv()
-    biz = await BusinessesRepo(D1(env.DB)).create(name="A", domain="a.test")
+    biz = await BusinessesRepo(Database(env.DB)).create(name="A", domain="a.test")
     strong = {"email": "ada@a.test", "source_provider": "hunter", "confidence": 0.9}
     weak = {
         "email": "ada@a.test",

@@ -19,21 +19,31 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from neocortex.db.d1 import D1, _to_py
+from neocortex.db.session import Database
 from neocortex.llm.budget import has_budget, record_usage
 from neocortex.llm.router import route
+from neocortex.llm.schemas import ChatCompletionPayload
 from neocortex.llm.types import ProviderPlan
-from neocortex.obs import log_event
+from neocortex.obs import error_text, log_event
+from neocortex.settings import Settings
 
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 _DEFAULT_MAX_TOKENS = 2048
+
+
+def _to_py(value: Any) -> Any:
+    to_py = getattr(value, "to_py", None)
+    if callable(to_py):
+        return to_py()
+    return value
 
 
 def extract_message_text(result: Any) -> str:
     """OpenAI-style `choices[0].message.content` or Workers AI `response`."""
     result = _to_py(result)
     if isinstance(result, dict):
-        choices = result.get("choices")
+        parsed = ChatCompletionPayload.model_validate(result)
+        choices = parsed.choices
         if choices:
             first = choices[0]
             message = (
@@ -48,7 +58,7 @@ def extract_message_text(result: Any) -> str:
             )
             if content:
                 return str(content)
-        return str(result.get("response") or "")
+        return str(parsed.response or "")
 
     choices = getattr(result, "choices", None)
     if choices:
@@ -60,26 +70,29 @@ def extract_message_text(result: Any) -> str:
     return str(getattr(result, "response", "") or "")
 
 
-def _openrouter_key(env: Any) -> str:
-    return str(getattr(env, "OPENROUTER_API_KEY", "") or "").strip()
+def _openrouter_key(settings: Settings) -> str:
+    return settings.OPENROUTER_API_KEY.get_secret_value().strip()
 
 
-def _openrouter_model(env: Any, plan: ProviderPlan) -> str:
-    override = str(getattr(env, "OPENROUTER_MODEL", "") or "").strip()
-    return override or plan.model
+def _openrouter_model(settings: Settings, plan: ProviderPlan) -> str:
+    return settings.OPENROUTER_MODEL or plan.model
 
 
 async def _run_openrouter(
-    env: Any, plan: ProviderPlan, messages: list[dict], max_tokens: int
+    env: Any,
+    plan: ProviderPlan,
+    messages: list[dict],
+    max_tokens: int,
+    settings: Settings,
 ) -> str:
-    api_key = _openrouter_key(env)
+    api_key = _openrouter_key(settings)
     if not api_key:
         raise ValueError("OPENROUTER_API_KEY not set")
 
     # Lazy: keep `workers` off the llm cold-start path.
     from workers import fetch
 
-    model = _openrouter_model(env, plan)
+    model = _openrouter_model(settings, plan)
     body = {
         "model": model,
         "messages": messages,
@@ -124,10 +137,14 @@ async def _run_workers_ai(
 
 
 async def _dispatch(
-    env: Any, plan: ProviderPlan, messages: list[dict], max_tokens: int
+    env: Any,
+    plan: ProviderPlan,
+    messages: list[dict],
+    max_tokens: int,
+    settings: Settings,
 ) -> str:
     if plan.provider == "openrouter":
-        return await _run_openrouter(env, plan, messages, max_tokens)
+        return await _run_openrouter(env, plan, messages, max_tokens, settings)
     if plan.provider == "workers-ai":
         return await _run_workers_ai(env, plan, messages, max_tokens)
     raise ValueError(f"provider {plan.provider!r} not wired for live chat yet")
@@ -148,13 +165,14 @@ async def chat_complete(
     skipped (no key / over budget / unwired) or all attempts fail.
     """
     op = operation or task
-    db = D1(env.DB)
+    db = Database(env.DB)
+    settings = Settings.from_env(env)
     errors: list[str] = []
 
     for plan in route(task):
         if plan.provider == "rules":
             continue
-        if plan.provider == "openrouter" and not _openrouter_key(env):
+        if plan.provider == "openrouter" and not _openrouter_key(settings):
             errors.append("openrouter: no OPENROUTER_API_KEY")
             continue
         if plan.provider not in ("openrouter", "workers-ai"):
@@ -165,9 +183,10 @@ async def chat_complete(
             continue
 
         try:
-            text = await _dispatch(env, plan, messages, max_tokens)
+            text = await _dispatch(env, plan, messages, max_tokens, settings)
         except Exception as exc:
-            msg = f"{plan.provider}/{plan.model}: {exc}"
+            detail = error_text(exc)
+            msg = f"{plan.provider}/{plan.model}: {detail}"
             errors.append(msg)
             log_event(
                 "llm_provider_failed",
@@ -175,7 +194,7 @@ async def chat_complete(
                 operation=op,
                 provider=plan.provider,
                 model=plan.model,
-                error=str(exc),
+                error=detail,
             )
             continue
 
@@ -191,7 +210,7 @@ async def chat_complete(
             task=task,
             operation=op,
             provider=plan.provider,
-            model=_openrouter_model(env, plan)
+            model=_openrouter_model(settings, plan)
             if plan.provider == "openrouter"
             else plan.model,
             credits=credits,

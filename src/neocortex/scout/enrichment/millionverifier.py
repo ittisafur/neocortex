@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 
 from workers import fetch
 
+from neocortex.scout.enrichment.schemas import MILLIONVERIFIER
 from neocortex.scout.enrichment.types import ProviderRotateError, is_rotate_status
 
 
@@ -41,12 +42,13 @@ class MillionVerifierProvider:
             return "unknown_provider"
 
         data = await res.json()
+        parsed = MILLIONVERIFIER.validate_python(data) if isinstance(data, dict) else None
         # A 200 with an error body is a bad key or an empty balance.
-        if isinstance(data, dict) and str(data.get("error") or "").strip():
+        if parsed is not None and str(parsed.error or "").strip():
             raise ProviderRotateError(
                 "MillionVerifier: invalid API key or no credits", 402
             )
-        result = (data.get("result") or "").lower() if isinstance(data, dict) else ""
+        result = (parsed.result or "").lower() if parsed is not None else ""
         if result in ("ok", "valid"):
             return "valid"
         if result in ("catch_all", "catch-all"):

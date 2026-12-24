@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from scout_fakes import FakeD1, FakeRawD1Binding, _new_sqlite_conn
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.call_tasks import CallTasksRepo
 from neocortex.db.repos.contacts import ContactsRepo
 from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
 from neocortex.scout.handoff import handoff_to_voice
-from neocortex.scout.routes import handle
+
+_API_TESTS = Path(__file__).resolve().parents[1] / "api"
+if str(_API_TESTS) not in sys.path:
+    sys.path.insert(0, str(_API_TESTS))
+
+from support import call as handle
 
 _ROOT = Path(__file__).resolve().parents[2]
 _VOICE_MIGRATION = _ROOT / "infra" / "migrations" / "0005_voice.sql"
@@ -61,7 +67,7 @@ def _auth_headers(env: _FakeEnv) -> dict[str, str]:
 async def test_handoff_creates_call_task_from_contact_and_dossier():
     conn = _conn_with_voice()
     env = _FakeEnv(conn)
-    db = D1(env.DB)
+    db = Database(env.DB)
 
     biz = await BusinessesRepo(db).create(
         name="Acme Plumbing",
@@ -115,7 +121,7 @@ async def test_handoff_creates_call_task_from_contact_and_dossier():
 async def test_handoff_falls_back_to_business_phone():
     conn = _conn_with_voice()
     env = _FakeEnv(conn)
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(name="Biz Co", phone="+15559999")
 
     result = await handoff_to_voice(
@@ -136,7 +142,7 @@ async def test_handoff_falls_back_to_business_phone():
 async def test_handoff_rejects_missing_phone():
     conn = _conn_with_voice()
     env = _FakeEnv(conn)
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(name="No Phone Inc", phone="")
 
     with pytest.raises(ValueError, match="No phone number"):
@@ -154,7 +160,7 @@ async def test_handoff_rejects_missing_business():
 async def test_handoff_rejects_missing_company_profile():
     conn = _conn_with_voice()
     env = _FakeEnv(conn, company_profile_id="")
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(name="X", phone="+1")
 
     with pytest.raises(ValueError, match="company_profile_id"):
@@ -165,7 +171,7 @@ async def test_handoff_rejects_missing_company_profile():
 async def test_handoff_falls_back_to_first_knowledge_profile():
     conn = _conn_with_voice()
     env = _FakeEnv(conn, company_profile_id="")
-    db = D1(env.DB)
+    db = Database(env.DB)
     from neocortex.db.repos.profiles import ProfilesRepo
 
     profile = await ProfilesRepo(db).create(name="Default Co")
@@ -184,10 +190,32 @@ async def test_requires_auth_without_bearer():
 
 
 @pytest.mark.asyncio
+async def test_post_handoff_route_treats_invalid_json_as_empty_body():
+    conn = _conn_with_voice()
+    env = _FakeEnv(conn)
+    db = Database(env.DB)
+    biz = await BusinessesRepo(db).create(
+        name="Route Co", phone="+15550001", country="US"
+    )
+
+    response = await handle(
+        _FakeRequest(body="{not json", headers=_auth_headers(env)),
+        env,
+        f"/api/businesses/{biz['id']}/handoff",
+        "POST",
+    )
+
+    assert response.status == 201
+    body = json.loads(response.body)
+    assert body["ok"] is True
+    assert body["call_task"]["phone"] == "+15550001"
+
+
+@pytest.mark.asyncio
 async def test_post_handoff_route_creates_task():
     conn = _conn_with_voice()
     env = _FakeEnv(conn)
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(name="Route Co", phone="+15550001")
 
     response = await handle(
@@ -222,7 +250,7 @@ async def test_post_handoff_route_404_unknown_business():
 async def test_post_handoff_route_400_no_phone():
     conn = _conn_with_voice()
     env = _FakeEnv(conn)
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(name="Silent Co", phone="")
 
     response = await handle(
@@ -241,7 +269,7 @@ async def test_post_handoff_route_400_no_phone():
 async def test_handoff_refuses_enriched_contact_phone_without_consent():
     conn = _conn_with_voice()
     env = _FakeEnv(conn)
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(
         name="Acme", phone="(512) 555-0100", country="US"
     )
@@ -265,7 +293,7 @@ async def test_handoff_blocks_suppressed_and_eu_numbers():
 
     conn = _conn_with_voice()
     env = _FakeEnv(conn)
-    db = D1(env.DB)
+    db = Database(env.DB)
 
     us = await BusinessesRepo(db).create(name="US Co", phone="(512) 555-0100", country="US")
     await SuppressionsRepo(db).add("phone", "+15125550100", reason="asked not to call")
@@ -285,7 +313,7 @@ async def test_consent_for_one_number_never_covers_another():
 
     conn = _conn_with_voice()
     env = _FakeEnv(conn)
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(name="Co", phone="", country="US")
     await ContactsRepo(db).insert(biz["id"], full_name="Bo", phone="+15125558888")
     await SuppressionsRepo(db).add("phone", "+15125550100", reason="asked not to call")

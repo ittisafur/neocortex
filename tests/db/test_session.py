@@ -132,8 +132,7 @@ def test_fk_errors_surface_as_dbapi_error():
             session.flush()
 
 
-@pytest.mark.asyncio
-async def test_database_detects_sqlalchemy_engine_on_binding_and_legacy_d1_sees_same_data():
+def test_database_detects_sqlalchemy_engine_on_binding_and_sqlite_sees_same_data():
     engine = make_engine()
     binding = make_binding(engine)
     db = Database(binding)
@@ -151,13 +150,15 @@ async def test_database_detects_sqlalchemy_engine_on_binding_and_legacy_d1_sees_
             )
         )
 
-    from neocortex.db.d1 import D1
+    row = binding._conn.execute(
+        "SELECT id, email FROM users WHERE id = ?", ("u1",)
+    ).fetchone()
+    assert dict(row) == {"id": "u1", "email": "a@example.com"}
 
-    row = await D1(binding).first("SELECT id, email FROM users WHERE id = ?", "u1")
-    assert row == {"id": "u1", "email": "a@example.com"}
-
-    legacy = await db.first("SELECT email FROM users WHERE id = ?", "u1")
-    assert legacy == {"email": "a@example.com"}
+    with db.session() as session:
+        stored = session.get(User, "u1")
+        assert stored is not None
+        assert stored.email == "a@example.com"
 
 
 def test_session_import_loads_d1_dialect_at_module_top():

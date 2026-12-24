@@ -18,26 +18,22 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy import func, select, update
+
 from neocortex.auth.roles import DEMO_CAMPAIGN_DAILY_LIMIT, is_demo, utc_day_start_iso
-from neocortex.db.d1 import D1
+from neocortex.db.models import (
+    Business,
+    BusinessResearch,
+    Campaign,
+    CampaignLead,
+    Contact,
+    Job,
+    LeadScore,
+)
 from neocortex.db.repos.jobs import active_job_cutoff
+from neocortex.db.session import Database, row_to_dict
 from neocortex.scout.lifecycle import QUALIFY_THRESHOLD
-
-
-def _safe_json_loads(raw: Any, default: Any) -> Any:
-    """Parse a JSON string column back into a Python object, falling back
-    to `default` on anything falsy or unparseable — mirrors `mapCampaign`'s
-    `try { JSON.parse(...) } catch { null }` for `atlasIcpJson`, extended
-    to `geography`/`filters` too (those are never actually malformed in
-    practice since this repo is the only writer, but defensive parsing
-    costs nothing and matches this codebase's general style elsewhere,
-    e.g. `neocortex.knowledge.ingestion`'s own defensive error handling)."""
-    if not raw:
-        return default
-    try:
-        return json.loads(raw)
-    except (TypeError, ValueError):
-        return default
+from neocortex.scout.schemas import load_campaign_json
 
 
 def _map_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -50,16 +46,20 @@ def _map_row(row: dict[str, Any]) -> dict[str, Any]:
     rename to port). `autopilot_enabled` is coerced to a real Python bool
     (D1 stores it as 0/1)."""
     mapped = dict(row)
-    mapped["geography"] = _safe_json_loads(mapped.pop("geography_json", "{}"), {})
-    mapped["filters"] = _safe_json_loads(mapped.pop("filters_json", "{}"), {})
-    mapped["atlas_icp_json"] = _safe_json_loads(mapped.get("atlas_icp_json", ""), {})
+    mapped["geography"] = load_campaign_json(mapped.pop("geography_json", "{}"), {})
+    mapped["filters"] = load_campaign_json(mapped.pop("filters_json", "{}"), {})
+    mapped["atlas_icp_json"] = load_campaign_json(mapped.get("atlas_icp_json", ""), {})
     mapped["autopilot_enabled"] = bool(mapped.get("autopilot_enabled", 0))
     return mapped
 
 
+def _campaign_dict(row: Campaign) -> dict[str, Any]:
+    return _map_row(row_to_dict(row))
+
+
 class CampaignsRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def list(
         self,
@@ -69,36 +69,36 @@ class CampaignsRepo:
     ) -> list[dict[str, Any]]:
         """Campaigns newest-first. When `created_by_user_id` is set, only
         that owner's rows (desk ACL). Omit for unrestricted viewers."""
-        clauses: list[str] = []
-        params: list[Any] = []
+        stmt = select(Campaign).order_by(Campaign.created_at.desc())
         if created_by_user_id is not None:
-            clauses.append("created_by_user_id = ?")
-            params.append(created_by_user_id)
-        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
-        sql = f"SELECT * FROM campaigns {where}ORDER BY created_at DESC"
+            stmt = stmt.where(Campaign.created_by_user_id == created_by_user_id)
         if limit is not None:
-            sql += " LIMIT ?"
-            params.append(limit)
-        rows = await self._db.all(sql, *params)
-        return [_map_row(row) for row in rows]
+            stmt = stmt.limit(limit)
+        with self._db.session() as session:
+            rows = session.scalars(stmt).all()
+            return [_campaign_dict(row) for row in rows]
 
     async def list_autopilot_campaigns(self) -> list[dict[str, Any]]:
         """Port of `CampaignService.listAutopilotCampaigns` — campaigns with
         `autopilot_enabled=1` in `active` or `draft` status (lowercase DB
         values; no `workspace_id` filter)."""
-        rows = await self._db.all(
-            """
-            SELECT * FROM campaigns
-            WHERE autopilot_enabled = 1
-              AND status IN ('active', 'draft')
-            ORDER BY created_at DESC
-            """
-        )
-        return [_map_row(row) for row in rows]
+        with self._db.session() as session:
+            rows = session.scalars(
+                select(Campaign)
+                .where(
+                    Campaign.autopilot_enabled == 1,
+                    Campaign.status.in_(("active", "draft")),
+                )
+                .order_by(Campaign.created_at.desc())
+            ).all()
+            return [_campaign_dict(row) for row in rows]
 
     async def get(self, campaign_id: str) -> dict[str, Any] | None:
-        row = await self._db.first("SELECT * FROM campaigns WHERE id = ?", campaign_id)
-        return _map_row(row) if row else None
+        with self._db.session() as session:
+            row = session.scalars(
+                select(Campaign).where(Campaign.id == campaign_id)
+            ).first()
+            return _campaign_dict(row) if row is not None else None
 
     async def accessible(
         self,
@@ -115,15 +115,16 @@ class CampaignsRepo:
         return campaign if unrestricted or owned else None
 
     async def count_created_since(self, user_id: str, since_iso: str) -> int:
-        row = await self._db.first(
-            """
-            SELECT COUNT(*) AS c FROM campaigns
-            WHERE created_by_user_id = ? AND created_at >= ?
-            """,
-            user_id,
-            since_iso,
-        )
-        return int(row["c"]) if row else 0
+        with self._db.session() as session:
+            n = session.scalar(
+                select(func.count())
+                .select_from(Campaign)
+                .where(
+                    Campaign.created_by_user_id == user_id,
+                    Campaign.created_at >= since_iso,
+                )
+            )
+            return int(n or 0)
 
     async def demo_daily_limit_reached(self, user: dict[str, Any] | None) -> bool:
         """True when `user` is a demo account at/over the daily campaign create cap."""
@@ -159,43 +160,40 @@ class CampaignsRepo:
         """
         campaign_id = "camp_" + uuid.uuid4().hex
         now = datetime.now(timezone.utc).isoformat()
-        await self._db.run(
-            """
-            INSERT INTO campaigns (
-                id, name, description, industry, geography_json, filters_json,
-                status, atlas_icp_id, atlas_icp_json, atlas_profile_id,
-                autopilot_enabled, autopilot_target_leads, autopilot_min_score,
-                created_by_user_id, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            campaign_id,
-            name,
-            description,
-            industry,
-            json.dumps(geography),
-            json.dumps(filters),
-            atlas_icp_id,
-            atlas_icp_json,
-            atlas_profile_id,
-            1 if autopilot_enabled else 0,
-            autopilot_target_leads,
-            autopilot_min_score,
-            created_by_user_id,
-            now,
-            now,
-        )
+        with self._db.session() as session:
+            session.add(
+                Campaign(
+                    id=campaign_id,
+                    name=name,
+                    description=description,
+                    industry=industry,
+                    geography_json=json.dumps(geography),
+                    filters_json=json.dumps(filters),
+                    status="draft",
+                    atlas_icp_id=atlas_icp_id,
+                    atlas_icp_json=atlas_icp_json,
+                    atlas_profile_id=atlas_profile_id,
+                    autopilot_enabled=1 if autopilot_enabled else 0,
+                    autopilot_target_leads=autopilot_target_leads,
+                    autopilot_min_score=autopilot_min_score,
+                    icp_id="",
+                    created_by_user_id=created_by_user_id,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
         created = await self.get(campaign_id)
         assert created is not None  # just inserted; must exist
         return created
 
     async def update_status(self, campaign_id: str, status: str) -> None:
         now = datetime.now(timezone.utc).isoformat()
-        await self._db.run(
-            "UPDATE campaigns SET status = ?, updated_at = ? WHERE id = ?",
-            status,
-            now,
-            campaign_id,
-        )
+        with self._db.session() as session:
+            session.execute(
+                update(Campaign)
+                .where(Campaign.id == campaign_id)
+                .values(status=status, updated_at=now)
+            )
 
     async def get_stats(self, campaign_id: str) -> dict[str, Any]:
         """Port of `CampaignService.getStats`. `analyzed`/`contacts_found`
@@ -207,101 +205,117 @@ class CampaignsRepo:
         rather than a Scout-specific jobs table — see the migration's
         header comment and `neocortex.db.repos.jobs.JobsRepo`.
         """
-        discovered_row = await self._db.first(
-            "SELECT COUNT(*) AS c FROM campaign_leads WHERE campaign_id = ?",
-            campaign_id,
-        )
-        businesses_discovered = int(discovered_row["c"]) if discovered_row else 0
-
-        websites_row = await self._db.first(
-            """
-            SELECT COUNT(*) AS c
-            FROM campaign_leads cl
-            JOIN businesses b ON b.id = cl.business_id
-            WHERE cl.campaign_id = ? AND b.website_url != ''
-            """,
-            campaign_id,
-        )
-        websites_found = int(websites_row["c"]) if websites_row else 0
-
-        researched_row = await self._db.first(
-            """
-            SELECT COUNT(*) AS c
-            FROM campaign_leads cl
-            JOIN business_research br ON br.business_id = cl.business_id
-            WHERE cl.campaign_id = ? AND br.research_status = 'completed'
-            """,
-            campaign_id,
-        )
-        researched = int(researched_row["c"]) if researched_row else 0
-
-        analyzed_row = await self._db.first(
-            """
-            SELECT COUNT(*) AS c
-            FROM campaign_leads cl
-            JOIN lead_scores ls ON ls.business_id = cl.business_id
-            WHERE cl.campaign_id = ?
-            """,
-            campaign_id,
-        )
-        analyzed = int(analyzed_row["c"]) if analyzed_row else 0
-
-        contacts_row = await self._db.first(
-            """
-            SELECT COUNT(*) AS c
-            FROM campaign_leads cl
-            JOIN contacts c ON c.business_id = cl.business_id
-            WHERE cl.campaign_id = ?
-            """,
-            campaign_id,
-        )
-        contacts_found = int(contacts_row["c"]) if contacts_row else 0
-
-        jobs_pending_row = await self._db.first(
-            """
-            SELECT COUNT(*) AS c FROM jobs
-            WHERE entity_type = 'campaign' AND entity_id = ?
-              AND status IN ('queued', 'running') AND created_at >= ?
-            """,
-            campaign_id,
-            active_job_cutoff(),
-        )
-        jobs_pending = int(jobs_pending_row["c"]) if jobs_pending_row else 0
-
-        jobs_failed_row = await self._db.first(
-            """
-            SELECT COUNT(*) AS c FROM jobs
-            WHERE entity_type = 'campaign' AND entity_id = ? AND status = 'failed'
-            """,
-            campaign_id,
-        )
-        jobs_failed = int(jobs_failed_row["c"]) if jobs_failed_row else 0
-
-        qualified_row = await self._db.first(
-            """
-            SELECT COUNT(*) AS c
-            FROM campaign_leads cl
-            JOIN lead_scores ls ON ls.business_id = cl.business_id
-            LEFT JOIN business_research r ON r.business_id = cl.business_id
-            WHERE cl.campaign_id = ? AND ls.overall_score >= ?
-              -- a score from before the site became unreadable is not current
-              AND COALESCE(r.research_status, '') <> 'failed'
-            """,
-            campaign_id,
-            QUALIFY_THRESHOLD,
-        )
-        qualified_leads = int(qualified_row["c"]) if qualified_row else 0
-
-        needs_review_row = await self._db.first(
-            """
-            SELECT COUNT(*) AS c
-            FROM campaign_leads cl
-            JOIN business_research r ON r.business_id = cl.business_id
-            WHERE cl.campaign_id = ? AND r.research_status = 'failed'
-            """,
-            campaign_id,
-        )
-        needs_review = int(needs_review_row["c"]) if needs_review_row else 0
+        with self._db.session() as session:
+            businesses_discovered = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(CampaignLead)
+                    .where(CampaignLead.campaign_id == campaign_id)
+                )
+                or 0
+            )
+            websites_found = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(CampaignLead)
+                    .join(Business, Business.id == CampaignLead.business_id)
+                    .where(
+                        CampaignLead.campaign_id == campaign_id,
+                        Business.website_url != "",
+                    )
+                )
+                or 0
+            )
+            researched = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(CampaignLead)
+                    .join(
+                        BusinessResearch,
+                        BusinessResearch.business_id == CampaignLead.business_id,
+                    )
+                    .where(
+                        CampaignLead.campaign_id == campaign_id,
+                        BusinessResearch.research_status == "completed",
+                    )
+                )
+                or 0
+            )
+            analyzed = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(CampaignLead)
+                    .join(LeadScore, LeadScore.business_id == CampaignLead.business_id)
+                    .where(CampaignLead.campaign_id == campaign_id)
+                )
+                or 0
+            )
+            contacts_found = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(CampaignLead)
+                    .join(Contact, Contact.business_id == CampaignLead.business_id)
+                    .where(CampaignLead.campaign_id == campaign_id)
+                )
+                or 0
+            )
+            jobs_pending = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(Job)
+                    .where(
+                        Job.entity_type == "campaign",
+                        Job.entity_id == campaign_id,
+                        Job.status.in_(("queued", "running")),
+                        Job.created_at >= active_job_cutoff(),
+                    )
+                )
+                or 0
+            )
+            jobs_failed = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(Job)
+                    .where(
+                        Job.entity_type == "campaign",
+                        Job.entity_id == campaign_id,
+                        Job.status == "failed",
+                    )
+                )
+                or 0
+            )
+            qualified_leads = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(CampaignLead)
+                    .join(LeadScore, LeadScore.business_id == CampaignLead.business_id)
+                    .outerjoin(
+                        BusinessResearch,
+                        BusinessResearch.business_id == CampaignLead.business_id,
+                    )
+                    .where(
+                        CampaignLead.campaign_id == campaign_id,
+                        LeadScore.overall_score >= QUALIFY_THRESHOLD,
+                        func.coalesce(BusinessResearch.research_status, "") != "failed",
+                    )
+                )
+                or 0
+            )
+            needs_review = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(CampaignLead)
+                    .join(
+                        BusinessResearch,
+                        BusinessResearch.business_id == CampaignLead.business_id,
+                    )
+                    .where(
+                        CampaignLead.campaign_id == campaign_id,
+                        BusinessResearch.research_status == "failed",
+                    )
+                )
+                or 0
+            )
 
         return {
             "businesses_discovered": businesses_discovered,

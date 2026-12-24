@@ -11,38 +11,44 @@ from __future__ import annotations
 
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert
+
+from neocortex.db.models import RuntimeSetting
+from neocortex.db.session import Database, row_to_dict
 
 
 class RuntimeSettingsRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def list(self) -> list[dict[str, Any]]:
         """All key/value rows (unordered — callers merge into defaults)."""
-        return await self._db.all("SELECT * FROM runtime_settings")
+        with self._db.session() as session:
+            rows = session.scalars(select(RuntimeSetting)).all()
+            return [row_to_dict(row) for row in rows]
 
     async def get(self, key: str) -> str:
         """Return the stored value, or `""` if the key is absent (never
         returns None — D1 bind / never-NULL convention).
         """
-        row = await self._db.first(
-            "SELECT value FROM runtime_settings WHERE key = ?", key
-        )
-        return str(row["value"]) if row else ""
+        with self._db.session() as session:
+            row = session.scalars(
+                select(RuntimeSetting).where(RuntimeSetting.key == key)
+            ).first()
+            return str(row.value) if row is not None else ""
 
     async def set(self, key: str, value: str) -> None:
         """Upsert one key (`ON CONFLICT DO UPDATE`), mirrors
         `setRuntimeValue` / the per-key loop in `updateSettings`.
         """
-        await self._db.run(
-            """
-            INSERT INTO runtime_settings (key, value) VALUES (?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value
-            """,
-            key,
-            value,
+        stmt = insert(RuntimeSetting).values(key=key, value=value)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["key"],
+            set_={"value": stmt.excluded.value},
         )
+        with self._db.session() as session:
+            session.execute(stmt)
 
     async def set_many(self, values: dict[str, str]) -> None:
         """Upsert every entry in `values` (used by settings PATCH)."""

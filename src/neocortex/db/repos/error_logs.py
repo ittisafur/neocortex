@@ -10,12 +10,15 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import select
+
+from neocortex.db.models import ErrorLog
+from neocortex.db.session import Database, row_to_dict
 
 
 class ErrorLogsRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def create(
         self,
@@ -27,29 +30,29 @@ class ErrorLogsRepo:
     ) -> dict[str, Any]:
         log_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
-        await self._db.run(
-            """
-            INSERT INTO error_logs (id, source, level, message, detail, timestamp)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            log_id,
-            source,
-            level,
-            message[:500],
-            (detail or "")[:2000],
-            now,
-        )
-        row = await self._db.first("SELECT * FROM error_logs WHERE id = ?", log_id)
-        assert row is not None
-        return row
+        with self._db.session() as session:
+            session.add(
+                ErrorLog(
+                    id=log_id,
+                    source=source,
+                    level=level,
+                    message=message[:500],
+                    detail=(detail or "")[:2000],
+                    timestamp=now,
+                )
+            )
+        with self._db.session() as session:
+            row = session.scalars(select(ErrorLog).where(ErrorLog.id == log_id)).first()
+            assert row is not None
+            return row_to_dict(row)
 
     async def list(self, *, page: int = 1, limit: int = 20) -> list[dict[str, Any]]:
         offset = max(0, (page - 1) * limit)
-        return await self._db.all(
-            """
-            SELECT * FROM error_logs
-            ORDER BY timestamp DESC LIMIT ? OFFSET ?
-            """,
-            limit,
-            offset,
-        )
+        with self._db.session() as session:
+            rows = session.scalars(
+                select(ErrorLog)
+                .order_by(ErrorLog.timestamp.desc())
+                .limit(limit)
+                .offset(offset)
+            ).all()
+            return [row_to_dict(row) for row in rows]

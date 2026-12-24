@@ -20,6 +20,11 @@ from workers import fetch
 from neocortex.obs import log_error
 from neocortex.scout.enrichment.types import ProviderRotateError, error_detail
 from neocortex.scout.free_tier import secret, spend
+from neocortex.scout.pipeline_schemas import (
+    FIRECRAWL_ADAPTER,
+    FIRECRAWL_META_ADAPTER,
+    FIRECRAWL_PAGE_ADAPTER,
+)
 from neocortex.scout.ssrf import assert_safe_url, is_safe_url
 from neocortex.scout.website_fetcher import MAX_BYTES, looks_like_html, robots_allow
 
@@ -158,26 +163,27 @@ def _contact_link(html: str, base_url: str) -> str:
     return ""
 
 
-def _text(value: Any) -> str:
-    return value if isinstance(value, str) else ""
-
-
 def _to_page(url: str, data: dict[str, Any]) -> dict[str, Any]:
     """Map a scrape to `website_fetcher`'s page shape. `html` is only set for
     a readable 2xx page; otherwise `error` says why not."""
-    meta = data.get("metadata")
-    meta = meta if isinstance(meta, dict) else {}
-    status = meta.get("statusCode")
+    page = FIRECRAWL_PAGE_ADAPTER.validate_python(data)
+    meta_raw = page.metadata
+    meta = (
+        FIRECRAWL_META_ADAPTER.validate_python(meta_raw)
+        if isinstance(meta_raw, dict)
+        else FIRECRAWL_META_ADAPTER.validate_python({})
+    )
+    status = meta.statusCode
     status = status if type(status) is int else 0
-    final_url = _text(meta.get("url")) or url
-    content_type = _text(meta.get("contentType"))
-    html = raw = _text(data.get("rawHtml"))
+    final_url = meta.url or url
+    content_type = meta.contentType
+    html = raw = page.rawHtml
     readable = bool(raw.strip()) and not is_js_shell(raw)
     # The docs disagree on whether `rawHtml` is the page before or after its
     # scripts ran. `html` is the rendered page but has no <head> or scripts, so
     # a raw shell is read together with it.
     if not readable:
-        rendered = _text(data.get("html"))
+        rendered = page.html
         readable = bool(_visible_text(rendered))
         html = f"{rendered}\n{raw}"
 
@@ -238,8 +244,14 @@ async def _scrape(env: Any, api_key: str, url: str) -> dict[str, Any]:
         payload = await res.json()
     except Exception as exc:  # noqa: BLE001
         raise ProviderRotateError("Firecrawl sent an unreadable response") from exc
-    data = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(data, dict) or payload.get("success") is False:
+    if not isinstance(payload, dict):
+        data = None
+        success = None
+    else:
+        parsed = FIRECRAWL_ADAPTER.validate_python(payload)
+        data = parsed.data
+        success = parsed.success
+    if not isinstance(data, dict) or success is False:
         raise ProviderRotateError("Firecrawl returned no page")
     return _to_page(url, data)
 

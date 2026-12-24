@@ -16,55 +16,60 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import select
+
+from neocortex.db.models import Business, CampaignLead, LeadScore
+from neocortex.db.session import Database, row_to_dict
 
 
 class CampaignLeadsRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def attach(
         self, *, campaign_id: str, business_id: str, status: str = "discovered"
     ) -> None:
         """Port of `attachToCampaign`: no-op if `(campaign_id, business_id)`
         is already linked, otherwise insert a new `campaign_leads` row."""
-        existing = await self._db.first(
-            "SELECT id FROM campaign_leads WHERE campaign_id = ? AND business_id = ?",
-            campaign_id,
-            business_id,
-        )
-        if existing:
-            return
-
-        lead_id = "cl_" + uuid.uuid4().hex
-        now = datetime.now(timezone.utc).isoformat()
-        await self._db.run(
-            """
-            INSERT INTO campaign_leads (id, campaign_id, business_id, status, added_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            lead_id,
-            campaign_id,
-            business_id,
-            status,
-            now,
-        )
+        with self._db.session() as session:
+            existing = session.scalars(
+                select(CampaignLead.id).where(
+                    CampaignLead.campaign_id == campaign_id,
+                    CampaignLead.business_id == business_id,
+                )
+            ).first()
+            if existing:
+                return
+            session.add(
+                CampaignLead(
+                    id="cl_" + uuid.uuid4().hex,
+                    campaign_id=campaign_id,
+                    business_id=business_id,
+                    status=status,
+                    added_at=datetime.now(timezone.utc).isoformat(),
+                )
+            )
 
     async def list_for_campaign(self, campaign_id: str) -> list[dict[str, Any]]:
-        return await self._db.all(
-            "SELECT * FROM campaign_leads WHERE campaign_id = ? ORDER BY added_at DESC",
-            campaign_id,
-        )
+        with self._db.session() as session:
+            rows = session.scalars(
+                select(CampaignLead)
+                .where(CampaignLead.campaign_id == campaign_id)
+                .order_by(CampaignLead.added_at.desc())
+            ).all()
+            return [row_to_dict(row) for row in rows]
 
     async def list_unscored_with_website(self, campaign_id: str) -> list[str]:
-        rows = await self._db.all(
-            """
-            SELECT b.id FROM campaign_leads cl
-            JOIN businesses b ON b.id = cl.business_id
-            LEFT JOIN lead_scores ls ON ls.business_id = b.id
-            WHERE cl.campaign_id = ? AND b.website_url != '' AND ls.id IS NULL
-            ORDER BY cl.added_at
-            """,
-            campaign_id,
-        )
-        return [row["id"] for row in rows]
+        with self._db.session() as session:
+            rows = session.scalars(
+                select(Business.id)
+                .join(CampaignLead, CampaignLead.business_id == Business.id)
+                .outerjoin(LeadScore, LeadScore.business_id == Business.id)
+                .where(
+                    CampaignLead.campaign_id == campaign_id,
+                    Business.website_url != "",
+                    LeadScore.id.is_(None),
+                )
+                .order_by(CampaignLead.added_at)
+            ).all()
+            return list(rows)

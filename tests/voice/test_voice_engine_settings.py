@@ -7,12 +7,19 @@ and the operator `GET/POST /api/settings` validation.
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+_API_TESTS = Path(__file__).resolve().parents[1] / "api"
+if str(_API_TESTS) not in sys.path:
+    sys.path.insert(0, str(_API_TESTS))
+
+from support import call
 from voice_fakes import FakeRawD1Binding, new_sqlite_conn
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.runtime_settings import RuntimeSettingsRepo
 from neocortex.voice.gates import report_gate
 from neocortex.voice.internal_routes import (
@@ -24,8 +31,8 @@ from neocortex.voice.internal_routes import (
     normalize_voice_model,
     voice_provider,
 )
-from neocortex.voice.internal_routes import handle as handle_internal
-from neocortex.voice.routes import handle as handle_api
+handle_internal = call
+handle_api = call
 
 TOKEN = "agent-secret"
 GEMINI = "google/gemini-4-live"
@@ -86,11 +93,11 @@ async def _post(env: _Env, body: dict) -> Any:
 
 
 async def _stored(env: _Env, key: str) -> str:
-    return await RuntimeSettingsRepo(D1(env.DB)).get(key)
+    return await RuntimeSettingsRepo(Database(env.DB)).get(key)
 
 
 async def _unlock_bangla(env: _Env) -> None:
-    db = D1(env.DB)
+    db = Database(env.DB)
     assert (await report_gate(db, "en_hello", "call-1-1", True))["ok"]
     assert (await report_gate(db, "en_booking", "call-1-2", True))["ok"]
 
@@ -189,7 +196,7 @@ async def test_internal_settings_defaults():
 @pytest.mark.asyncio
 async def test_internal_settings_keeps_legacy_alnilam_on_gemini():
     env = _Env()
-    await RuntimeSettingsRepo(D1(env.DB)).set("voice", "Alnilam")
+    await RuntimeSettingsRepo(Database(env.DB)).set("voice", "Alnilam")
     body = await _internal_settings(env)
     assert body["voice_model"] == GEMINI
     assert body["voice"] == "Alnilam"
@@ -199,7 +206,7 @@ async def test_internal_settings_keeps_legacy_alnilam_on_gemini():
 @pytest.mark.asyncio
 async def test_internal_settings_maps_voice_to_model_provider_without_rewriting_row():
     env = _Env()
-    repo = RuntimeSettingsRepo(D1(env.DB))
+    repo = RuntimeSettingsRepo(Database(env.DB))
     await repo.set("voice", "cedar")
     assert (await _internal_settings(env))["voice"] == "Charon"
     await repo.set("voice_model", MINI)
@@ -213,7 +220,7 @@ async def test_internal_settings_maps_voice_to_model_provider_without_rewriting_
 @pytest.mark.asyncio
 async def test_internal_settings_reads_stored_engine_and_model():
     env = _Env()
-    repo = RuntimeSettingsRepo(D1(env.DB))
+    repo = RuntimeSettingsRepo(Database(env.DB))
     await repo.set("voice_engine", "pipeline")
     await repo.set("voice_model", MINI)
     await repo.set("voice", "marin")
@@ -226,7 +233,7 @@ async def test_internal_settings_reads_stored_engine_and_model():
 @pytest.mark.asyncio
 async def test_internal_settings_reads_stored_gemini_model():
     env = _Env()
-    repo = RuntimeSettingsRepo(D1(env.DB))
+    repo = RuntimeSettingsRepo(Database(env.DB))
     await repo.set("voice_model", "google/gemini-3.8-live-extended-thinking")
     await repo.set("voice", "Puck")
     body = await _internal_settings(env)
@@ -237,7 +244,7 @@ async def test_internal_settings_reads_stored_gemini_model():
 @pytest.mark.asyncio
 async def test_internal_settings_garbage_stored_values_fall_back():
     env = _Env()
-    repo = RuntimeSettingsRepo(D1(env.DB))
+    repo = RuntimeSettingsRepo(Database(env.DB))
     await repo.set("voice_engine", "bogus")
     await repo.set("voice_model", "bogus")
     body = await _internal_settings(env)
@@ -249,7 +256,7 @@ async def test_internal_settings_garbage_stored_values_fall_back():
 async def test_internal_settings_keeps_bangla_voice_when_unlocked():
     env = _Env()
     await _unlock_bangla(env)
-    repo = RuntimeSettingsRepo(D1(env.DB))
+    repo = RuntimeSettingsRepo(Database(env.DB))
     await repo.set("market", "bd")
     await repo.set("language", "bn-IN")
     await repo.set("voice", "bn-IN-Standard-B")
@@ -261,7 +268,7 @@ async def test_internal_settings_keeps_bangla_voice_when_unlocked():
 @pytest.mark.asyncio
 async def test_internal_settings_locked_bangla_coerces_to_model_voice():
     env = _Env()
-    repo = RuntimeSettingsRepo(D1(env.DB))
+    repo = RuntimeSettingsRepo(Database(env.DB))
     await repo.set("market", "bd")
     await repo.set("language", "bn-IN")
     await repo.set("voice", "bn-IN-Standard-B")
@@ -391,7 +398,7 @@ async def test_api_settings_accepts_alnilam_on_post():
 @pytest.mark.asyncio
 async def test_api_settings_save_rewrites_mismatched_voice():
     env = _Env()
-    await RuntimeSettingsRepo(D1(env.DB)).set("voice", "cedar")
+    await RuntimeSettingsRepo(Database(env.DB)).set("voice", "cedar")
     resp = await _post(env, {"persona_name": "Jake"})
     assert resp.status == 200
     assert _body(resp)["settings"]["voice"] == "Charon"

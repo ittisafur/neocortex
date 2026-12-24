@@ -45,6 +45,22 @@ async def test_pain_points_replace_cycle():
 
 
 @pytest.mark.asyncio
+async def test_pain_points_delete_leaves_an_unrelated_business_untouched():
+    db = FakeD1()
+    target = await _biz(db)
+    other = await BusinessesRepo(db).create(name="Other", website_url="https://other.example")
+    repo = PainPointsRepo(db)
+    await repo.insert_many(target, [{"title": "A", "confidence": 0.5}])
+    await repo.insert_many(other["id"], [{"title": "Keep", "confidence": 0.4}])
+
+    await repo.delete_for_business(target)
+
+    kept = await repo.list_for_business(other["id"])
+    assert len(kept) == 1
+    assert kept[0]["title"] == "Keep"
+
+
+@pytest.mark.asyncio
 async def test_opportunities_uppercases_service_category():
     db = FakeD1()
     biz_id = await _biz(db)
@@ -55,6 +71,22 @@ async def test_opportunities_uppercases_service_category():
     rows = await repo.list_for_business(biz_id)
     assert rows[0]["service_category"] == "BOOKING"
     assert rows[0]["id"].startswith("opp_")
+
+
+@pytest.mark.asyncio
+async def test_opportunities_delete_leaves_an_unrelated_business_untouched():
+    db = FakeD1()
+    target = await _biz(db)
+    other = await BusinessesRepo(db).create(name="Other", website_url="https://other.example")
+    repo = OpportunitiesRepo(db)
+    await repo.insert_many(target, [{"title": "A", "confidence": 0.5}])
+    await repo.insert_many(other["id"], [{"title": "Keep", "confidence": 0.4}])
+
+    await repo.delete_for_business(target)
+
+    kept = await repo.list_for_business(other["id"])
+    assert len(kept) == 1
+    assert kept[0]["title"] == "Keep"
 
 
 @pytest.mark.asyncio
@@ -95,6 +127,34 @@ async def test_lead_scores_upsert():
 
 
 @pytest.mark.asyncio
+async def test_lead_scores_upsert_and_delete_leave_an_unrelated_row_untouched():
+    db = FakeD1()
+    target = await _biz(db)
+    other = await BusinessesRepo(db).create(name="Other", website_url="https://other.example")
+    repo = LeadScoresRepo(db)
+    kwargs = dict(
+        overall_score=55,
+        fit_score=50,
+        need_score=40,
+        timing_score=50,
+        contactability_score=60,
+        service_fit_score=45,
+        confidence_score=40,
+        explanation=[],
+        model_version="m1",
+    )
+    await repo.upsert(target, **kwargs)
+    await repo.upsert(other["id"], **{**kwargs, "overall_score": 12, "model_version": "keep"})
+
+    await repo.upsert(target, **{**kwargs, "overall_score": 80})
+    await repo.delete_for_business(target)
+
+    kept = await repo.get_by_business_id(other["id"])
+    assert kept["overall_score"] == 12
+    assert kept["model_version"] == "keep"
+
+
+@pytest.mark.asyncio
 async def test_business_enrichment_and_contacts():
     db = FakeD1()
     biz_id = await _biz(db)
@@ -114,6 +174,13 @@ async def test_business_enrichment_and_contacts():
     )
     refreshed = await enr.get_by_business_id(biz_id)
     assert refreshed["contacts_found"] == 1
+
+    other = await BusinessesRepo(db).create(name="Other", website_url="https://other.example")
+    await enr.upsert(other["id"], enrich_status="completed", summary="keep me")
+    await enr.upsert(biz_id, enrich_status="failed", summary="changed")
+    untouched = await enr.get_by_business_id(other["id"])
+    assert untouched["summary"] == "keep me"
+    assert untouched["enrich_status"] == "completed"
 
     ct = await contacts.insert(
         biz_id,
@@ -172,3 +239,12 @@ async def test_lead_dossiers_upsert_maps_json():
     assert dos["contact"]["email"] == "a@x.com"
     assert dos["icp_id"] == "icp_1"
     assert dos["icp_snapshot"]["messaging_angles"] == ["x"]
+
+    other = await BusinessesRepo(db).create(name="Other", website_url="https://other.example")
+    kept = await repo.upsert(other["id"], status="ready", angle="keep")
+    await repo.set_status(biz_id, "stale")
+    await repo.upsert(biz_id, status="draft", angle="changed")
+    untouched = await repo.get_by_business_id(other["id"])
+    assert untouched["id"] == kept["id"]
+    assert untouched["status"] == "ready"
+    assert untouched["angle"] == "keep"

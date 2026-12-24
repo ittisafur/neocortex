@@ -16,7 +16,9 @@ from typing import Any
 from sqlalchemy import select, update
 
 from neocortex.db.models import Job
-from neocortex.db.session import as_database, row_to_dict
+from neocortex.db.session import Database, row_to_dict
+from neocortex.jobs.schemas import JobPayloadColumn
+from neocortex.obs import error_text
 
 
 # An active row older than this is treated as dead, so a run that never
@@ -31,13 +33,21 @@ def active_job_cutoff() -> str:
 def _job_dict(row: Job) -> dict[str, Any]:
     data = row_to_dict(row)
     payload_json = data.pop("payload_json", "{}")
-    data["payload"] = json.loads(payload_json) if payload_json else {}
+    if not payload_json:
+        data["payload"] = {}
+        return data
+    parsed = json.loads(payload_json)
+    if isinstance(parsed, dict):
+        payload = JobPayloadColumn.model_validate(parsed)
+        data["payload"] = payload.model_dump()
+    else:
+        data["payload"] = parsed
     return data
 
 
 class JobsRepo:
     def __init__(self, db: Any) -> None:
-        self._db = as_database(db)
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def create(
         self,
@@ -82,7 +92,7 @@ class JobsRepo:
         dict (callers should use `payload`, not re-parse it themselves).
         """
         with self._db.session() as session:
-            row = session.get(Job, job_id)
+            row = session.scalars(select(Job).where(Job.id == job_id)).first()
             return _job_dict(row) if row is not None else None
 
     async def find_active(
@@ -90,8 +100,8 @@ class JobsRepo:
     ) -> dict[str, Any] | None:
         """Newest queued/running job for an entity, ignoring dead rows."""
         with self._db.session() as session:
-            job_id = session.scalars(
-                select(Job.id)
+            row = session.scalars(
+                select(Job)
                 .where(
                     Job.entity_type == entity_type,
                     Job.entity_id == entity_id,
@@ -102,7 +112,7 @@ class JobsRepo:
                 .order_by(Job.created_at.desc())
                 .limit(1)
             ).first()
-        return await self.get(job_id) if job_id else None
+            return _job_dict(row) if row is not None else None
 
     async def start_workflow(self, job_id: str, binding: Any, params: dict) -> None:
         """Start `binding`'s Workflow for this job. `job_id` is passed along so
@@ -113,7 +123,7 @@ class JobsRepo:
             instance = await binding.create({"params": {**params, "job_id": job_id}})
         except Exception as exc:
             await self.update_status(
-                job_id, "failed", error=f"Could not start workflow: {exc}"[:500]
+                job_id, "failed", error=f"Could not start workflow: {error_text(exc)}"[:500]
             )
             raise
         await self.set_workflow_instance(job_id, str(getattr(instance, "id", instance)))

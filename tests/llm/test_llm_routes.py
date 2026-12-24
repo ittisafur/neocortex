@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
-import types
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -16,38 +15,24 @@ if str(_API_TESTS) not in sys.path:
 
 from support import call as handle
 
+_SUPPORT_PATH = Path(__file__).resolve().parents[1] / "db" / "db_support.py"
+_support_spec = importlib.util.spec_from_file_location(
+    "neocortex_test_db_support_llm_routes", _SUPPORT_PATH
+)
+_support = importlib.util.module_from_spec(_support_spec)
+assert _support_spec.loader is not None
+_support_spec.loader.exec_module(_support)
+
 
 class FakeRequest:
     def __init__(self, headers: dict | None = None) -> None:
         self.headers = headers or {}
 
 
-class FakeD1:
-    """Raw binding for `env.DB` — budget queries go through `D1(env.DB)`."""
-
-    def prepare(self, sql: str) -> "_Stmt":
-        return _Stmt(sql)
-
-
-class _Stmt:
-    def __init__(self, sql: str) -> None:
-        self._sql = sql
-        self._params: tuple[Any, ...] = ()
-
-    def bind(self, *params: Any) -> "_Stmt":
-        self._params = params
-        return self
-
-    async def first(self) -> dict | None:
-        return None
-
-    async def run(self) -> Any:
-        return types.SimpleNamespace(success=True, results=[], meta={})
-
-
 class FakeEnv:
     def __init__(self) -> None:
-        self.DB = FakeD1()
+        engine = _support.make_engine()
+        self.DB = _support.make_binding(engine)
         self.AGENT_API_TOKEN = "test-agent-token"
 
 
@@ -91,3 +76,45 @@ async def test_budget_happy_path_with_bearer():
     body = json.loads(resp.body)
     assert body["ok"] is True
     assert "usage" in body
+
+
+@pytest.mark.asyncio
+async def test_budget_uses_one_grouped_usage_query(monkeypatch):
+    from neocortex.llm.router import known_providers
+
+    env = FakeEnv()
+    statements: list[str] = []
+    env.DB._conn.set_trace_callback(statements.append)
+    called = {"today": 0, "grouped": 0}
+    real_grouped = __import__(
+        "neocortex.llm.budget", fromlist=["usage_today_for"]
+    ).usage_today_for
+
+    async def grouped(db, providers):
+        called["grouped"] += 1
+        return await real_grouped(db, providers)
+
+    async def today(db, provider):
+        called["today"] += 1
+        raise AssertionError("budget route must not loop usage_today")
+
+    monkeypatch.setattr("neocortex.llm.routes.budget.usage_today_for", grouped)
+    monkeypatch.setattr("neocortex.llm.routes.budget.usage_today", today)
+
+    resp = await handle(
+        FakeRequest(headers=_auth_headers(env)),
+        env,
+        "/api/llm/budget",
+        "GET",
+    )
+    env.DB._conn.set_trace_callback(None)
+    assert resp.status == 200
+    body = json.loads(resp.body)
+    assert list(body["usage"]) == sorted(known_providers())
+    assert called == {"today": 0, "grouped": 1}
+    selects = [
+        sql
+        for sql in statements
+        if "provider_usage" in sql.lower() and sql.lstrip().lower().startswith("select")
+    ]
+    assert len(selects) == 1

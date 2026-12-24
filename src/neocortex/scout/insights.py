@@ -19,7 +19,17 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import case, exists, func, literal, select
+
+from neocortex.db.models import (
+    Business,
+    Campaign,
+    CampaignLead,
+    LeadDossier,
+    LeadScore,
+    ProviderUsage,
+)
+from neocortex.db.session import Database
 
 # Lifecycle buckets used by segment / cost aggregations (lowercase DB values).
 _ENGAGED = ("replied", "meeting_booked", "won")
@@ -34,23 +44,34 @@ _QUALIFIED_PLUS = (
     "won",
 )
 
-_OWNER_BIZ = (
-    "EXISTS ("
-    "SELECT 1 FROM campaign_leads cl "
-    "JOIN campaigns c ON c.id = cl.campaign_id "
-    "WHERE cl.business_id = b.id AND c.created_by_user_id = ?"
-    ")"
-)
+
+def _owned_by(owner_user_id: str):
+    return exists(
+        select(CampaignLead.business_id)
+        .join(Campaign, Campaign.id == CampaignLead.campaign_id)
+        .where(
+            CampaignLead.business_id == Business.id,
+            Campaign.created_by_user_id == owner_user_id,
+        )
+    )
+
+
+def _blank_as_unknown(column: Any):
+    return func.coalesce(func.nullif(column, ""), "unknown")
+
+
+def _mapping_rows(rows: Any) -> list[dict[str, Any]]:
+    return [dict(row._mapping) for row in rows]
 
 
 class InsightsService:
     def __init__(self, env: Any) -> None:
-        self._db = D1(env.DB)
+        self._db = Database(env.DB)
 
-    def _owner_clause(self, owner_user_id: str | None) -> tuple[str, list[Any]]:
+    def _owner_filter(self, owner_user_id: str | None):
         if not owner_user_id:
-            return "1 = 1", []
-        return _OWNER_BIZ, [owner_user_id]
+            return None
+        return _owned_by(owner_user_id)
 
     async def funnel(
         self,
@@ -58,31 +79,29 @@ class InsightsService:
         *,
         owner_user_id: str | None = None,
     ) -> dict[str, Any]:
-        owner_sql, owner_params = self._owner_clause(owner_user_id)
+        owner = self._owner_filter(owner_user_id)
+        count = func.count().label("count")
+        stage = Business.lifecycle_status.label("stage")
         if campaign_id:
-            stages = await self._db.all(
-                f"""
-                SELECT b.lifecycle_status AS stage, COUNT(*) AS count
-                FROM businesses b
-                JOIN campaign_leads cl ON cl.business_id = b.id
-                WHERE cl.campaign_id = ? AND {owner_sql}
-                GROUP BY b.lifecycle_status
-                ORDER BY count DESC
-                """,
-                campaign_id,
-                *owner_params,
+            stmt = (
+                select(stage, count)
+                .select_from(Business)
+                .join(CampaignLead, CampaignLead.business_id == Business.id)
+                .where(CampaignLead.campaign_id == campaign_id)
+                .group_by(Business.lifecycle_status)
+                .order_by(count.desc())
             )
         else:
-            stages = await self._db.all(
-                f"""
-                SELECT b.lifecycle_status AS stage, COUNT(*) AS count
-                FROM businesses b
-                WHERE {owner_sql}
-                GROUP BY b.lifecycle_status
-                ORDER BY count DESC
-                """,
-                *owner_params,
+            stmt = (
+                select(stage, count)
+                .select_from(Business)
+                .group_by(Business.lifecycle_status)
+                .order_by(count.desc())
             )
+        if owner is not None:
+            stmt = stmt.where(owner)
+        with self._db.session() as session:
+            stages = _mapping_rows(session.execute(stmt).all())
 
         # Phase 3: outreach_handoffs table does not exist yet.
         handoffs: list[dict[str, Any]] = []
@@ -94,70 +113,62 @@ class InsightsService:
         }
 
     async def segments(self, *, owner_user_id: str | None = None) -> dict[str, Any]:
-        engaged_in = ", ".join(f"'{s}'" for s in _ENGAGED)
-        booked_in = ", ".join(f"'{s}'" for s in _BOOKED)
-        owner_sql, owner_params = self._owner_clause(owner_user_id)
+        owner = self._owner_filter(owner_user_id)
+        engaged = func.sum(
+            case((Business.lifecycle_status.in_(_ENGAGED), 1), else_=0)
+        ).label("engaged")
+        booked = func.sum(
+            case((Business.lifecycle_status.in_(_BOOKED), 1), else_=0)
+        ).label("booked")
+        leads = func.count().label("leads")
 
-        by_industry = await self._db.all(
-            f"""
-            SELECT COALESCE(NULLIF(b.industry, ''), 'unknown') AS industry,
-                   COUNT(*) AS leads,
-                   SUM(CASE WHEN b.lifecycle_status IN ({engaged_in}) THEN 1 ELSE 0 END) AS engaged,
-                   SUM(CASE WHEN b.lifecycle_status IN ({booked_in}) THEN 1 ELSE 0 END) AS booked
-            FROM businesses b
-            WHERE {owner_sql}
-            GROUP BY industry
-            ORDER BY leads DESC
-            LIMIT 30
-            """,
-            *owner_params,
+        industry = _blank_as_unknown(Business.industry).label("industry")
+        by_industry_stmt = (
+            select(industry, leads, engaged, booked)
+            .select_from(Business)
+            .group_by(Business.industry)
+            .order_by(leads.desc())
+            .limit(30)
         )
+        state = _blank_as_unknown(Business.state).label("state")
+        city = _blank_as_unknown(Business.city).label("city")
+        by_geo_stmt = (
+            select(state, city, leads, booked)
+            .select_from(Business)
+            .group_by(Business.state, Business.city)
+            .order_by(leads.desc())
+            .limit(40)
+        )
+        gbp = _blank_as_unknown(Business.gbp_claim_status).label("gbp_claim_status")
+        by_gbp_stmt = (
+            select(gbp, leads, booked)
+            .select_from(Business)
+            .group_by(Business.gbp_claim_status)
+        )
+        score_band = case(
+            (LeadScore.overall_score >= 0.8, "0.8+"),
+            (LeadScore.overall_score >= 0.6, "0.6-0.8"),
+            (LeadScore.overall_score >= 0.4, "0.4-0.6"),
+            else_="<0.4",
+        ).label("score_band")
+        by_score_stmt = (
+            select(score_band, leads, booked)
+            .select_from(LeadScore)
+            .join(Business, Business.id == LeadScore.business_id)
+            .group_by(score_band)
+            .order_by(score_band.desc())
+        )
+        if owner is not None:
+            by_industry_stmt = by_industry_stmt.where(owner)
+            by_geo_stmt = by_geo_stmt.where(owner)
+            by_gbp_stmt = by_gbp_stmt.where(owner)
+            by_score_stmt = by_score_stmt.where(owner)
 
-        by_geo = await self._db.all(
-            f"""
-            SELECT COALESCE(NULLIF(b.state, ''), 'unknown') AS state,
-                   COALESCE(NULLIF(b.city, ''), 'unknown') AS city,
-                   COUNT(*) AS leads,
-                   SUM(CASE WHEN b.lifecycle_status IN ({booked_in}) THEN 1 ELSE 0 END) AS booked
-            FROM businesses b
-            WHERE {owner_sql}
-            GROUP BY state, city
-            ORDER BY leads DESC
-            LIMIT 40
-            """,
-            *owner_params,
-        )
-
-        by_gbp = await self._db.all(
-            f"""
-            SELECT COALESCE(NULLIF(b.gbp_claim_status, ''), 'unknown') AS gbp_claim_status,
-                   COUNT(*) AS leads,
-                   SUM(CASE WHEN b.lifecycle_status IN ({booked_in}) THEN 1 ELSE 0 END) AS booked
-            FROM businesses b
-            WHERE {owner_sql}
-            GROUP BY gbp_claim_status
-            """,
-            *owner_params,
-        )
-
-        by_score = await self._db.all(
-            f"""
-            SELECT CASE
-                     WHEN ls.overall_score >= 0.8 THEN '0.8+'
-                     WHEN ls.overall_score >= 0.6 THEN '0.6-0.8'
-                     WHEN ls.overall_score >= 0.4 THEN '0.4-0.6'
-                     ELSE '<0.4'
-                   END AS score_band,
-                   COUNT(*) AS leads,
-                   SUM(CASE WHEN b.lifecycle_status IN ({booked_in}) THEN 1 ELSE 0 END) AS booked
-            FROM lead_scores ls
-            JOIN businesses b ON b.id = ls.business_id
-            WHERE {owner_sql}
-            GROUP BY score_band
-            ORDER BY score_band DESC
-            """,
-            *owner_params,
-        )
+        with self._db.session() as session:
+            by_industry = _mapping_rows(session.execute(by_industry_stmt).all())
+            by_geo = _mapping_rows(session.execute(by_geo_stmt).all())
+            by_gbp = _mapping_rows(session.execute(by_gbp_stmt).all())
+            by_score = _mapping_rows(session.execute(by_score_stmt).all())
 
         return {
             "byIndustry": by_industry,
@@ -168,48 +179,51 @@ class InsightsService:
 
     async def angles(self, *, owner_user_id: str | None = None) -> dict[str, Any]:
         # Phase 3: outreach_handoffs join deferred — engaged/booked stay 0.
-        owner_sql, owner_params = self._owner_clause(owner_user_id)
-        rows = await self._db.all(
-            f"""
-            SELECT COALESCE(NULLIF(d.angle, ''), 'unknown') AS angle,
-                   COUNT(DISTINCT d.business_id) AS dossiers,
-                   0 AS engaged,
-                   0 AS booked
-            FROM lead_dossiers d
-            JOIN businesses b ON b.id = d.business_id
-            WHERE {owner_sql}
-            GROUP BY angle
-            ORDER BY booked DESC, engaged DESC
-            LIMIT 40
-            """,
-            *owner_params,
+        owner = self._owner_filter(owner_user_id)
+        angle = _blank_as_unknown(LeadDossier.angle).label("angle")
+        dossiers = func.count(func.distinct(LeadDossier.business_id)).label("dossiers")
+        booked = literal(0).label("booked")
+        engaged = literal(0).label("engaged")
+        stmt = (
+            select(angle, dossiers, engaged, booked)
+            .select_from(LeadDossier)
+            .join(Business, Business.id == LeadDossier.business_id)
+            .group_by(LeadDossier.angle)
+            .order_by(booked.desc(), engaged.desc())
+            .limit(40)
         )
+        if owner is not None:
+            stmt = stmt.where(owner)
+        with self._db.session() as session:
+            rows = _mapping_rows(session.execute(stmt).all())
         return {"angles": rows}
 
     async def costs(self, *, owner_user_id: str | None = None) -> dict[str, Any]:
         # provider_usage has no business FK — leave global for all viewers.
-        usage = await self._db.all(
-            """
-            SELECT provider,
-                   SUM(credits_used) AS units,
-                   SUM(estimated_cost_usd) AS cost_usd,
-                   COUNT(*) AS events
-            FROM provider_usage
-            WHERE operation != 'free_tier'
-            GROUP BY provider
-            ORDER BY units DESC
-            """
+        usage_stmt = (
+            select(
+                ProviderUsage.provider.label("provider"),
+                func.sum(ProviderUsage.credits_used).label("units"),
+                func.sum(ProviderUsage.estimated_cost_usd).label("cost_usd"),
+                func.count().label("events"),
+            )
+            .where(ProviderUsage.operation != "free_tier")
+            .group_by(ProviderUsage.provider)
+            .order_by(func.sum(ProviderUsage.credits_used).desc())
         )
+        owner = self._owner_filter(owner_user_id)
+        qualified_stmt = (
+            select(func.count().label("count"))
+            .select_from(Business)
+            .where(Business.lifecycle_status.in_(_QUALIFIED_PLUS))
+        )
+        if owner is not None:
+            qualified_stmt = qualified_stmt.where(owner)
 
-        qualified_in = ", ".join(f"'{s}'" for s in _QUALIFIED_PLUS)
-        owner_sql, owner_params = self._owner_clause(owner_user_id)
-        qualified = await self._db.first(
-            f"""
-            SELECT COUNT(*) AS count FROM businesses b
-            WHERE b.lifecycle_status IN ({qualified_in}) AND {owner_sql}
-            """,
-            *owner_params,
-        )
+        with self._db.session() as session:
+            usage = _mapping_rows(session.execute(usage_stmt).all())
+            qualified_row = session.execute(qualified_stmt).first()
+            qualified = dict(qualified_row._mapping) if qualified_row is not None else None
 
         # Phase 3: outreach_handoffs table does not exist yet.
         booked_calls = 0

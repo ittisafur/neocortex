@@ -16,15 +16,20 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import select, update
+
+from neocortex.db.models import CampaignLead, Contact, LeadScore
 from neocortex.db.repos.business_enrichment import BusinessEnrichmentRepo
 from neocortex.db.repos.business_research import BusinessResearchRepo
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.db.repos.contacts import ContactsRepo
 from neocortex.db.repos.lead_scores import LeadScoresRepo
+from neocortex.db.session import Database
+from neocortex.obs import error_text
 from neocortex.scout.normalize import is_shared_host, normalize_domain
 from neocortex.scout.lifecycle import QUALIFY_THRESHOLD, after_enrichment
+from neocortex.scout.pipeline_schemas import load_json_list, load_signals
 
 # Port of `ENRICH_TTL_MS` (7 days).
 ENRICH_TTL_SECONDS = 7 * 24 * 60 * 60
@@ -57,18 +62,18 @@ def _is_fresh(existing: dict[str, Any] | None) -> bool:
     return age is not None and age < ENRICH_TTL_SECONDS
 
 
-async def _resolve_titles(db: D1, business_id: str) -> list[str]:
-    lead = await db.first(
-        """
-        SELECT campaign_id FROM campaign_leads
-        WHERE business_id = ? ORDER BY added_at DESC LIMIT 1
-        """,
-        business_id,
-    )
-    if not lead:
+async def _resolve_titles(db: Database, business_id: str) -> list[str]:
+    with db.session() as session:
+        campaign_id = session.scalars(
+            select(CampaignLead.campaign_id)
+            .where(CampaignLead.business_id == business_id)
+            .order_by(CampaignLead.added_at.desc())
+            .limit(1)
+        ).first()
+    if not campaign_id:
         return list(DEFAULT_TITLES)
 
-    campaign = await CampaignsRepo(db).get(str(lead.get("campaign_id") or ""))
+    campaign = await CampaignsRepo(db).get(str(campaign_id or ""))
     if not campaign:
         return list(DEFAULT_TITLES)
     filters = campaign.get("filters") or {}
@@ -87,7 +92,7 @@ async def run_business_enrichment(
     from neocortex.scout.enrichment.router import create_enrichment_router
     from neocortex.scout.enrichment.types import normalize_email
 
-    db = D1(env.DB)
+    db = Database(env.DB)
     businesses = BusinessesRepo(db)
     enrichment_repo = BusinessEnrichmentRepo(db)
     contacts_repo = ContactsRepo(db)
@@ -139,20 +144,13 @@ async def run_business_enrichment(
         evidence: list[str] = []
         contact_hits: list[dict[str, Any]] = []
         if research and research.get("signals_json"):
-            try:
-                signals = json.loads(research["signals_json"])
-                hits = signals.get("contact_hits") if isinstance(signals, dict) else None
-                if isinstance(hits, list):
-                    contact_hits = [h for h in hits if isinstance(h, dict)]
-            except (TypeError, ValueError):
-                contact_hits = []
+            signals = load_signals(research["signals_json"])
+            hits = signals.get("contact_hits")
+            if isinstance(hits, list):
+                contact_hits = [h for h in hits if isinstance(h, dict)]
         if research and research.get("evidence_json"):
-            try:
-                parsed = json.loads(research["evidence_json"])
-                if isinstance(parsed, list):
-                    evidence = [str(e) for e in parsed]
-            except (TypeError, ValueError):
-                evidence = []
+            parsed = load_json_list(research["evidence_json"])
+            evidence = [str(e) for e in parsed]
 
         titles = await _resolve_titles(db, business_id)
         domain = normalize_domain(
@@ -294,7 +292,7 @@ async def run_business_enrichment(
             "summary": summary,
         }
     except Exception as exc:
-        message = str(exc) or "Enrichment failed"
+        message = error_text(exc) or "Enrichment failed"
         await enrichment_repo.upsert(
             business_id,
             enrich_status="failed",
@@ -314,32 +312,31 @@ async def recheck_unknown_emails(env: Any, limit: int = 10) -> dict[str, Any]:
     from neocortex.scout.enrichment.router import create_enrichment_router
     from neocortex.scout.enrichment.types import normalize_email
 
-    db = D1(env.DB)
+    db = Database(env.DB)
     now = datetime.now(timezone.utc)
     oldest = (now - timedelta(seconds=_RECHECK_MAX_AGE)).isoformat()
     newest = (now - timedelta(seconds=_RECHECK_MIN_AGE)).isoformat()
-    rows = await db.all(
-        """
-        SELECT c.id AS id, c.business_id AS business_id, c.email AS email
-        FROM contacts c
-        INNER JOIN lead_scores ls ON ls.business_id = c.business_id
-        WHERE c.email != ''
-          AND c.email_status IN ('unknown', 'unknown_provider')
-          AND c.stale = 0
-          AND c.manual_override = 0
-          AND ls.overall_score >= ?
-          AND c.enriched_at >= ?
-          AND c.enriched_at <= ?
-          AND c.updated_at <= ?
-        ORDER BY c.enriched_at ASC
-        LIMIT ?
-        """,
-        QUALIFY_THRESHOLD,
-        oldest,
-        newest,
-        newest,
-        int(limit),
-    )
+    with db.session() as session:
+        fetched = session.execute(
+            select(Contact.id, Contact.business_id, Contact.email)
+            .join(LeadScore, LeadScore.business_id == Contact.business_id)
+            .where(
+                Contact.email != "",
+                Contact.email_status.in_(("unknown", "unknown_provider")),
+                Contact.stale == 0,
+                Contact.manual_override == 0,
+                LeadScore.overall_score >= QUALIFY_THRESHOLD,
+                Contact.enriched_at >= oldest,
+                Contact.enriched_at <= newest,
+                Contact.updated_at <= newest,
+            )
+            .order_by(Contact.enriched_at.asc())
+            .limit(int(limit))
+        ).all()
+        rows = [
+            {"id": contact_id, "business_id": business_id, "email": email}
+            for contact_id, business_id, email in fetched
+        ]
     router = create_enrichment_router(env)
     checked = 0
     decided = 0
@@ -356,24 +353,20 @@ async def recheck_unknown_emails(env: Any, limit: int = 10) -> dict[str, Any]:
             status = "unknown"
         ts = datetime.now(timezone.utc).isoformat()
         if status in _DECIDED:
-            await db.run(
-                """
-                UPDATE contacts
-                SET email_status = ?, verified_at = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                status,
-                ts,
-                ts,
-                contact_id,
-            )
+            with db.session() as session:
+                session.execute(
+                    update(Contact)
+                    .where(Contact.id == contact_id)
+                    .values(email_status=status, verified_at=ts, updated_at=ts)
+                )
             decided += 1
         else:
-            await db.run(
-                "UPDATE contacts SET updated_at = ? WHERE id = ?",
-                ts,
-                contact_id,
-            )
+            with db.session() as session:
+                session.execute(
+                    update(Contact)
+                    .where(Contact.id == contact_id)
+                    .values(updated_at=ts)
+                )
     return {"checked": checked, "decided": decided}
 
 
@@ -391,5 +384,5 @@ async def enqueue_enrich_if_domain(
         await run_business_enrichment(env, business_id, force=False)
     except Exception as exc:  # noqa: BLE001
         print(
-            f"Failed to run enrichment business_id={business_id} error={exc}"
+            f"Failed to run enrichment business_id={business_id} error={error_text(exc)}"
         )

@@ -11,22 +11,35 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import case, delete, func, select, update
+
+from neocortex.db.models import Contact
+from neocortex.db.session import Database, row_to_dict
+
+# Leave headroom under D1's 100 bound-parameter cap.
+_IN_CHUNK = 90
+
+
+def _chunks(values: list[str], size: int = _IN_CHUNK) -> list[list[str]]:
+    return [values[i : i + size] for i in range(0, len(values), size)]
 
 
 class ContactsRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def list_for_business(self, business_id: str) -> list[dict[str, Any]]:
-        return await self._db.all(
-            """
-            SELECT * FROM contacts
-            WHERE business_id = ?
-            ORDER BY stale ASC, is_primary DESC, created_at DESC
-            """,
-            business_id,
-        )
+        with self._db.session() as session:
+            rows = session.scalars(
+                select(Contact)
+                .where(Contact.business_id == business_id)
+                .order_by(
+                    Contact.stale.asc(),
+                    Contact.is_primary.desc(),
+                    Contact.created_at.desc(),
+                )
+            ).all()
+            return [row_to_dict(row) for row in rows]
 
     async def find_match(
         self,
@@ -40,46 +53,53 @@ class ContactsRepo:
     ) -> dict[str, Any] | None:
         """Existing contact for the same person: email, then LinkedIn URL,
         then phone, then (name + title). Email is already lower-cased."""
-        if email:
-            row = await self._db.first(
-                "SELECT * FROM contacts WHERE business_id = ? AND email = ?",
-                business_id,
-                email,
-            )
-            if row or not linkedin_url:
-                return row
-            # Someone first saved by profile only, whose email is now known.
-            return await self._db.first(
-                "SELECT * FROM contacts WHERE business_id = ? AND email = '' "
-                "AND linkedin_url = ?",
-                business_id,
-                linkedin_url,
-            )
-        if linkedin_url:
-            row = await self._db.first(
-                "SELECT * FROM contacts WHERE business_id = ? AND linkedin_url = ?",
-                business_id,
-                linkedin_url,
-            )
-            if row:
-                return row
-        if phone:
-            row = await self._db.first(
-                "SELECT * FROM contacts WHERE business_id = ? AND email = '' "
-                "AND phone = ?",
-                business_id,
-                phone,
-            )
-            if row:
-                return row
-        if full_name:
-            return await self._db.first(
-                "SELECT * FROM contacts WHERE business_id = ? AND email = '' "
-                "AND lower(full_name) = ? AND lower(title) = ?",
-                business_id,
-                full_name.lower(),
-                title.lower(),
-            )
+        with self._db.session() as session:
+            if email:
+                row = session.scalars(
+                    select(Contact).where(
+                        Contact.business_id == business_id, Contact.email == email
+                    )
+                ).first()
+                if row is not None or not linkedin_url:
+                    return row_to_dict(row) if row is not None else None
+                # Someone first saved by profile only, whose email is now known.
+                row = session.scalars(
+                    select(Contact).where(
+                        Contact.business_id == business_id,
+                        Contact.email == "",
+                        Contact.linkedin_url == linkedin_url,
+                    )
+                ).first()
+                return row_to_dict(row) if row is not None else None
+            if linkedin_url:
+                row = session.scalars(
+                    select(Contact).where(
+                        Contact.business_id == business_id,
+                        Contact.linkedin_url == linkedin_url,
+                    )
+                ).first()
+                if row is not None:
+                    return row_to_dict(row)
+            if phone:
+                row = session.scalars(
+                    select(Contact).where(
+                        Contact.business_id == business_id,
+                        Contact.email == "",
+                        Contact.phone == phone,
+                    )
+                ).first()
+                if row is not None:
+                    return row_to_dict(row)
+            if full_name:
+                row = session.scalars(
+                    select(Contact).where(
+                        Contact.business_id == business_id,
+                        Contact.email == "",
+                        func.lower(Contact.full_name) == full_name.lower(),
+                        func.lower(Contact.title) == title.lower(),
+                    )
+                ).first()
+                return row_to_dict(row) if row is not None else None
         return None
 
     async def merge_enriched(
@@ -107,17 +127,19 @@ class ContactsRepo:
         same address. Rows with `manual_override` are only marked as seen.
         """
         now = datetime.now(timezone.utc).isoformat()
+        contact_id = existing["id"]
         if existing.get("manual_override"):
-            await self._db.run(
-                "UPDATE contacts SET stale = 0, updated_at = ? WHERE id = ?",
-                now,
-                existing["id"],
-            )
-            row = await self._db.first(
-                "SELECT * FROM contacts WHERE id = ?", existing["id"]
-            )
-            assert row is not None
-            return row
+            with self._db.session() as session:
+                session.execute(
+                    update(Contact)
+                    .where(Contact.id == contact_id)
+                    .values(stale=0, updated_at=now)
+                )
+                row = session.scalars(
+                    select(Contact).where(Contact.id == contact_id)
+                ).first()
+                assert row is not None
+                return row_to_dict(row)
 
         def keep(old_key: str, new: str) -> str:
             return str(existing.get(old_key) or "") or (new or "")
@@ -137,33 +159,40 @@ class ContactsRepo:
         else:
             status, verified = old_status, str(existing.get("verified_at") or "")
 
-        await self._db.run(
-            """
-            UPDATE contacts SET
-                full_name = ?, first_name = ?, last_name = ?, title = ?,
-                email = ?, email_status = ?, phone = ?, linkedin_url = ?,
-                source_provider = ?, confidence = ?, verified_at = ?,
-                enriched_at = ?, stale = 0, updated_at = ?
-            WHERE id = ?
-            """,
-            keep("full_name", full_name),
-            keep("first_name", first_name),
-            keep("last_name", last_name),
-            keep("title", title),
-            keep("email", email),
-            status,
-            keep("phone", phone),
-            keep("linkedin_url", linkedin_url),
-            (source_provider or "") if stronger and source_provider else str(existing.get("source_provider") or ""),
-            float(confidence or 0) if stronger else float(existing.get("confidence") or 0),
-            verified,
-            enriched_at or now,
-            now,
-            existing["id"],
-        )
-        row = await self._db.first("SELECT * FROM contacts WHERE id = ?", existing["id"])
-        assert row is not None
-        return row
+        with self._db.session() as session:
+            session.execute(
+                update(Contact)
+                .where(Contact.id == contact_id)
+                .values(
+                    full_name=keep("full_name", full_name),
+                    first_name=keep("first_name", first_name),
+                    last_name=keep("last_name", last_name),
+                    title=keep("title", title),
+                    email=keep("email", email),
+                    email_status=status,
+                    phone=keep("phone", phone),
+                    linkedin_url=keep("linkedin_url", linkedin_url),
+                    source_provider=(
+                        (source_provider or "")
+                        if stronger and source_provider
+                        else str(existing.get("source_provider") or "")
+                    ),
+                    confidence=(
+                        float(confidence or 0)
+                        if stronger
+                        else float(existing.get("confidence") or 0)
+                    ),
+                    verified_at=verified,
+                    enriched_at=enriched_at or now,
+                    stale=0,
+                    updated_at=now,
+                )
+            )
+            row = session.scalars(
+                select(Contact).where(Contact.id == contact_id)
+            ).first()
+            assert row is not None
+            return row_to_dict(row)
 
     async def mark_stale_except(
         self, business_id: str, seen_ids: list[str], *, sources: list[str]
@@ -172,25 +201,61 @@ class ContactsRepo:
         (manual rows exempt)."""
         if not sources:
             return
-        sql = "UPDATE contacts SET stale = 1, is_primary = 0 WHERE business_id = ? AND manual_override = 0"
-        params: list[Any] = [business_id]
-        sql += f" AND source_provider IN ({','.join('?' for _ in sources)})"
-        params.extend(sources)
-        if seen_ids:
-            sql += f" AND id NOT IN ({','.join('?' for _ in seen_ids)})"
-            params.extend(seen_ids)
-        await self._db.run(sql, *params)
+        # SQLAlchemy binds stale/is_primary/manual_override as well as
+        # business_id, sources and seen ids. Stay at D1's 100-parameter cap.
+        n_params = 4 + len(sources) + len(seen_ids)
+        with self._db.session() as session:
+            if n_params <= 100:
+                stmt = (
+                    update(Contact)
+                    .where(
+                        Contact.business_id == business_id,
+                        Contact.manual_override == 0,
+                        Contact.source_provider.in_(sources),
+                    )
+                    .values(stale=1, is_primary=0)
+                )
+                if seen_ids:
+                    stmt = stmt.where(Contact.id.notin_(seen_ids))
+                session.execute(stmt)
+                return
+
+            candidate_ids: list[str] = []
+            for source_chunk in _chunks(list(sources)):
+                candidate_ids.extend(
+                    session.scalars(
+                        select(Contact.id).where(
+                            Contact.business_id == business_id,
+                            Contact.manual_override == 0,
+                            Contact.source_provider.in_(source_chunk),
+                        )
+                    ).all()
+                )
+            seen = set(seen_ids)
+            stale_ids = [cid for cid in candidate_ids if cid not in seen]
+            for id_chunk in _chunks(stale_ids):
+                session.execute(
+                    update(Contact)
+                    .where(
+                        Contact.id.in_(id_chunk),
+                        Contact.manual_override == 0,
+                    )
+                    .values(stale=1, is_primary=0)
+                )
 
     async def set_primary(self, business_id: str, contact_id: str) -> None:
-        await self._db.run(
-            "UPDATE contacts SET is_primary = CASE WHEN id = ? THEN 1 ELSE 0 END "
-            "WHERE business_id = ?",
-            contact_id,
-            business_id,
-        )
+        with self._db.session() as session:
+            session.execute(
+                update(Contact)
+                .where(Contact.business_id == business_id)
+                .values(
+                    is_primary=case((Contact.id == contact_id, 1), else_=0)
+                )
+            )
 
     async def delete_for_business(self, business_id: str) -> None:
-        await self._db.run("DELETE FROM contacts WHERE business_id = ?", business_id)
+        with self._db.session() as session:
+            session.execute(delete(Contact).where(Contact.business_id == business_id))
 
     async def insert(
         self,
@@ -213,33 +278,30 @@ class ContactsRepo:
         now = datetime.now(timezone.utc).isoformat()
         row_id = "ct_" + uuid.uuid4().hex
         enriched = enriched_at or now
-        await self._db.run(
-            """
-            INSERT INTO contacts (
-                id, business_id, full_name, first_name, last_name, title,
-                email, email_status, phone, linkedin_url, source_provider,
-                confidence, is_primary, verified_at, enriched_at,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            row_id,
-            business_id,
-            full_name or "",
-            first_name or "",
-            last_name or "",
-            title or "",
-            email or "",
-            email_status or "unknown",
-            phone or "",
-            linkedin_url or "",
-            source_provider or "",
-            float(confidence or 0),
-            1 if is_primary else 0,
-            verified_at or "",
-            enriched,
-            now,
-            now,
-        )
-        row = await self._db.first("SELECT * FROM contacts WHERE id = ?", row_id)
-        assert row is not None
-        return row
+        with self._db.session() as session:
+            session.add(
+                Contact(
+                    id=row_id,
+                    business_id=business_id,
+                    full_name=full_name or "",
+                    first_name=first_name or "",
+                    last_name=last_name or "",
+                    title=title or "",
+                    email=email or "",
+                    email_status=email_status or "unknown",
+                    phone=phone or "",
+                    linkedin_url=linkedin_url or "",
+                    source_provider=source_provider or "",
+                    confidence=float(confidence or 0),
+                    is_primary=1 if is_primary else 0,
+                    verified_at=verified_at or "",
+                    enriched_at=enriched,
+                    created_at=now,
+                    updated_at=now,
+                    manual_override=0,
+                    stale=0,
+                )
+            )
+            row = session.scalars(select(Contact).where(Contact.id == row_id)).first()
+            assert row is not None
+            return row_to_dict(row)

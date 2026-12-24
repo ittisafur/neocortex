@@ -74,6 +74,7 @@ _MIGRATION_PATHS = (
     _ROOT / "infra" / "migrations" / "0002_atlas.sql",  # icps FK for dossiers
     _ROOT / "infra" / "migrations" / "0003_scout.sql",
     _ROOT / "infra" / "migrations" / "0004_scout_ai.sql",
+    _ROOT / "infra" / "migrations" / "0006_fk_indexes.sql",
     _ROOT / "infra" / "migrations" / "0007_rbac_demo.sql",
     _ROOT / "infra" / "migrations" / "0013_profile_kind.sql",
     _ROOT / "infra" / "migrations" / "0015_contacts_merge.sql",
@@ -226,6 +227,8 @@ class FakeD1:
 
     def __init__(self, conn: sqlite3.Connection | None = None) -> None:
         self._conn = conn or _new_sqlite_conn()
+        # Converted repos open a SQLAlchemy session on this engine.
+        self.sqlalchemy_engine = _support.engine_from_connection(self._conn)
 
     def _assert_no_none(self, sql: str, params: tuple[Any, ...]) -> None:
         for i, value in enumerate(params):
@@ -257,7 +260,7 @@ def _new_sqlite_conn() -> sqlite3.Connection:
     """Fresh in-memory sqlite3 connection with the real migration SQL
     applied — shared setup for both `FakeD1` (D1-wrapper-level, used
     directly by repo tests) and `FakeRawD1Binding` (binding-level, used as
-    `env.DB` so `discovery.py`/`research.py`/`routes.py`'s own `D1(env.DB)`
+    `env.DB` so `discovery.py`/`research.py`/`routes.py`'s own `Database(env.DB)`
     calls exercise the REAL `neocortex.db.d1.D1` wrapper too)."""
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
@@ -310,7 +313,7 @@ class FakeRawD1Binding:
     .run()/.first()` surface, backed by the same real sqlite3 + migration
     SQL as `FakeD1`. Use this for `env.DB` in any test that exercises
     `discovery.py`/`research.py`/`routes.py` (all of which build their own
-    `D1(env.DB)` internally), so those tests also exercise the real
+    `Database(env.DB)` internally), so those tests also exercise the real
     `neocortex.db.d1.D1` wrapper's None-guard/`.to_py()`-unwrapping, not
     just this fake's behavior.
     """

@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 
 from workers import fetch
 
+from neocortex.obs import error_text
 from neocortex.scout.ssrf import SsrfError, assert_safe_url
 
 _CLAIM_PATTERNS = [
@@ -154,6 +155,6 @@ async def scrape_gbp_claim_status(place_id: str, maps_uri: str = "", retries: in
             if attempt < retries:
                 await asyncio.sleep(1.0 * (attempt + 1))
                 continue
-            return {"status": "unknown", "snippet": str(exc)[:120] or "fetch_failed"}
+            return {"status": "unknown", "snippet": error_text(exc)[:120] or "fetch_failed"}
 
     return {"status": "unknown", "snippet": "exhausted_retries"}

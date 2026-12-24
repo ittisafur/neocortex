@@ -14,6 +14,7 @@ from typing import Any
 
 from workers import fetch
 
+from neocortex.scout.enrichment.schemas import PDL_PERSON, PDL_SEARCH
 from neocortex.scout.enrichment.types import (
     ProviderRotateError,
     enrich_person,
@@ -82,18 +83,26 @@ class PdlProvider:
             )
 
         data = await res.json()
-        rows = data.get("data") or []
-        return [
-            enrich_person(
-                source_provider=self.name,
-                full_name=_text(row.get("full_name")),
-                first_name=_text(row.get("first_name")),
-                last_name=_text(row.get("last_name")),
-                title=_text(row.get("job_title")),
-                email=normalize_email(_text(row.get("work_email"))),
-                phone=_text(row.get("mobile_phone")),
-                linkedin_url=_text(row.get("linkedin_url")),
-                confidence=0.65,
+        if not isinstance(data, dict):
+            data.get("data")
+        parsed = PDL_SEARCH.validate_python(data)
+        rows = parsed.data or []
+        people = []
+        for row in rows:
+            if not isinstance(row, dict):
+                row.get("full_name")
+            person = PDL_PERSON.validate_python(row)
+            people.append(
+                enrich_person(
+                    source_provider=self.name,
+                    full_name=_text(person.full_name),
+                    first_name=_text(person.first_name),
+                    last_name=_text(person.last_name),
+                    title=_text(person.job_title),
+                    email=normalize_email(_text(person.work_email)),
+                    phone=_text(person.mobile_phone),
+                    linkedin_url=_text(person.linkedin_url),
+                    confidence=0.65,
+                )
             )
-            for row in rows
-        ]
+        return people

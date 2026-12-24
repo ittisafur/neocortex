@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 import neocortex.scout.web_search as web_search_module
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.scout.enrichment.decision_makers import (
     Company,
     DecisionMakerFinder,
@@ -101,10 +101,13 @@ def _payload(provider, rows):
 
 
 async def _booked(env):
-    rows = await D1(env.DB).all(
-        "SELECT provider, credits_used FROM provider_usage "
-        "WHERE operation = 'free_tier' ORDER BY created_at"
-    )
+    rows = [
+        dict(r)
+        for r in env.DB._conn.execute(
+            "SELECT provider, credits_used FROM provider_usage "
+            "WHERE operation = 'free_tier' ORDER BY created_at"
+        ).fetchall()
+    ]
     return [(row["provider"], row["credits_used"]) for row in rows]
 
 

@@ -10,17 +10,24 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import select, update
+
+from neocortex.db.models import BusinessEnrichment
+from neocortex.db.session import Database, row_to_dict
 
 
 class BusinessEnrichmentRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def get_by_business_id(self, business_id: str) -> dict[str, Any] | None:
-        return await self._db.first(
-            "SELECT * FROM business_enrichment WHERE business_id = ?", business_id
-        )
+        with self._db.session() as session:
+            row = session.scalars(
+                select(BusinessEnrichment).where(
+                    BusinessEnrichment.business_id == business_id
+                )
+            ).first()
+            return row_to_dict(row) if row is not None else None
 
     async def upsert(self, business_id: str, **fields: Any) -> dict[str, Any]:
         """Partial upsert: only keys present in `fields` overwrite; missing
@@ -44,41 +51,33 @@ class BusinessEnrichmentRepo:
         )
         updated_at = fields.get("updated_at", now)
 
+        values = {
+            "enrich_status": str(enrich_status or "pending"),
+            "contacts_found": int(contacts_found or 0),
+            "summary": str(summary or ""),
+            "content_hash": str(content_hash or ""),
+            "enriched_at": str(enriched_at or ""),
+            "updated_at": updated_at,
+        }
+
         if existing:
-            await self._db.run(
-                """
-                UPDATE business_enrichment SET
-                    enrich_status = ?, contacts_found = ?, summary = ?,
-                    content_hash = ?, enriched_at = ?, updated_at = ?
-                WHERE business_id = ?
-                """,
-                str(enrich_status or "pending"),
-                int(contacts_found or 0),
-                str(summary or ""),
-                str(content_hash or ""),
-                str(enriched_at or ""),
-                updated_at,
-                business_id,
-            )
+            with self._db.session() as session:
+                session.execute(
+                    update(BusinessEnrichment)
+                    .where(BusinessEnrichment.business_id == business_id)
+                    .values(**values)
+                )
         else:
             row_id = "enr_" + uuid.uuid4().hex
-            await self._db.run(
-                """
-                INSERT INTO business_enrichment (
-                    id, business_id, enrich_status, contacts_found, summary,
-                    content_hash, enriched_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                row_id,
-                business_id,
-                str(enrich_status or "pending"),
-                int(contacts_found or 0),
-                str(summary or ""),
-                str(content_hash or ""),
-                str(enriched_at or ""),
-                now,
-                updated_at,
-            )
+            with self._db.session() as session:
+                session.add(
+                    BusinessEnrichment(
+                        id=row_id,
+                        business_id=business_id,
+                        created_at=now,
+                        **values,
+                    )
+                )
 
         result = await self.get_by_business_id(business_id)
         assert result is not None

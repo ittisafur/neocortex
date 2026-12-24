@@ -35,6 +35,24 @@ async def test_create_check_slot_and_list():
 
 
 @pytest.mark.asyncio
+async def test_create_leaves_unrelated_row_untouched():
+    repo = AppointmentsRepo(FakeD1())
+    first = await repo.create(
+        name="Ada", phone="+1555", date="2026-10-20", time="10:00", service="demo"
+    )
+    second = await repo.create(
+        name="Bea", phone="+1666", date="2026-10-20", time="11:00", service="demo"
+    )
+    kept = await repo.get(first["id"])
+    other = await repo.get(second["id"])
+    assert kept is not None
+    assert kept["name"] == "Ada"
+    assert other is not None
+    assert other["name"] == "Bea"
+    assert other["time"] == "11:00"
+
+
+@pytest.mark.asyncio
 async def test_list_with_call_joins_booked_call():
     db = FakeD1()
     appts = AppointmentsRepo(db)

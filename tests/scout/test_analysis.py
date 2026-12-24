@@ -7,7 +7,7 @@ import json
 import pytest
 
 from scout_fakes import FakeRawD1Binding, _new_sqlite_conn
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.business_research import BusinessResearchRepo
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.lead_scores import LeadScoresRepo
@@ -22,7 +22,7 @@ class _FakeEnv:
 
 
 async def _seed_researched(env: _FakeEnv) -> str:
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(
         name="Acme Plumbing",
         industry="plumbing",
@@ -49,7 +49,7 @@ async def _seed_researched(env: _FakeEnv) -> str:
 @pytest.mark.asyncio
 async def test_analysis_requires_completed_research(monkeypatch):
     env = _FakeEnv()
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(name="X", website_url="https://x.example")
 
     with pytest.raises(ValueError, match="Research must be completed"):
@@ -95,7 +95,7 @@ async def test_analysis_persists_pains_opps_and_score(monkeypatch):
     assert result["opportunities"][0]["service_category"] == "LEAD_CAPTURE"
     assert result["score"]["overall_score"] >= 0
 
-    db = D1(env.DB)
+    db = Database(env.DB)
     score = await LeadScoresRepo(db).get_by_business_id(biz_id)
     assert score is not None
     biz = await BusinessesRepo(db).get(biz_id)

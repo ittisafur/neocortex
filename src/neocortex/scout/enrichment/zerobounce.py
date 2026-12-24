@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 from workers import fetch
 
 from neocortex.scout.enrichment.types import ProviderRotateError, error_detail
+from neocortex.scout.enrichment.schemas import ZEROBOUNCE
 from neocortex.scout.free_tier import secret, spend
 
 
@@ -45,17 +46,18 @@ class ZeroBounceProvider:
         data = await res.json()
         if not isinstance(data, dict):
             return "unknown_provider"
+        parsed = ZEROBOUNCE.validate_python(data)
         # A bad key and an empty balance share one documented body,
         # {"error": "Invalid API Key or your account ran out of credits"}.
-        if data.get("error"):
+        if parsed.error:
             raise ProviderRotateError("ZeroBounce: invalid API key or no credits", 402)
-        status = str(data.get("status") or "").lower()
+        status = str(parsed.status or "").lower()
         if status == "valid":
             return "valid"
         if status in ("catch-all", "catch_all"):
             return "catch_all"
         if status == "do_not_mail":
-            sub = str(data.get("sub_status") or "").lower()
+            sub = str(parsed.sub_status or "").lower()
             # Role mailboxes are reachable; catch-all ones cannot be probed.
             if sub == "role_based":
                 return "unknown"

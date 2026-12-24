@@ -83,10 +83,15 @@ async def test_update_status_persists():
     repo = CampaignsRepo(FakeD1())
     created = await repo.create(name="X", industry="x", geography={"country": "US"}, filters={})
 
+    other = await repo.create(name="Y", industry="x", geography={"country": "US"}, filters={})
+
     await repo.update_status(created["id"], "active")
 
     refreshed = await repo.get(created["id"])
     assert refreshed["status"] == "active"
+    untouched = await repo.get(other["id"])
+    assert untouched["status"] == "draft"
+    assert untouched["name"] == "Y"
 
 
 @pytest.mark.asyncio
@@ -197,6 +202,38 @@ async def test_get_stats_counts_analyzed_and_contacts():
     stats = await repo.get_stats(campaign["id"])
     assert stats["analyzed"] == 1
     assert stats["contacts_found"] == 1
+    # Score with no research row still counts: COALESCE(status, '') != 'failed'.
+    assert stats["qualified_leads"] == 1
+
+
+@pytest.mark.asyncio
+async def test_get_stats_counts_qualified_lead_without_research_row():
+    db = FakeD1()
+    repo = CampaignsRepo(db)
+    campaign = await repo.create(
+        name="X", industry="plumbing", geography={"country": "US"}, filters={}
+    )
+    now = "2026-01-01T00:00:00+00:00"
+    db._conn.execute(
+        "INSERT INTO businesses (id, name, website_url, created_at, updated_at) "
+        "VALUES ('biz_q', 'Q', 'https://q.example.com', ?, ?)",
+        (now, now),
+    )
+    db._conn.execute(
+        "INSERT INTO campaign_leads (id, campaign_id, business_id, added_at) "
+        "VALUES ('cl_q', ?, 'biz_q', ?)",
+        (campaign["id"], now),
+    )
+    db._conn.execute(
+        "INSERT INTO lead_scores (id, business_id, overall_score, scored_at) "
+        "VALUES ('score_q', 'biz_q', 80, ?)",
+        (now,),
+    )
+    db._conn.commit()
+
+    stats = await repo.get_stats(campaign["id"])
+    assert stats["qualified_leads"] == 1
+    assert stats["researched"] == 0
 
 
 @pytest.mark.asyncio
@@ -206,9 +243,15 @@ async def test_full_round_trip_create_get_update_status():
     created = await repo.create(
         name="Roofers", industry="roofing", geography={"country": "US"}, filters={"max_results": 10}
     )
+    other = await repo.create(
+        name="Keep", industry="roofing", geography={"country": "US"}, filters={}
+    )
     fetched = await repo.get(created["id"])
     assert fetched == created
 
     await repo.update_status(created["id"], "paused")
     refreshed = await repo.get(created["id"])
     assert refreshed["status"] == "paused"
+    untouched = await repo.get(other["id"])
+    assert untouched["status"] == "draft"
+    assert untouched["name"] == "Keep"

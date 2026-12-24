@@ -72,6 +72,34 @@ async def test_upsert_updates_existing_row_for_same_provider_and_record_id():
 
 
 @pytest.mark.asyncio
+async def test_upsert_leaves_an_unrelated_source_row_untouched():
+    db = FakeD1()
+    businesses = BusinessesRepo(db)
+    sources = BusinessSourcesRepo(db)
+    biz_a = await businesses.create(name="A")
+    biz_b = await businesses.create(name="B")
+    await sources.upsert(
+        business_id=biz_a["id"], provider="google_places", provider_record_id="place_a"
+    )
+    await sources.upsert(
+        business_id=biz_b["id"], provider="google_places", provider_record_id="place_b"
+    )
+
+    await sources.upsert(
+        business_id=biz_b["id"],
+        provider="google_places",
+        provider_record_id="place_a",
+        raw_reference="moved",
+    )
+
+    other = await sources.list_for_business(biz_b["id"])
+    kept = [row for row in other if row["provider_record_id"] == "place_b"]
+    assert len(kept) == 1
+    assert kept[0]["business_id"] == biz_b["id"]
+    assert kept[0]["raw_reference"] == "place_b"
+
+
+@pytest.mark.asyncio
 async def test_list_for_business_returns_empty_for_unknown_business():
     sources = BusinessSourcesRepo(FakeD1())
     assert await sources.list_for_business("does-not-exist") == []

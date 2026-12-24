@@ -1,15 +1,21 @@
-"""Login and seed rate limiting via `neocortex.auth.routes.handle`."""
+"""Login and seed rate limiting via FastAPI `call(...)`."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+_API_TESTS = Path(__file__).resolve().parents[1] / "api"
+if str(_API_TESTS) not in sys.path:
+    sys.path.insert(0, str(_API_TESTS))
+
+from support import app, call as handle
 from neocortex.auth.password import hash_password
 from neocortex.auth.rate_limit import (
     LOGIN_EMAIL_LIMITER,
@@ -17,8 +23,7 @@ from neocortex.auth.rate_limit import (
     login_email_key,
     login_ip_key,
 )
-from neocortex.auth.routes import handle
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.users import UsersRepo
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -125,7 +130,7 @@ class FakeEnv:
 
 
 async def _seed_user(env: FakeEnv, *, email: str = _EMAIL, password: str = _PASSWORD) -> None:
-    await UsersRepo(D1(env.DB)).create(
+    await UsersRepo(Database(env.DB)).create(
         id="u1",
         email=email,
         name="Owner",
@@ -162,8 +167,9 @@ def _assert_rate_limited(resp: Any) -> None:
     assert resp.status == 429
     assert json.loads(resp.body) == _RATE_LIMIT_BODY
     retry = None
-    if isinstance(resp.headers, dict):
-        retry = resp.headers.get("Retry-After") or resp.headers.get("retry-after")
+    headers = resp.headers
+    if hasattr(headers, "get"):
+        retry = headers.get("Retry-After") or headers.get("retry-after")
     assert retry == "60"
 
 
@@ -223,6 +229,76 @@ async def test_blocked_login_does_not_query_d1_or_hash(monkeypatch):
     _assert_rate_limited(blocked)
     assert req.json_reads == 0
     assert hashed["n"] == 0
+
+
+async def _asgi_login(env: FakeEnv, *, body: bytes, headers: dict[str, str]):
+    reads = {"n": 0}
+    messages: list[dict] = []
+    header_pairs = [
+        (key.lower().encode("latin-1"), value.encode("latin-1"))
+        for key, value in headers.items()
+    ]
+
+    async def receive() -> dict:
+        reads["n"] += 1
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message: dict) -> None:
+        messages.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/auth/login",
+        "raw_path": b"/api/auth/login",
+        "query_string": b"",
+        "headers": header_pairs,
+        "client": ("testclient", 50000),
+        "server": ("test", 80),
+        "env": env,
+    }
+    await app(scope, receive, send)
+    status = 500
+    raw = b""
+    for message in messages:
+        if message["type"] == "http.response.start":
+            status = int(message["status"])
+        elif message["type"] == "http.response.body":
+            raw += message.get("body") or b""
+    return status, raw, reads["n"]
+
+
+@pytest.mark.asyncio
+async def test_ip_429_does_not_read_asgi_body():
+    env = FakeEnv()
+    await _seed_user(env)
+    for _ in range(10):
+        await _login(env)
+    body = json.dumps({"email": _EMAIL, "password": _PASSWORD}).encode("utf-8")
+    status, raw, reads = await _asgi_login(
+        env, body=body, headers=_login_headers()
+    )
+    assert status == 429
+    assert json.loads(raw) == _RATE_LIMIT_BODY
+    assert reads == 0
+
+
+@pytest.mark.asyncio
+async def test_email_429_does_not_query_d1():
+    env = FakeEnv()
+    await _seed_user(env)
+    for i in range(20):
+        resp = await _login(env, ip=f"198.51.100.{i + 1}")
+        assert resp.status == 401
+    db = env.DB
+    assert isinstance(db, CountingDB)
+    db.prepare_calls = 0
+    blocked = await _login(env, ip="198.51.100.200", password=_PASSWORD)
+    _assert_rate_limited(blocked)
+    assert db.prepare_calls == 0
 
 
 @pytest.mark.asyncio

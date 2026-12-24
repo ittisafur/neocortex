@@ -1,20 +1,26 @@
-"""Tests for `neocortex.voice.routes.handle()` operator APIs."""
+"""Tests for `neocortex.voice.routes` operator APIs."""
 
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+_API_TESTS = Path(__file__).resolve().parents[1] / "api"
+if str(_API_TESTS) not in sys.path:
+    sys.path.insert(0, str(_API_TESTS))
+
+from support import call as handle
 from voice_fakes import FakeRawD1Binding, new_sqlite_conn
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.call_logs import CallLogsRepo
 from neocortex.db.repos.call_tasks import CallTasksRepo
 from neocortex.db.repos.profiles import ProfilesRepo
 from neocortex.voice import routes as routes_mod
-from neocortex.voice.routes import handle
 
 
 class _FakeRequest:
@@ -57,7 +63,12 @@ def _bearer(env: _Env, which: str = "agent") -> dict[str, str]:
 @pytest.mark.asyncio
 async def test_handle_returns_none_for_unowned_path():
     env = _Env()
-    assert await handle(_FakeRequest(), env, "/api/campaigns", "GET") is None
+    res = await handle(_FakeRequest(), env, "/api/not-a-voice-route", "GET")
+    assert res.status == 404
+    assert json.loads(res.body) == {
+        "error": "not found",
+        "path": "/api/not-a-voice-route",
+    }
 
 
 @pytest.mark.asyncio
@@ -83,7 +94,7 @@ async def test_list_calls_empty_with_bearer():
 @pytest.mark.asyncio
 async def test_get_call_by_id():
     env = _Env()
-    call = await CallLogsRepo(D1(env.DB)).create(
+    call = await CallLogsRepo(Database(env.DB)).create(
         phone_number="+1555", outcome="booked", room="call-1555-1111"
     )
     res = await handle(
@@ -123,7 +134,7 @@ async def test_settings_get_and_post():
 @pytest.mark.asyncio
 async def test_call_tasks_post_requires_scout_or_agent_token():
     env = _Env()
-    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
+    profile = await ProfilesRepo(Database(env.DB)).create(name="Acme")
     # Session-only would fail — no cookie, wrong token
     res = await handle(
         _FakeRequest(
@@ -144,7 +155,7 @@ async def test_call_tasks_post_requires_scout_or_agent_token():
 @pytest.mark.asyncio
 async def test_call_tasks_post_creates_without_dial():
     env = _Env()
-    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
+    profile = await ProfilesRepo(Database(env.DB)).create(name="Acme")
     res = await handle(
         _FakeRequest(
             body={
@@ -171,7 +182,7 @@ async def test_call_tasks_post_creates_without_dial():
 @pytest.mark.asyncio
 async def test_call_tasks_post_auto_dial():
     env = _Env()
-    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
+    profile = await ProfilesRepo(Database(env.DB)).create(name="Acme")
 
     async def fake_dispatch(e, body):
         return {
@@ -207,7 +218,7 @@ async def test_call_tasks_post_auto_dial():
 @pytest.mark.asyncio
 async def test_post_call_dispatches():
     env = _Env()
-    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
+    profile = await ProfilesRepo(Database(env.DB)).create(name="Acme")
 
     async def fake_ready(e):
         return {"registered": True, "status": "ok"}
@@ -270,7 +281,7 @@ async def test_call_drop():
 @pytest.mark.asyncio
 async def test_calls_live_lists_rooms():
     env = _Env()
-    await CallLogsRepo(D1(env.DB)).create(
+    await CallLogsRepo(Database(env.DB)).create(
         phone_number="+15551234567",
         lead_name="Alex",
         outcome="",
@@ -336,7 +347,7 @@ async def test_call_status():
 @pytest.mark.asyncio
 async def test_call_progress():
     env = _Env()
-    await CallLogsRepo(D1(env.DB)).create(
+    await CallLogsRepo(Database(env.DB)).create(
         phone_number="+15551234567", outcome="no_answer", reason="408 timeout"
     )
     with patch.object(
@@ -372,7 +383,7 @@ async def test_call_progress():
 @pytest.mark.asyncio
 async def test_sandbox_token():
     env = _Env()
-    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
+    profile = await ProfilesRepo(Database(env.DB)).create(name="Acme")
 
     with (
         patch.object(
@@ -426,8 +437,8 @@ async def test_metrics_latency_and_shift_stub():
 @pytest.mark.asyncio
 async def test_list_call_tasks():
     env = _Env()
-    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
-    await CallTasksRepo(D1(env.DB)).create(
+    profile = await ProfilesRepo(Database(env.DB)).create(name="Acme")
+    await CallTasksRepo(Database(env.DB)).create(
         phone="+1555", company_profile_id=profile["id"]
     )
     res = await handle(
@@ -443,8 +454,8 @@ async def test_list_call_tasks():
 @pytest.mark.asyncio
 async def test_patch_call_task_queued():
     env = _Env()
-    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
-    task = await CallTasksRepo(D1(env.DB)).create(
+    profile = await ProfilesRepo(Database(env.DB)).create(name="Acme")
+    task = await CallTasksRepo(Database(env.DB)).create(
         phone="+15551234567",
         company_profile_id=profile["id"],
         lead_name="Before",
@@ -466,10 +477,40 @@ async def test_patch_call_task_queued():
 
 
 @pytest.mark.asyncio
+async def test_patch_call_task_leaves_unrelated_row():
+    env = _Env()
+    profile = await ProfilesRepo(Database(env.DB)).create(name="Acme")
+    target = await CallTasksRepo(Database(env.DB)).create(
+        phone="+15551234567",
+        company_profile_id=profile["id"],
+        lead_name="Before",
+    )
+    other = await CallTasksRepo(Database(env.DB)).create(
+        phone="+15557654321",
+        company_profile_id=profile["id"],
+        lead_name="Keep",
+    )
+    res = await handle(
+        _FakeRequest(
+            body={"lead_name": "After"},
+            headers=_bearer(env),
+        ),
+        env,
+        f"/api/call-tasks/{target['id']}",
+        "PATCH",
+    )
+    assert res.status == 200
+    untouched = await CallTasksRepo(Database(env.DB)).get(other["id"])
+    assert untouched is not None
+    assert untouched["lead_name"] == "Keep"
+    assert untouched["phone"] == "+15557654321"
+
+
+@pytest.mark.asyncio
 async def test_cancel_call_task():
     env = _Env()
-    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
-    task = await CallTasksRepo(D1(env.DB)).create(
+    profile = await ProfilesRepo(Database(env.DB)).create(name="Acme")
+    task = await CallTasksRepo(Database(env.DB)).create(
         phone="+1555", company_profile_id=profile["id"]
     )
     res = await handle(
@@ -485,11 +526,11 @@ async def test_cancel_call_task():
 @pytest.mark.asyncio
 async def test_patch_call_task_rejects_dialing():
     env = _Env()
-    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
-    task = await CallTasksRepo(D1(env.DB)).create(
+    profile = await ProfilesRepo(Database(env.DB)).create(name="Acme")
+    task = await CallTasksRepo(Database(env.DB)).create(
         phone="+1555", company_profile_id=profile["id"]
     )
-    await CallTasksRepo(D1(env.DB)).update(task["id"], status="dialing")
+    await CallTasksRepo(Database(env.DB)).update(task["id"], status="dialing")
     res = await handle(
         _FakeRequest(body={"lead_name": "Nope"}, headers=_bearer(env)),
         env,
@@ -518,7 +559,7 @@ async def test_appointments_errors_texts_recordings():
 @pytest.mark.asyncio
 async def test_call_tasks_post_blocked_without_consent_creates_nothing():
     env = _Env()
-    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
+    profile = await ProfilesRepo(Database(env.DB)).create(name="Acme")
     res = await handle(
         _FakeRequest(
             body={
@@ -534,4 +575,4 @@ async def test_call_tasks_post_blocked_without_consent_creates_nothing():
     )
     assert res.status == 403
     assert "main line" in json.loads(res.body)["detail"]
-    assert await D1(env.DB).all("SELECT id FROM call_tasks") == []
+    assert [dict(r) for r in env.DB._conn.execute("SELECT id FROM call_tasks").fetchall()] == []

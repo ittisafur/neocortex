@@ -43,7 +43,7 @@ if not hasattr(sys.modules["workers"], "fetch"):
     sys.modules["workers"].fetch = _fake_fetch2
 
 from voice_fakes import FakeD1
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.runtime_settings import RuntimeSettingsRepo
 from neocortex.voice import zadarma as zadarma_mod
 from neocortex.voice.zadarma import (
@@ -80,9 +80,7 @@ def test_extract_sms_from_flat_and_nested_result():
             "text": "hello",
         }
     )
-    assert flat is not None
-    assert flat["event"] == "SMS"
-    assert flat["body"] == "hello"
+    assert flat is None
 
     nested = extract_sms(
         {
@@ -99,6 +97,78 @@ def test_extract_sms_from_flat_and_nested_result():
     assert nested is not None
     assert nested["body"] == "nested"
     assert extract_sms({"event": "SMS"}) is None
+
+    numeric = extract_sms(
+        {
+            "result": json.dumps(
+                {
+                    "event": "SMS",
+                    "caller_id": 5551234567,
+                    "caller_did": 8005551212,
+                    "text": "numeric",
+                }
+            ),
+            "caller_id": "5550001111",
+            "caller_did": "8005550000",
+            "text": "unsigned",
+        }
+    )
+    assert numeric is not None
+    assert numeric["from"] == "5551234567"
+    assert numeric["to"] == "8005551212"
+    assert numeric["body"] == "numeric"
+
+    blank_signed = extract_sms(
+        {
+            "result": json.dumps(
+                {
+                    "event": "SMS",
+                    "caller_id": "5551234567",
+                    "caller_did": "8005551212",
+                    "text": "",
+                }
+            ),
+            "text": "FILLED FROM UNSIGNED",
+        }
+    )
+    assert blank_signed is None
+
+    non_string_signed = extract_sms(
+        {
+            "result": json.dumps(
+                {
+                    "event": "SMS",
+                    "caller_id": "5551234567",
+                    "caller_did": "8005551212",
+                    "text": ["not", "a", "string"],
+                }
+            ),
+            "text": "FILLED FROM UNSIGNED",
+        }
+    )
+    assert non_string_signed is None
+
+    signed_wins = extract_sms(
+        {
+            "event": "NOTIFY_START",
+            "caller_id": "5550000000",
+            "caller_did": "8005550000",
+            "text": "EVIL",
+            "result": json.dumps(
+                {
+                    "event": "SMS",
+                    "caller_id": "+15551234567",
+                    "caller_did": "+18005551212",
+                    "text": "signed text",
+                }
+            ),
+        }
+    )
+    assert signed_wins is not None
+    assert signed_wins["event"] == "SMS"
+    assert signed_wins["from"] == "+15551234567"
+    assert signed_wins["to"] == "+18005551212"
+    assert signed_wins["body"] == "signed text"
 
 
 class _FetchResp:
@@ -130,7 +200,7 @@ class _Env:
             setattr(self, k, v)
 
 
-# Minimal raw D1 binding so get_cached_zadarma_cost can use D1(env.DB).
+# Minimal raw D1 binding so get_cached_zadarma_cost can use Database(env.DB).
 class _Stmt:
     def __init__(self, conn, sql: str) -> None:
         self._conn = conn
@@ -190,7 +260,7 @@ async def test_get_cached_zadarma_cost_uses_fresh_cache(monkeypatch):
         "balance_usd": 42.0,
         "currency": "USD",
     }
-    await RuntimeSettingsRepo(D1(env.DB)).set(
+    await RuntimeSettingsRepo(Database(env.DB)).set(
         zadarma_mod.CACHE_KEY, json.dumps(cached)
     )
 
@@ -231,7 +301,7 @@ async def test_get_cached_zadarma_cost_fetches_and_caches(monkeypatch):
     assert snap["billed_usd"] == 2.25
     assert snap["balance_usd"] == 10.5
     assert len(recording.calls) == 2
-    raw = await RuntimeSettingsRepo(D1(env.DB)).get(zadarma_mod.CACHE_KEY)
+    raw = await RuntimeSettingsRepo(Database(env.DB)).get(zadarma_mod.CACHE_KEY)
     assert json.loads(raw)["billed_usd"] == 2.25
 
 
@@ -246,7 +316,7 @@ async def test_get_cached_zadarma_cost_stale_without_keys_returns_cache():
         "balance_usd": 1.0,
         "currency": "EUR",
     }
-    await RuntimeSettingsRepo(D1(env.DB)).set(
+    await RuntimeSettingsRepo(Database(env.DB)).set(
         zadarma_mod.CACHE_KEY, json.dumps(stale)
     )
     snap = await get_cached_zadarma_cost(

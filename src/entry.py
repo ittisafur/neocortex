@@ -1,10 +1,8 @@
 """Worker entrypoint — FastAPI ASGI app + Workflows.
 
 `/api/*`, `/internal/*`, `/webhooks/*`, and `/health` are served by the
-FastAPI app (`neocortex.api.app`). Unconverted domain modules still expose
-`handle(request, env, path, method)` and are reached through a temporary
-catch-all bridge. Unmatched `/webhooks/*` paths fall through to ASSETS
-exactly as before. Non-API paths are served from ASSETS.
+FastAPI app (`neocortex.api.app`). Unmatched `/webhooks/*` paths fall
+through to ASSETS exactly as before. Non-API paths are served from ASSETS.
 
 The FastAPI app is imported at module top level so the Worker snapshot
 includes it (lazy loading made cold start ~5 s).
@@ -16,10 +14,18 @@ import json
 import time
 from urllib.parse import urlparse
 
+from sqlalchemy.exc import SQLAlchemyError
 from workers import Response, WorkerEntrypoint, WorkflowEntrypoint, asgi
 
 from neocortex.api.app import app
-from neocortex.obs import log_error, log_event
+from neocortex.db.session import Database
+from neocortex.jobs.schemas import JobWorkflowPayload
+from neocortex.knowledge.schemas import parse_knowledge_index_payload
+from neocortex.scout.pipeline_schemas import (
+    BusinessWorkflowPayload,
+    DiscoveryWorkflowPayload,
+)
+from neocortex.obs import error_text, log_error, log_event
 
 
 def _path_of(request) -> str:
@@ -28,6 +34,36 @@ def _path_of(request) -> str:
     if "://" in raw:
         raw = urlparse(raw).path
     return raw
+
+
+def _to_py(value):
+    to_py = getattr(value, "to_py", None)
+    if callable(to_py):
+        return to_py()
+    return value
+
+
+def _safe_step(step, name: str, fn, config=None):
+    """Run `fn` as a Workflow step, stripping SQL text before it crosses to JS."""
+
+    async def run():
+        try:
+            return await fn()
+        except SQLAlchemyError as exc:
+            raise RuntimeError(error_text(exc)) from None
+
+    if config is None:
+        return step.do(name)(run)
+    return step.do(name, config=config)(run)
+
+
+def _event_payload_dict(event) -> dict:
+    raw = _to_py(getattr(event, "payload", None))
+    if isinstance(raw, dict):
+        return raw
+    if raw is None:
+        raise TypeError("workflow payload missing")
+    return dict(raw)
 
 
 def _is_fastapi_path(path: str) -> bool:
@@ -103,6 +139,8 @@ class Default(WorkerEntrypoint):
                     path=path,
                     handler=handler,
                 )
+            if isinstance(exc, SQLAlchemyError):
+                raise RuntimeError(error_text(exc)) from None
             raise
         finally:
             # FastAPI middleware already logs API / internal / health / matched webhooks.
@@ -130,31 +168,29 @@ async def _record_job(env, step, job_id: str, status: str, error: str = "") -> N
         return
     try:
 
-        @step.do("record-job-status")
         async def record():
-            from neocortex.db.d1 import D1
             from neocortex.db.repos.jobs import JobsRepo
 
-            await JobsRepo(D1(env.DB)).update_status(job_id, status, error=error)
+            await JobsRepo(Database(env.DB)).update_status(job_id, status, error=error)
             return {"ok": True}
 
-        await record()
+        await _safe_step(step, "record-job-status", record)()
     except Exception as exc:
         log_error("job_status_write_failed", exc, job_id=job_id, status=status)
 
 
 async def _run_job(env, event, step, name: str, work):
     """Run `work` as one durable step and record the job's outcome."""
-    job_id = event.payload.get("job_id") or ""
+    payload = JobWorkflowPayload.model_validate(_event_payload_dict(event))
+    job_id = payload.job_id or ""
 
-    @step.do(name)
     async def run_step():
         return await work()
 
     try:
-        result = await run_step()
+        result = await _safe_step(step, name, run_step)()
     except Exception as exc:
-        await _record_job(env, step, job_id, "failed", str(exc)[:500])
+        await _record_job(env, step, job_id, "failed", error_text(exc)[:500])
         raise
     await _record_job(env, step, job_id, "completed")
     return result
@@ -162,34 +198,32 @@ async def _run_job(env, event, step, name: str, work):
 
 class SpikeWorkflow(WorkflowEntrypoint):
     async def run(self, event, step):
-        @step.do("ping")
         async def ping():
             return {"ok": True, "step": "ping"}
 
-        result = await ping()
+        result = await _safe_step(step, "ping", ping)()
         await step.sleep("brief-pause", "2 seconds")
 
-        @step.do("pong")
         async def pong():
             return {"ok": True, "step": "pong", "prior": result}
 
-        return await pong()
+        return await _safe_step(step, "pong", pong)()
 
 
 class AutopilotWorkflow(WorkflowEntrypoint):
     async def run(self, event, step):
-        @step.do("run-autopilot")
         async def run_ap():
             from neocortex.scout.autopilot import run_autopilot
 
             return await run_autopilot(self.env)
 
-        return await run_ap()
+        return await _safe_step(step, "run-autopilot", run_ap)()
 
 
 class KnowledgeIndexWorkflow(WorkflowEntrypoint):
     async def run(self, event, step):
-        document_id = event.payload["document_id"]
+        payload = parse_knowledge_index_payload(_event_payload_dict(event))
+        document_id = payload.document_id
 
         async def work():
             from neocortex.knowledge.ingestion import process_document
@@ -207,11 +241,11 @@ class DiscoveryWorkflow(WorkflowEntrypoint):
     for every lead that qualified."""
 
     async def run(self, event, step):
-        campaign_id = event.payload["campaign_id"]
-        job_id = event.payload.get("job_id") or ""
-        max_results = event.payload.get("max_results", 0)
+        payload = DiscoveryWorkflowPayload.model_validate(_event_payload_dict(event))
+        campaign_id = payload.campaign_id
+        job_id = payload.job_id or ""
+        max_results = payload.max_results
 
-        @step.do("run-discovery")
         async def run_discovery():
             from neocortex.scout.discovery import run_campaign_discovery
 
@@ -220,9 +254,9 @@ class DiscoveryWorkflow(WorkflowEntrypoint):
             )
 
         try:
-            result = await run_discovery()
+            result = await _safe_step(step, "run-discovery", run_discovery)()
         except Exception as exc:
-            await _record_job(self.env, step, job_id, "failed", str(exc)[:500])
+            await _record_job(self.env, step, job_id, "failed", error_text(exc)[:500])
             raise
 
         research_failed = 0
@@ -298,18 +332,13 @@ class DiscoveryWorkflow(WorkflowEntrypoint):
         }
 
     def _research_step(self, step, business_id):
-        @step.do(
-            f"research-{business_id}",
-            config={"retries": {"limit": 1, "delay": "10 seconds"}},
-        )
         async def research():
-            from neocortex.db.d1 import D1
             from neocortex.db.repos.business_research import BusinessResearchRepo
             from neocortex.db.repos.businesses import BusinessesRepo
             from neocortex.scout.research import run_business_research
 
             await run_business_research(self.env, business_id)
-            db = D1(self.env.DB)
+            db = Database(self.env.DB)
             business = await BusinessesRepo(db).get(business_id) or {}
             row = await BusinessResearchRepo(db).get_by_business_id(business_id) or {}
             status = business.get("lifecycle_status") or ""
@@ -320,7 +349,12 @@ class DiscoveryWorkflow(WorkflowEntrypoint):
                 "city": business.get("city") or "",
             }
 
-        return research
+        return _safe_step(
+            step,
+            f"research-{business_id}",
+            research,
+            config={"retries": {"limit": 1, "delay": "10 seconds"}},
+        )
 
     def _spare_step(self, step, campaign_id, candidate):
         from neocortex.scout.discovery import candidate_key
@@ -330,12 +364,7 @@ class DiscoveryWorkflow(WorkflowEntrypoint):
             for ch in (candidate_key(candidate) or "spare")
         )[:80]
 
-        @step.do(
-            f"spare-{key}",
-            config={"retries": {"limit": 1, "delay": "10 seconds"}},
-        )
         async def use_spare():
-            from neocortex.db.d1 import D1
             from neocortex.db.repos.business_research import BusinessResearchRepo
             from neocortex.db.repos.businesses import BusinessesRepo
             from neocortex.scout.discovery import attach_spare_candidate
@@ -345,7 +374,7 @@ class DiscoveryWorkflow(WorkflowEntrypoint):
             business_id = attached["business_id"]
             if attached.get("website_url"):
                 await run_business_research(self.env, business_id)
-            db = D1(self.env.DB)
+            db = Database(self.env.DB)
             business = await BusinessesRepo(db).get(business_id) or {}
             row = await BusinessResearchRepo(db).get_by_business_id(business_id) or {}
             status = business.get("lifecycle_status") or ""
@@ -358,26 +387,33 @@ class DiscoveryWorkflow(WorkflowEntrypoint):
                 "linked_existing": bool(attached.get("linked_existing")),
             }
 
-        return use_spare
-
-    def _dossier_step(self, step, business_id, campaign_id):
-        @step.do(
-            f"dossier-{business_id}",
+        return _safe_step(
+            step,
+            f"spare-{key}",
+            use_spare,
             config={"retries": {"limit": 1, "delay": "10 seconds"}},
         )
+
+    def _dossier_step(self, step, business_id, campaign_id):
         async def dossier():
             from neocortex.scout.dossier import run_generate_dossier
 
             await run_generate_dossier(self.env, business_id, campaign_id)
             return {"business_id": business_id}
 
-        return dossier
+        return _safe_step(
+            step,
+            f"dossier-{business_id}",
+            dossier,
+            config={"retries": {"limit": 1, "delay": "10 seconds"}},
+        )
 
 
 class ResearchWorkflow(WorkflowEntrypoint):
     async def run(self, event, step):
-        business_id = event.payload["business_id"]
-        force = event.payload.get("force", False)
+        payload = BusinessWorkflowPayload.model_validate(_event_payload_dict(event))
+        business_id = payload.business_id
+        force = payload.force
 
         async def work():
             from neocortex.scout.research import run_business_research
@@ -389,8 +425,9 @@ class ResearchWorkflow(WorkflowEntrypoint):
 
 class AnalyzeWorkflow(WorkflowEntrypoint):
     async def run(self, event, step):
-        business_id = event.payload["business_id"]
-        force = event.payload.get("force", False)
+        payload = BusinessWorkflowPayload.model_validate(_event_payload_dict(event))
+        business_id = payload.business_id
+        force = payload.force
 
         async def work():
             from neocortex.scout.analysis import run_business_analysis
@@ -402,8 +439,9 @@ class AnalyzeWorkflow(WorkflowEntrypoint):
 
 class EnrichWorkflow(WorkflowEntrypoint):
     async def run(self, event, step):
-        business_id = event.payload["business_id"]
-        force = event.payload.get("force", False)
+        payload = BusinessWorkflowPayload.model_validate(_event_payload_dict(event))
+        business_id = payload.business_id
+        force = payload.force
 
         async def work():
             from neocortex.scout.enrichment_service import run_business_enrichment
@@ -415,9 +453,10 @@ class EnrichWorkflow(WorkflowEntrypoint):
 
 class DossierWorkflow(WorkflowEntrypoint):
     async def run(self, event, step):
-        business_id = event.payload["business_id"]
-        force = event.payload.get("force", False)
-        campaign_id = event.payload.get("campaign_id", "")
+        payload = BusinessWorkflowPayload.model_validate(_event_payload_dict(event))
+        business_id = payload.business_id
+        force = payload.force
+        campaign_id = payload.campaign_id
 
         async def work():
             from neocortex.scout.dossier import run_generate_dossier

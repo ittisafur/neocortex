@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.scout.free_tier import (
     FREE_TIERS,
     FreeTierExhausted,
@@ -57,7 +57,9 @@ async def test_dollar_caps_survive_float_rounding():
 async def test_last_months_use_only_counts_for_one_time_credit(provider, resets):
     env = _env(**{f"{provider.upper()}_CAP": "1"})
     await spend(env, provider)
-    await D1(env.DB).run("UPDATE provider_usage SET created_at = ?", "2020-01-31T23:59:59+00:00")
+    env.DB._conn.execute(
+        "UPDATE provider_usage SET created_at = ?", ("2020-01-31T23:59:59+00:00",)
+    )
     if resets:
         await spend(env, provider)
     else:
@@ -68,10 +70,10 @@ async def test_last_months_use_only_counts_for_one_time_credit(provider, resets)
 @pytest.mark.asyncio
 async def test_other_usage_rows_do_not_count():
     env = _env(HUNTER_CAP="1")
-    await D1(env.DB).run(
+    env.DB._conn.execute(
         "INSERT INTO provider_usage (id, provider, operation, credits_used, created_at) "
         "VALUES ('x', 'hunter', 'findPeople', 99, ?)",
-        datetime.now(timezone.utc).isoformat(),
+        (datetime.now(timezone.utc).isoformat(),),
     )
     await spend(env, "hunter")
 
@@ -109,5 +111,5 @@ async def test_voiding_removes_only_this_tasks_last_request():
     await refused.wait()
     await void_rejected(env, "hunter")
     await void_rejected(env, "hunter")  # nothing left to void
-    row = await D1(env.DB).first("SELECT SUM(credits_used) AS n FROM provider_usage")
+    row = env.DB._conn.execute("SELECT SUM(credits_used) AS n FROM provider_usage").fetchone()
     assert row["n"] == 2

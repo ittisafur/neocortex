@@ -9,6 +9,7 @@ Cloudflare/Pyodide runtime, per `tests/knowledge/conftest.py`'s fake
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -346,3 +347,10 @@ async def test_process_document_database_error_does_not_include_sql(monkeypatch)
     assert "D1 Worker query failed: D1_ERROR: no" in message
     assert "INSERT INTO knowledge_chunks" not in message
     assert "[SQL:" not in message
+
+
+def test_ingestion_module_comment_does_not_cite_deleted_d1_wrapper():
+    source = Path(__file__).resolve().parents[2] / "src" / "neocortex" / "knowledge" / "ingestion.py"
+    text = source.read_text()
+    assert "neocortex.db.d1" not in text
+    assert "never bind None" in text

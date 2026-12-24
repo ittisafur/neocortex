@@ -16,11 +16,14 @@ import {
 } from "@/components/ui/table";
 import { errMessage } from "@/features/voice/err";
 import { PageHeader } from "@/features/knowledge/PageHeader";
+import { DemoUnavailable } from "@/components/DemoUnavailable";
 import { api } from "@/lib/api";
+import { useIsDemo } from "@/lib/useCurrentUser";
 import { PROFILE_KIND_LABELS, type Profile, type ProfileKind } from "@/lib/types";
 
 export function ProfilesPage() {
   const qc = useQueryClient();
+  const isDemo = useIsDemo();
   const [name, setName] = useState("");
   const [kind, setKind] = useState<ProfileKind>("freelancer");
   const [description, setDescription] = useState("");
@@ -55,6 +58,7 @@ export function ProfilesPage() {
 
   function handleCreate(event: React.FormEvent) {
     event.preventDefault();
+    if (isDemo) return;
     createProfile.mutate({
       name,
       kind,
@@ -70,6 +74,11 @@ export function ProfilesPage() {
         subtitle="Atlas knowledge profiles used for search, ICPs, and voice handoff."
       />
 
+      {isDemo ? (
+        <div className="reveal reveal-delay-1 border border-line bg-panel p-5">
+          <DemoUnavailable />
+        </div>
+      ) : (
       <form
         onSubmit={handleCreate}
         className="reveal reveal-delay-1 grid gap-4 border border-line bg-panel p-5 md:grid-cols-2"
@@ -130,6 +139,7 @@ export function ProfilesPage() {
           <p className="text-sm text-danger md:col-span-2">{errMessage(createProfile.error)}</p>
         ) : null}
       </form>
+      )}
 
       {profilesQuery.isError ? (
         <p className="text-sm text-danger">{errMessage(profilesQuery.error)}</p>

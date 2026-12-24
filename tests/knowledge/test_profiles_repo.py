@@ -24,7 +24,7 @@ import pytest
 
 from sqlite_fakes import ProfileRepoDb as FakeD1
 
-from neocortex.db.repos.profiles import ProfilesRepo, _map_row, bind_database
+from neocortex.db.repos.profiles import ProfilesRepo, _map_row
 from neocortex.db.session import Database
 
 
@@ -282,7 +282,7 @@ def test_knowledge_sqlite_engine_keeps_foreign_keys_on():
     assert enabled == 1
 
 
-def test_bind_database_does_not_hijack_a_d1_binding_with_prepare():
+def test_database_does_not_hijack_a_d1_binding_with_prepare():
     support_path = Path(__file__).resolve().parents[1] / "db" / "db_support.py"
     spec = importlib.util.spec_from_file_location(
         "neocortex_test_db_support_bind_database", support_path
@@ -292,7 +292,7 @@ def test_bind_database_does_not_hijack_a_d1_binding_with_prepare():
     spec.loader.exec_module(support)
 
     binding = support.make_d1_binding()
-    database = bind_database(binding)
+    database = Database(binding)
 
     assert isinstance(database, Database)
     assert database._engine.dialect.name == "cloudflare_d1"
@@ -300,11 +300,7 @@ def test_bind_database_does_not_hijack_a_d1_binding_with_prepare():
 
 
 @pytest.mark.asyncio
-async def test_bind_database_still_accepts_a_conn_only_fake():
-    class ConnOnly:
-        def __init__(self) -> None:
-            self._conn = FakeD1()._conn
-
-    repo = ProfilesRepo(ConnOnly())
+async def test_profiles_repo_accepts_sqlite_fake_with_engine():
+    repo = ProfilesRepo(FakeD1())
     created = await repo.create(name="Shim Co")
     assert created["name"] == "Shim Co"

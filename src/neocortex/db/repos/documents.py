@@ -17,13 +17,12 @@ from typing import Any
 from sqlalchemy import delete, select, update
 
 from neocortex.db.models import KnowledgeChunk, KnowledgeDocument
-from neocortex.db.repos.profiles import bind_database
-from neocortex.db.session import row_to_dict
+from neocortex.db.session import Database, row_to_dict
 
 
 class DocumentsRepo:
     def __init__(self, db: Any) -> None:
-        self._db = bind_database(db)
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def list(self, profile_id: str) -> list[dict[str, Any]]:
         with self._db.session() as session:

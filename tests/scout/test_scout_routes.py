@@ -9,6 +9,8 @@ Mirrors `tests/jobs/test_routes.py`'s fake-binding style: `env.DB` is
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -16,7 +18,12 @@ import pytest
 from scout_fakes import FakeD1, FakeRawD1Binding, _new_sqlite_conn
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.campaigns import CampaignsRepo
-from neocortex.scout.routes import handle
+
+_API_TESTS = Path(__file__).resolve().parents[1] / "api"
+if str(_API_TESTS) not in sys.path:
+    sys.path.insert(0, str(_API_TESTS))
+
+from support import call as handle
 
 
 class _FakeWorkflowInstance:
@@ -67,7 +74,9 @@ def _auth_headers(env: _FakeEnv) -> dict[str, str]:
 @pytest.mark.asyncio
 async def test_handle_returns_none_for_unowned_path():
     env = _FakeEnv()
-    assert await handle(_FakeRequest(), env, "/api/other/thing", "GET") is None
+    response = await handle(_FakeRequest(), env, "/api/other/thing", "GET")
+    assert response.status == 404
+    assert json.loads(response.body) == {"error": "not found", "path": "/api/other/thing"}
 
 
 @pytest.mark.asyncio
@@ -133,12 +142,12 @@ async def test_demo_user_hits_daily_campaign_limit():
     from neocortex.auth.password import hash_password
     from neocortex.auth.roles import DEMO_CAMPAIGN_DAILY_LIMIT
     from neocortex.auth.sessions import new_expiry
-    from neocortex.db.d1 import D1
+    from neocortex.db.session import Database
     from neocortex.db.repos.sessions import SessionsRepo
     from neocortex.db.repos.users import UsersRepo
 
     env = _FakeEnv()
-    db = D1(env.DB)
+    db = Database(env.DB)
     await UsersRepo(db).create(
         id="demo1",
         email="demo@example.com",

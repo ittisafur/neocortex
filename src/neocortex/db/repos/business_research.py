@@ -24,7 +24,10 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import select, update
+
+from neocortex.db.models import BusinessResearch
+from neocortex.db.session import Database, row_to_dict
 
 # All `business_research` columns this repo manages via `**fields`, in the
 # exact order they're written to the INSERT/UPDATE statements below. `id`,
@@ -118,13 +121,17 @@ def _coerce(field: str, value: Any) -> Any:
 
 
 class BusinessResearchRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def get_by_business_id(self, business_id: str) -> dict[str, Any] | None:
-        return await self._db.first(
-            "SELECT * FROM business_research WHERE business_id = ?", business_id
-        )
+        with self._db.session() as session:
+            row = session.scalars(
+                select(BusinessResearch).where(
+                    BusinessResearch.business_id == business_id
+                )
+            ).first()
+            return row_to_dict(row) if row is not None else None
 
     async def upsert(self, business_id: str, **fields: Any) -> None:
         """Insert a new `business_research` row for `business_id` if one
@@ -139,22 +146,23 @@ class BusinessResearchRepo:
                 field: _coerce(field, fields.get(field, existing.get(field, _DEFAULTS[field])))
                 for field in _FIELDS
             }
-            set_clause = ", ".join(f"{field} = ?" for field in _FIELDS)
-            params = [merged[field] for field in _FIELDS] + [now, business_id]
-            await self._db.run(
-                f"UPDATE business_research SET {set_clause}, updated_at = ? WHERE business_id = ?",
-                *params,
-            )
+            with self._db.session() as session:
+                session.execute(
+                    update(BusinessResearch)
+                    .where(BusinessResearch.business_id == business_id)
+                    .values(**merged, updated_at=now)
+                )
             return
 
         values = {field: _coerce(field, fields.get(field, _DEFAULTS[field])) for field in _FIELDS}
         research_id = "res_" + uuid.uuid4().hex
-        columns = ("id", "business_id") + _FIELDS + ("created_at", "updated_at")
-        placeholders = ", ".join("?" for _ in columns)
-        insert_params = (
-            [research_id, business_id] + [values[field] for field in _FIELDS] + [now, now]
-        )
-        await self._db.run(
-            f"INSERT INTO business_research ({', '.join(columns)}) VALUES ({placeholders})",
-            *insert_params,
-        )
+        with self._db.session() as session:
+            session.add(
+                BusinessResearch(
+                    id=research_id,
+                    business_id=business_id,
+                    created_at=now,
+                    updated_at=now,
+                    **values,
+                )
+            )

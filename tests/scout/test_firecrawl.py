@@ -10,7 +10,7 @@ import pytest
 
 import neocortex.scout.firecrawl as firecrawl
 import neocortex.scout.research as research_module
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.business_research import BusinessResearchRepo
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.scout.enrichment.types import ProviderRotateError
@@ -95,10 +95,10 @@ def _use(monkeypatch, *responses):
 
 
 async def _booked(env):
-    row = await D1(env.DB).first(
+    row = env.DB._conn.execute(
         "SELECT COALESCE(SUM(credits_used), 0) AS n FROM provider_usage "
         "WHERE provider = 'firecrawl' AND operation = 'free_tier'"
-    )
+    ).fetchone()
     return row["n"]
 
 
@@ -389,7 +389,7 @@ def research(monkeypatch):
             return fetched
 
         monkeypatch.setattr(research_module, "fetch_website", _fetch_website)
-        db = D1(env.DB)
+        db = Database(env.DB)
         business = await BusinessesRepo(db).create(name="Acme", website_url="https://acme.test")
         result = await research_module.run_business_research(env, business["id"])
         return result, await BusinessResearchRepo(db).get_by_business_id(business["id"])

@@ -18,7 +18,7 @@ from typing import Any
 from sqlalchemy import delete, insert, select
 
 from neocortex.db.models import KnowledgeChunk, KnowledgeDocument
-from neocortex.db.repos.profiles import bind_database
+from neocortex.db.session import Database
 
 # Six bound columns per row; stay under D1's 100-parameter cap.
 _CHUNK_INSERT_BATCH = 16
@@ -26,7 +26,7 @@ _CHUNK_INSERT_BATCH = 16
 
 class ChunksRepo:
     def __init__(self, db: Any) -> None:
-        self._db = bind_database(db)
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def replace_for_document(
         self, document_id: str, profile_id: str, texts: list[str]

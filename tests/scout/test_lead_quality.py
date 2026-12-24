@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.business_enrichment import BusinessEnrichmentRepo
 from neocortex.db.repos.business_research import BusinessResearchRepo
 from neocortex.db.repos.businesses import BusinessesRepo
@@ -127,7 +127,7 @@ async def test_timeout_moves_on_and_records_a_readable_error(monkeypatch):
 @pytest.mark.asyncio
 async def test_recent_valid_status_is_reused_without_calling_a_checker(monkeypatch):
     env = _env()
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(name="Acme", domain="acme.test")
     now = datetime.now(timezone.utc).isoformat()
     await ContactsRepo(db).insert(
@@ -148,7 +148,7 @@ async def test_recent_valid_status_is_reused_without_calling_a_checker(monkeypat
 @pytest.mark.asyncio
 async def test_invalid_status_is_not_reused(monkeypatch):
     env = _env()
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(name="Acme", domain="acme.test")
     now = datetime.now(timezone.utc).isoformat()
     await ContactsRepo(db).insert(
@@ -281,7 +281,7 @@ class _Finder:
 
 
 async def _score(env, business_id: str, score: float) -> None:
-    await LeadScoresRepo(D1(env.DB)).upsert(
+    await LeadScoresRepo(Database(env.DB)).upsert(
         business_id,
         overall_score=score,
         fit_score=0,
@@ -298,7 +298,7 @@ async def _score(env, business_id: str, score: float) -> None:
 @pytest.mark.asyncio
 async def test_blocked_site_skips_paid_lookup_until_research_succeeds(monkeypatch):
     env = _env()
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(
         name="Acme", domain="acme.test", website_url="https://acme.test"
     )
@@ -339,7 +339,7 @@ async def test_blocked_site_skips_paid_lookup_until_research_succeeds(monkeypatc
 @pytest.mark.asyncio
 async def test_recheck_unknown_emails_retries_stale_unknowns(monkeypatch):
     env = _env()
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(name="Acme", domain="acme.test")
     await _score(env, biz["id"], 80)
     old = (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat()
@@ -350,11 +350,9 @@ async def test_recheck_unknown_emails_retries_stale_unknowns(monkeypatch):
         source_provider="website",
         enriched_at=old,
     )
-    await db.run(
+    env.DB._conn.execute(
         "UPDATE contacts SET enriched_at = ?, updated_at = ? WHERE id = ?",
-        old,
-        old,
-        row["id"],
+        (old, old, row["id"]),
     )
 
     class _Router:
@@ -372,9 +370,9 @@ async def test_recheck_unknown_emails_retries_stale_unknowns(monkeypatch):
     assert saved["verified_at"]
 
     # Same contact is not retried inside 20 hours.
-    await db.run(
+    env.DB._conn.execute(
         "UPDATE contacts SET email_status = 'unknown', verified_at = '' WHERE id = ?",
-        row["id"],
+        (row["id"],),
     )
     again = await recheck_unknown_emails(env, limit=10)
     assert again["checked"] == 0
@@ -426,7 +424,7 @@ async def test_dossier_omits_hints_and_scrubs_placeholders():
             )
         ),
     )
-    db = D1(env.DB)
+    db = Database(env.DB)
     campaign = await CampaignsRepo(db).create(
         name="c",
         industry="plumbing",
@@ -473,7 +471,7 @@ async def test_dossier_omits_hints_and_scrubs_placeholders():
 @pytest.mark.asyncio
 async def test_campaign_stats_and_list_expose_failed_research():
     env = _env()
-    db = D1(env.DB)
+    db = Database(env.DB)
     campaign = await CampaignsRepo(db).create(
         name="c", industry="hvac", geography={"country": "US"}, filters={}
     )
@@ -540,7 +538,7 @@ def test_firecrawl_php_source_is_not_a_page():
 @pytest.mark.asyncio
 async def test_research_treats_php_source_as_failed(monkeypatch):
     env = _env()
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(
         name="Houston HVAC", website_url="https://php.example"
     )
@@ -575,7 +573,7 @@ async def test_research_treats_php_source_as_failed(monkeypatch):
 @pytest.mark.asyncio
 async def test_cache_without_detector_version_is_not_fresh(monkeypatch):
     env = _env()
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(
         name="Acme", website_url="https://acme.example"
     )
@@ -629,7 +627,7 @@ def test_rescored_lead_leaves_outreach_ready_unless_a_person_acted():
 @pytest.mark.asyncio
 async def test_rejected_lead_note_is_not_offered_as_ready():
     env = SimpleNamespace(DB=FakeRawD1Binding(), AI=_FakeAI("{}"))
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(
         name="Parts", website_url="https://parts.example"
     )
@@ -660,7 +658,7 @@ async def test_forced_note_on_a_rejected_lead():
             )
         ),
     )
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(
         name="Parts", website_url="https://parts.example"
     )
@@ -675,12 +673,11 @@ async def test_forced_note_on_a_rejected_lead():
 @pytest.mark.asyncio
 async def test_get_dossier_reports_stale_without_writing():
     from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
-    from neocortex.scout.routes import handle
-    from test_scout_routes import _FakeEnv, _FakeRequest, _auth_headers
+    from test_scout_routes import _FakeEnv, _FakeRequest, _auth_headers, handle
 
     env = _FakeEnv()
     env.DB = FakeRawD1Binding()
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(
         name="Parts", website_url="https://parts.example"
     )
@@ -716,8 +713,7 @@ async def test_get_dossier_reports_stale_without_writing():
 @pytest.mark.asyncio
 async def test_get_dossier_keeps_a_note_forced_after_the_score():
     from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
-    from neocortex.scout.routes import handle
-    from test_scout_routes import _FakeEnv, _FakeRequest, _auth_headers
+    from test_scout_routes import _FakeEnv, _FakeRequest, _auth_headers, handle
 
     env = SimpleNamespace(
         DB=FakeRawD1Binding(),
@@ -733,7 +729,7 @@ async def test_get_dossier_keeps_a_note_forced_after_the_score():
         ),
         AGENT_API_TOKEN="test-agent-token",
     )
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(
         name="Parts", website_url="https://parts.example"
     )
@@ -768,7 +764,7 @@ async def test_requalified_lead_gets_a_new_note_when_score_is_newer():
             )
         ),
     )
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(
         name="Acme", website_url="https://acme.example"
     )
@@ -862,7 +858,7 @@ def test_pick_spare_prefers_website_and_same_city():
 
 
 async def _seed_discovery(env, n: int):
-    campaign = await CampaignsRepo(D1(env.DB)).create(
+    campaign = await CampaignsRepo(Database(env.DB)).create(
         name="c",
         industry="HVAC",
         geography={"country": "US"},
@@ -872,10 +868,10 @@ async def _seed_discovery(env, n: int):
 
 
 async def _fake_research(env, business_id, force=False, blocked=()):
-    biz = await BusinessesRepo(D1(env.DB)).get(business_id)
+    biz = await BusinessesRepo(Database(env.DB)).get(business_id)
     url = (biz or {}).get("website_url") or ""
     status = "failed" if any(url.endswith(host) for host in blocked) else "completed"
-    await BusinessResearchRepo(D1(env.DB)).upsert(business_id, research_status=status)
+    await BusinessResearchRepo(Database(env.DB)).upsert(business_id, research_status=status)
     return {"ok": status == "completed"}
 
 
@@ -896,9 +892,9 @@ async def test_nonworkflow_ten_of_twenty_creates_ten(monkeypatch):
     monkeypatch.setattr("neocortex.scout.discovery._find_businesses", _find)
     monkeypatch.setattr("neocortex.scout.research.run_business_research", _research)
     result = await run_campaign_discovery(env, campaign["id"], job_id="j")
-    db = D1(env.DB)
+    db = Database(env.DB)
     leads = await CampaignLeadsRepo(db).list_for_campaign(campaign["id"])
-    researched = await db.all("SELECT id FROM business_research")
+    researched = [dict(r) for r in env.DB._conn.execute("SELECT id FROM business_research").fetchall()]
     businesses = await BusinessesRepo(db).list()
     assert result["created"] == 10
     assert len(leads) == 10
@@ -925,9 +921,9 @@ async def test_nonworkflow_three_blocked_uses_three_spares(monkeypatch):
     monkeypatch.setattr("neocortex.scout.discovery._find_businesses", _find)
     monkeypatch.setattr("neocortex.scout.research.run_business_research", _research)
     result = await run_campaign_discovery(env, campaign["id"], job_id="j")
-    db = D1(env.DB)
+    db = Database(env.DB)
     leads = await CampaignLeadsRepo(db).list_for_campaign(campaign["id"])
-    researched = await db.all("SELECT id FROM business_research")
+    researched = [dict(r) for r in env.DB._conn.execute("SELECT id FROM business_research").fetchall()]
     assert result["created"] == 13
     assert len(leads) == 13
     assert len(researched) == 13
@@ -952,8 +948,8 @@ async def test_nonworkflow_spares_run_out(monkeypatch):
     monkeypatch.setattr("neocortex.scout.discovery._find_businesses", _find)
     monkeypatch.setattr("neocortex.scout.research.run_business_research", _research)
     result = await run_campaign_discovery(env, campaign["id"], job_id="j")
-    leads = await CampaignLeadsRepo(D1(env.DB)).list_for_campaign(campaign["id"])
-    researched = await D1(env.DB).all("SELECT id FROM business_research")
+    leads = await CampaignLeadsRepo(Database(env.DB)).list_for_campaign(campaign["id"])
+    researched = [dict(r) for r in env.DB._conn.execute("SELECT id FROM business_research").fetchall()]
     assert result["created"] == 3
     assert len(leads) == 3
     assert len(researched) == 3
@@ -968,8 +964,8 @@ async def test_retried_spare_attach_makes_no_duplicate():
     item = _candidate(9)
     first = await attach_spare_candidate(env, campaign["id"], item)
     second = await attach_spare_candidate(env, campaign["id"], item)
-    businesses = await BusinessesRepo(D1(env.DB)).list()
-    leads = await CampaignLeadsRepo(D1(env.DB)).list_for_campaign(campaign["id"])
+    businesses = await BusinessesRepo(Database(env.DB)).list()
+    leads = await CampaignLeadsRepo(Database(env.DB)).list_for_campaign(campaign["id"])
     assert first["created"] is True
     assert second["created"] is False
     assert first["business_id"] == second["business_id"]
@@ -978,7 +974,7 @@ async def test_retried_spare_attach_makes_no_duplicate():
 
 
 async def _ready_lead(env, *, name="Houston HVAC", lifecycle="outreach_ready"):
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(
         name=name,
         website_url="https://php.example",
@@ -1032,7 +1028,7 @@ async def test_non_html_reread_clears_score_and_ready_note(monkeypatch):
     monkeypatch.setattr(research_module, "_analyze_and_enrich", _skip)
     result = await run_business_research(env, biz["id"], force=True)
     assert result["ok"] is False
-    db = D1(env.DB)
+    db = Database(env.DB)
     assert await LeadScoresRepo(db).get_by_business_id(biz["id"]) is None
     from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
 
@@ -1069,7 +1065,7 @@ async def test_blocked_reread_keeps_score_but_not_ready(monkeypatch):
     monkeypatch.setattr(research_module, "_analyze_and_enrich", _skip)
     result = await run_business_research(env, biz["id"], force=True)
     assert result["ok"] is False
-    db = D1(env.DB)
+    db = Database(env.DB)
     score = await LeadScoresRepo(db).get_by_business_id(biz["id"])
     assert score is not None and float(score["overall_score"]) == 90
     from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
@@ -1105,7 +1101,7 @@ async def test_failed_reread_leaves_acted_leads_alone(monkeypatch):
     monkeypatch.setattr(research_module, "fetch_website", _php)
     monkeypatch.setattr(research_module, "_analyze_and_enrich", _skip)
     await run_business_research(env, biz["id"], force=True)
-    db = D1(env.DB)
+    db = Database(env.DB)
     assert (await LeadScoresRepo(db).get_by_business_id(biz["id"]))["overall_score"] == 90
     from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
 
@@ -1135,7 +1131,7 @@ async def test_invented_note_numbers_retry_then_drop():
         }
     )
     env = SimpleNamespace(DB=FakeRawD1Binding(), AI=_FakeAI(invented))
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(
         name="A1 Air", website_url="https://a1.example", review_count=12
     )
@@ -1181,7 +1177,7 @@ async def test_analysis_rejects_reviews_over_twice_the_icp_cap(monkeypatch):
     import neocortex.scout.analysis as analysis_module
 
     env = _env()
-    db = D1(env.DB)
+    db = Database(env.DB)
     campaign = await CampaignsRepo(db).create(
         name="c",
         industry="HVAC",

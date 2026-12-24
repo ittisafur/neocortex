@@ -18,21 +18,66 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import exists, func, or_, select, update
 
-# Desk ACL: business is reachable via a campaign owned by `created_by_user_id`.
-_OWNER_EXISTS = (
-    "EXISTS ("
-    "SELECT 1 FROM campaign_leads cl "
-    "JOIN campaigns c ON c.id = cl.campaign_id "
-    "WHERE cl.business_id = businesses.id AND c.created_by_user_id = ?"
-    ")"
-)
+from neocortex.db.models import Business, BusinessResearch, Campaign, CampaignLead
+from neocortex.db.session import Database, row_to_dict
+
+
+def _owned_by(user_id: str):
+    """Desk ACL: business is reachable via a campaign owned by `user_id`."""
+    return exists(
+        select(CampaignLead.business_id)
+        .join(Campaign, Campaign.id == CampaignLead.campaign_id)
+        .where(
+            CampaignLead.business_id == Business.id,
+            Campaign.created_by_user_id == user_id,
+        )
+    )
+
+
+def _list_filters(
+    *,
+    campaign_id: str,
+    industry: str,
+    country: str,
+    state: str,
+    q: str,
+    owner_user_id: str | None,
+) -> list[Any]:
+    clauses: list[Any] = []
+    if owner_user_id:
+        clauses.append(_owned_by(owner_user_id))
+    if campaign_id:
+        clauses.append(
+            exists(
+                select(CampaignLead.business_id).where(
+                    CampaignLead.business_id == Business.id,
+                    CampaignLead.campaign_id == campaign_id,
+                )
+            )
+        )
+    if industry:
+        clauses.append(Business.industry == industry)
+    if country:
+        clauses.append(Business.country == country)
+    if state:
+        clauses.append(Business.state == state)
+    if q:
+        pattern = f"%{q}%"
+        clauses.append(
+            or_(
+                Business.name.like(pattern),
+                Business.domain.like(pattern),
+                Business.city.like(pattern),
+            )
+        )
+    return clauses
 
 
 class BusinessesRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def list(
         self,
@@ -55,81 +100,61 @@ class BusinessesRepo:
         When `owner_user_id` is set, only businesses attached to a campaign
         owned by that user are returned (desk ACL).
 
-        Every filter is omitted from the WHERE clause entirely (not bound
-        as a `?` param at all) when its argument is falsy — this repo's D1
-        wrapper raises on any `None` bind param (see `neocortex.db.d1`), and
-        there's no "match everything" value to bind for a skipped filter
-        anyway, so building the SQL text conditionally is both correct and
-        simpler than binding sentinel values.
+        Every filter is omitted from the WHERE clause entirely when its
+        argument is falsy, so a skipped filter does not bind a sentinel.
         """
-        clauses: list[str] = []
-        params: list[Any] = []
+        clauses = _list_filters(
+            campaign_id=campaign_id,
+            industry=industry,
+            country=country,
+            state=state,
+            q=q,
+            owner_user_id=owner_user_id,
+        )
+        with self._db.session() as session:
+            count_stmt = select(func.count()).select_from(Business)
+            if clauses:
+                count_stmt = count_stmt.where(*clauses)
+            total = int(session.scalar(count_stmt) or 0)
 
-        if owner_user_id:
-            clauses.append(_OWNER_EXISTS)
-            params.append(owner_user_id)
-        if campaign_id:
-            clauses.append(
-                "EXISTS (SELECT 1 FROM campaign_leads cl "
-                "WHERE cl.business_id = businesses.id AND cl.campaign_id = ?)"
+            stmt = (
+                select(Business, BusinessResearch.research_status)
+                .outerjoin(
+                    BusinessResearch, BusinessResearch.business_id == Business.id
+                )
+                .order_by(Business.created_at.desc())
+                .limit(limit)
+                .offset(offset)
             )
-            params.append(campaign_id)
-        if industry:
-            clauses.append("industry = ?")
-            params.append(industry)
-        if country:
-            clauses.append("country = ?")
-            params.append(country)
-        if state:
-            clauses.append("state = ?")
-            params.append(state)
-        if q:
-            pattern = f"%{q}%"
-            clauses.append("(name LIKE ? OR domain LIKE ? OR city LIKE ?)")
-            params.extend([pattern, pattern, pattern])
-
-        where_sql = " AND ".join(clauses) if clauses else "1 = 1"
-
-        total_row = await self._db.first(
-            f"SELECT COUNT(*) AS c FROM businesses WHERE {where_sql}", *params
-        )
-        total = int(total_row["c"]) if total_row else 0
-
-        rows = await self._db.all(
-            "SELECT businesses.*, "
-            "COALESCE(business_research.research_status, '') AS research_status "
-            "FROM businesses "
-            "LEFT JOIN business_research "
-            "ON business_research.business_id = businesses.id "
-            f"WHERE {where_sql} "
-            "ORDER BY businesses.created_at DESC LIMIT ? OFFSET ?",
-            *params,
-            limit,
-            offset,
-        )
-        return {"items": rows, "total": total}
+            if clauses:
+                stmt = stmt.where(*clauses)
+            items: list[dict[str, Any]] = []
+            for business, research_status in session.execute(stmt).all():
+                row = row_to_dict(business)
+                row["research_status"] = research_status or ""
+                items.append(row)
+        return {"items": items, "total": total}
 
     async def facets(self, *, owner_user_id: str | None = None) -> dict[str, Any]:
         """Distinct stored `country` values and, per country, distinct
         `state` values, each with a row count (most common first). Values
         are returned exactly as stored so they work with `list()`'s
         exact-match filters. Empty countries/states are skipped."""
-        where_sql = "country != ''"
-        params: list[Any] = []
-        if owner_user_id:
-            where_sql += f" AND {_OWNER_EXISTS}"
-            params.append(owner_user_id)
-        rows = await self._db.all(
-            "SELECT country, state, COUNT(*) AS c FROM businesses "
-            f"WHERE {where_sql} GROUP BY country, state",
-            *params,
+        stmt = (
+            select(Business.country, Business.state, func.count())
+            .where(Business.country != "")
+            .group_by(Business.country, Business.state)
         )
+        if owner_user_id:
+            stmt = stmt.where(_owned_by(owner_user_id))
+        with self._db.session() as session:
+            rows = session.execute(stmt).all()
         country_counts: dict[str, int] = {}
         states: dict[str, list[dict[str, Any]]] = {}
-        for row in rows:
-            country = str(row.get("country") or "")
-            state = str(row.get("state") or "")
-            count = int(row.get("c") or 0)
+        for country, state, count in rows:
+            country = str(country or "")
+            state = str(state or "")
+            count = int(count or 0)
             country_counts[country] = country_counts.get(country, 0) + count
             bucket = states.setdefault(country, [])
             if state:
@@ -143,7 +168,11 @@ class BusinessesRepo:
         return {"countries": countries, "states": states}
 
     async def get(self, business_id: str) -> dict[str, Any] | None:
-        return await self._db.first("SELECT * FROM businesses WHERE id = ?", business_id)
+        with self._db.session() as session:
+            row = session.scalars(
+                select(Business).where(Business.id == business_id)
+            ).first()
+            return row_to_dict(row) if row is not None else None
 
     async def accessible(
         self,
@@ -160,11 +189,10 @@ class BusinessesRepo:
             return business
         if not user_id:
             return None
-        linked = await self._db.first(
-            f"SELECT 1 AS ok FROM businesses WHERE id = ? AND {_OWNER_EXISTS}",
-            business_id,
-            user_id,
-        )
+        with self._db.session() as session:
+            linked = session.scalar(
+                select(Business.id).where(Business.id == business_id, _owned_by(user_id))
+            )
         return business if linked else None
 
     async def create(
@@ -204,48 +232,41 @@ class BusinessesRepo:
         """
         business_id = "biz_" + uuid.uuid4().hex
         now = datetime.now(timezone.utc).isoformat()
-        await self._db.run(
-            """
-            INSERT INTO businesses (
-                id, name, legal_name, domain, website_url, industry, description,
-                country, state, city, postal_code, address, latitude, longitude,
-                phone, google_place_id, apollo_org_id, employee_count,
-                business_status, google_maps_uri, rating, review_count, photo_count,
-                gbp_claim_status, gbp_claim_checked_at, gbp_claim_raw_snippet,
-                source, lifecycle_status, created_at, updated_at
-            ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                '', '', '', ?, ?, ?, ?
+        with self._db.session() as session:
+            session.add(
+                Business(
+                    id=business_id,
+                    name=name,
+                    legal_name=legal_name,
+                    domain=domain,
+                    website_url=website_url,
+                    industry=industry,
+                    description=description,
+                    country=country,
+                    state=state,
+                    city=city,
+                    postal_code=postal_code,
+                    address=address,
+                    latitude=latitude,
+                    longitude=longitude,
+                    phone=phone,
+                    google_place_id=google_place_id,
+                    apollo_org_id=apollo_org_id,
+                    employee_count=employee_count,
+                    business_status=business_status,
+                    google_maps_uri=google_maps_uri,
+                    rating=rating,
+                    review_count=review_count,
+                    photo_count=photo_count,
+                    gbp_claim_status="",
+                    gbp_claim_checked_at="",
+                    gbp_claim_raw_snippet="",
+                    source=source,
+                    lifecycle_status=lifecycle_status,
+                    created_at=now,
+                    updated_at=now,
+                )
             )
-            """,
-            business_id,
-            name,
-            legal_name,
-            domain,
-            website_url,
-            industry,
-            description,
-            country,
-            state,
-            city,
-            postal_code,
-            address,
-            latitude,
-            longitude,
-            phone,
-            google_place_id,
-            apollo_org_id,
-            employee_count,
-            business_status,
-            google_maps_uri,
-            rating,
-            review_count,
-            photo_count,
-            source,
-            lifecycle_status,
-            now,
-            now,
-        )
         created = await self.get(business_id)
         assert created is not None  # just inserted; must exist
         return created
@@ -268,34 +289,31 @@ class BusinessesRepo:
         its local `ts` const) — callers never pass it in directly.
         """
         now = datetime.now(timezone.utc).isoformat()
-        await self._db.run(
-            """
-            UPDATE businesses SET
-                business_status = ?, google_maps_uri = ?, rating = ?,
-                review_count = ?, photo_count = ?, gbp_claim_status = ?,
-                gbp_claim_checked_at = ?, gbp_claim_raw_snippet = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            business_status,
-            google_maps_uri,
-            rating,
-            review_count,
-            photo_count,
-            claim_status,
-            now,
-            snippet,
-            now,
-            business_id,
-        )
+        with self._db.session() as session:
+            session.execute(
+                update(Business)
+                .where(Business.id == business_id)
+                .values(
+                    business_status=business_status,
+                    google_maps_uri=google_maps_uri,
+                    rating=rating,
+                    review_count=review_count,
+                    photo_count=photo_count,
+                    gbp_claim_status=claim_status,
+                    gbp_claim_checked_at=now,
+                    gbp_claim_raw_snippet=snippet,
+                    updated_at=now,
+                )
+            )
 
     async def set_lifecycle_status(self, business_id: str, status: str) -> None:
         now = datetime.now(timezone.utc).isoformat()
-        await self._db.run(
-            "UPDATE businesses SET lifecycle_status = ?, updated_at = ? WHERE id = ?",
-            status,
-            now,
-            business_id,
-        )
+        with self._db.session() as session:
+            session.execute(
+                update(Business)
+                .where(Business.id == business_id)
+                .values(lifecycle_status=status, updated_at=now)
+            )
 
     async def list_existing_for_dedupe(self) -> list[dict[str, Any]]:
         """The minimal row shape `neocortex.scout.dedupe.find_duplicate_business_id`'s
@@ -305,6 +323,25 @@ class BusinessesRepo:
         since there's no `workspace_id` to scope by here; see the migration
         header comment). Fine at current scale, same as the TS original.
         """
-        return await self._db.all(
-            "SELECT id, google_place_id, domain, phone, name, address FROM businesses"
-        )
+        with self._db.session() as session:
+            rows = session.execute(
+                select(
+                    Business.id,
+                    Business.google_place_id,
+                    Business.domain,
+                    Business.phone,
+                    Business.name,
+                    Business.address,
+                )
+            ).all()
+            return [
+                {
+                    "id": row.id,
+                    "google_place_id": row.google_place_id,
+                    "domain": row.domain,
+                    "phone": row.phone,
+                    "name": row.name,
+                    "address": row.address,
+                }
+                for row in rows
+            ]

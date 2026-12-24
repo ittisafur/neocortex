@@ -46,12 +46,17 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import func, select
+
+from neocortex.db.models import Business, CampaignLead
 from neocortex.db.repos.business_research import BusinessResearchRepo
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.lead_dossiers import LeadDossiersRepo
 from neocortex.db.repos.lead_scores import LeadScoresRepo
-from neocortex.obs import log_error
+from neocortex.db.session import Database
+from neocortex.obs import error_text, log_error
+from neocortex.scout.enrichment import schemas as _enrichment_schemas  # noqa: F401
+from neocortex.scout.pipeline_schemas import load_signals
 from neocortex.scout.deterministic_scores import compute_deterministic_scores, should_analyze_with_ai
 from neocortex.scout.free_tier import REFUSED, is_configured, void_rejected
 from neocortex.scout.lifecycle import ACTED, after_analysis, after_research
@@ -80,11 +85,8 @@ def _age_seconds(iso_timestamp: str) -> float | None:
 
 
 def _signals_version(existing: dict[str, Any]) -> Any:
-    try:
-        parsed = json.loads(existing.get("signals_json") or "{}")
-    except (TypeError, ValueError):
-        return None
-    return parsed.get("detector_version") if isinstance(parsed, dict) else None
+    parsed = load_signals(existing.get("signals_json") or "{}")
+    return parsed.get("detector_version")
 
 
 def _is_fresh(existing: dict[str, Any] | None) -> bool:
@@ -121,22 +123,24 @@ def _content_hash(pages: list[dict[str, Any]]) -> str:
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
-async def _needs_scoring(db: D1, business_id: str) -> bool:
+async def _needs_scoring(db: Database, business_id: str) -> bool:
     """True when the lead has no score, or joined a campaign (so possibly a
     different ICP) after it was last scored."""
     score = await LeadScoresRepo(db).get_by_business_id(business_id)
     if score is None:
         return True
-    lead = await db.first(
-        "SELECT MAX(added_at) AS added_at FROM campaign_leads WHERE business_id = ?",
-        business_id,
-    )
-    added_at = str((lead or {}).get("added_at") or "")
+    with db.session() as session:
+        added_at = session.scalar(
+            select(func.max(CampaignLead.added_at)).where(
+                CampaignLead.business_id == business_id
+            )
+        )
+    added_at = str(added_at or "")
     return added_at > str(score.get("updated_at") or score.get("created_at") or "")
 
 
 async def _retire_failed_read(
-    db: D1, business: dict[str, Any], *, not_a_website: bool
+    db: Database, business: dict[str, Any], *, not_a_website: bool
 ) -> None:
     """A re-read that fails must not leave yesterday's ready note in place.
 
@@ -193,7 +197,7 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
     Raises `ValueError` if the business doesn't exist or has no
     `website_url` at all.
     """
-    db = D1(env.DB)
+    db = Database(env.DB)
     businesses = BusinessesRepo(db)
     research_repo = BusinessResearchRepo(db)
 
@@ -258,7 +262,7 @@ async def run_business_research(env: Any, business_id: str, force: bool = False)
         signals["detector_version"] = DETECTOR_VERSION
         scores = compute_deterministic_scores(signals, bool(fetched.get("ssl_enabled")))
     except Exception as exc:  # noqa: BLE001 - recorded on the research row, not raised
-        error_message = str(exc)
+        error_message = error_text(exc)
         await research_repo.upsert(
             business_id, research_status="failed", research_summary=error_message
         )
@@ -349,16 +353,20 @@ async def run_campaign_research(env: Any, campaign_id: str) -> dict[str, Any]:
     a `campaign_leads` JOIN `businesses` query and that repo has no reason
     to grow a business-shaped return type for this one caller.
     """
-    db = D1(env.DB)
-    rows = await db.all(
-        """
-        SELECT cl.business_id AS business_id, b.website_url AS website_url
-        FROM campaign_leads cl
-        JOIN businesses b ON b.id = cl.business_id
-        WHERE cl.campaign_id = ? AND b.website_url != ''
-        """,
-        campaign_id,
-    )
+    db = Database(env.DB)
+    with db.session() as session:
+        fetched = session.execute(
+            select(CampaignLead.business_id, Business.website_url)
+            .join(Business, Business.id == CampaignLead.business_id)
+            .where(
+                CampaignLead.campaign_id == campaign_id,
+                Business.website_url != "",
+            )
+        ).all()
+        rows = [
+            {"business_id": business_id, "website_url": website_url}
+            for business_id, website_url in fetched
+        ]
 
     candidates = len(rows)
     researched = 0

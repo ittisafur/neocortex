@@ -11,7 +11,7 @@ from sqlalchemy import case, delete, func, select, update
 from neocortex.auth.roles import normalize_email
 from neocortex.db.models import User
 from neocortex.db.repos.sessions import SessionsRepo
-from neocortex.db.session import as_database, row_to_dict
+from neocortex.db.session import Database, row_to_dict
 
 
 def public_user(user: dict[str, Any]) -> dict[str, Any]:
@@ -28,7 +28,7 @@ def public_user(user: dict[str, Any]) -> dict[str, Any]:
 
 class UsersRepo:
     def __init__(self, db: Any) -> None:
-        self._db = as_database(db)
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def count(self) -> int:
         with self._db.session() as session:
@@ -57,7 +57,7 @@ class UsersRepo:
 
     async def get_by_id(self, user_id: str) -> dict[str, Any] | None:
         with self._db.session() as session:
-            row = session.get(User, user_id)
+            row = session.scalars(select(User).where(User.id == user_id)).first()
             return row_to_dict(row) if row is not None else None
 
     async def list_all(self) -> list[dict[str, Any]]:

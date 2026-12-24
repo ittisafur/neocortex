@@ -44,3 +44,59 @@ def test_blocks_evil_maps_style_urls():
     assert is_safe_url("http://0x7f000001/") is False
     with pytest.raises(SsrfError):
         assert_safe_url("https://user@www.google.com/maps/place/?q=place_id:x")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://[::ffff:127.0.0.1]/",
+        "http://[::ffff:7f00:1]/",
+        "http://[0:0:0:0:0:ffff:127.0.0.1]/",
+        "http://[::ffff:169.254.169.254]/",
+        "http://[::ffff:a9fe:a9fe]/",
+        "http://[::127.0.0.1]/",
+        "http://[0:0:0:0:0:0:127.0.0.1]/",
+        "http://[64:ff9b::127.0.0.1]/",
+        "http://[64:ff9b::7f00:1]/",
+        "http://[64:ff9b:0:0:0:0:169.254.169.254]/",
+        "http://[2002:7f00:1::]/",
+        "http://[2002:7f00:0001:0:0:0:0:0]/",
+        "http://[2002:a9fe:a9fe::1]/",
+        "http://[::ffff:10.0.0.1]/",
+        "http://[::ffff:192.168.1.1]/",
+        "http://[::ffff:172.16.0.1]/",
+        "http://[0000:0000:0000:0000:0000:ffff:127.0.0.1]/",
+        "http://[::7f00:1]/",
+        "http://[64:ff9b::c0a8:1]/",
+        "http://[64:ff9b:0:0:0:0:7f00:1]/",
+        "http://[2002:c0a8:1::]/",
+        "http://[2002:7f00:0001::1]/",
+        "http://[::FFFF:169.254.169.254]/",
+        "http://[::]/",
+        "http://[0:0:0:0:0:0:0:0]/",
+        "http://[::ffff:0:127.0.0.1]/",
+        "http://[64:ff9b:1::127.0.0.1]/",
+        "http://[2001:0:4136:e378:8000:63bf:80ff:fffe]/",
+        "http://[ff02::1]/",
+    ],
+)
+def test_blocks_ipv6_forms_that_embed_private_ipv4(url):
+    assert is_safe_url(url) is False
+    with pytest.raises(SsrfError):
+        assert_safe_url(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://[2606:4700:4700::1111]/",
+        "https://[::ffff:8.8.8.8]/",
+        "https://[::8.8.8.8]/",
+        "https://[64:ff9b::8.8.8.8]/",
+        "https://[2002:0808:0808::1]/",
+        "https://example.com/",
+    ],
+)
+def test_allows_public_ipv6_and_embedded_public_ipv4(url):
+    assert is_safe_url(url) is True
+    assert_safe_url(url)

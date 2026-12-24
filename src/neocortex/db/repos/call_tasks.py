@@ -13,26 +13,29 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from pydantic import TypeAdapter
+from sqlalchemy import select, update
+
+from neocortex.db.models import CallTask
+from neocortex.db.session import Database, row_to_dict
+from neocortex.schemas import load_json_column
 
 _JSON_FIELDS = ("pain_points", "qualification_questions")
+_JSON_VALUE = TypeAdapter(Any)
 
 
-def _map_row(row: dict[str, Any]) -> dict[str, Any]:
-    """Parse `*_json` columns into Python lists under bare names."""
-    mapped = dict(row)
+def _map_row(row: CallTask | dict[str, Any]) -> dict[str, Any]:
+    """Parse `*_json` columns into Python values under bare names."""
+    mapped = row_to_dict(row) if not isinstance(row, dict) else dict(row)
     for field in _JSON_FIELDS:
         raw = mapped.pop(f"{field}_json", "[]")
-        try:
-            mapped[field] = json.loads(raw) if raw else []
-        except (TypeError, ValueError):
-            mapped[field] = []
+        mapped[field] = [] if not raw else load_json_column(_JSON_VALUE, raw, [])
     return mapped
 
 
 class CallTasksRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def create(
         self,
@@ -54,46 +57,52 @@ class CallTasksRepo:
         """Insert a queued call task and return the created row via `get()`."""
         task_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
-        await self._db.run(
-            """
-            INSERT INTO call_tasks (
-                id, phone, lead_name, company_name, company_profile_id, business_id,
-                call_opener, messaging_angle, pain_points_json,
-                qualification_questions_json, scout_handoff_id, scout_callback_url,
-                scout_callback_secret, consent_ref, status, room, outcome, error,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', '', '', '', ?, ?)
-            """,
-            task_id,
-            phone,
-            lead_name,
-            company_name,
-            company_profile_id,
-            business_id,
-            call_opener,
-            messaging_angle,
-            json.dumps(pain_points or []),
-            json.dumps(qualification_questions or []),
-            scout_handoff_id,
-            scout_callback_url,
-            scout_callback_secret,
-            consent_ref,
-            now,
-            now,
-        )
+        with self._db.session() as session:
+            session.add(
+                CallTask(
+                    id=task_id,
+                    phone=phone,
+                    lead_name=lead_name,
+                    company_name=company_name,
+                    company_profile_id=company_profile_id,
+                    business_id=business_id,
+                    call_opener=call_opener,
+                    messaging_angle=messaging_angle,
+                    pain_points_json=json.dumps(pain_points or []),
+                    qualification_questions_json=json.dumps(
+                        qualification_questions or []
+                    ),
+                    scout_handoff_id=scout_handoff_id,
+                    scout_callback_url=scout_callback_url,
+                    scout_callback_secret=scout_callback_secret,
+                    consent_ref=consent_ref,
+                    status="queued",
+                    room="",
+                    outcome="",
+                    error="",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
         created = await self.get(task_id)
         assert created is not None
         return created
 
     async def get(self, task_id: str) -> dict[str, Any] | None:
-        row = await self._db.first("SELECT * FROM call_tasks WHERE id = ?", task_id)
-        return _map_row(row) if row else None
+        if not isinstance(task_id, str):
+            return None
+        with self._db.session() as session:
+            row = session.scalars(
+                select(CallTask).where(CallTask.id == task_id)
+            ).first()
+            return _map_row(row) if row is not None else None
 
     async def list(self, limit: int = 50) -> list[dict[str, Any]]:
-        rows = await self._db.all(
-            "SELECT * FROM call_tasks ORDER BY created_at DESC LIMIT ?", limit
-        )
-        return [_map_row(row) for row in rows]
+        with self._db.session() as session:
+            rows = session.scalars(
+                select(CallTask).order_by(CallTask.created_at.desc()).limit(limit)
+            ).all()
+            return [_map_row(row) for row in rows]
 
     async def update(
         self,
@@ -118,81 +127,127 @@ class CallTasksRepo:
         — callers must not pass `None` intending "clear the field"; pass
         `""` instead (lists: pass `[]` to clear).
         """
-        existing = await self.get(task_id)
-        if existing is None:
-            return None
-        patch = {
-            "status": status if status is not None else existing["status"],
-            "room": room if room is not None else existing["room"],
-            "outcome": outcome if outcome is not None else existing["outcome"],
-            "error": error if error is not None else existing["error"],
-            "phone": phone if phone is not None else existing["phone"],
-            "lead_name": lead_name if lead_name is not None else existing["lead_name"],
-            "company_name": (
-                company_name if company_name is not None else existing["company_name"]
-            ),
-            "company_profile_id": (
-                company_profile_id
-                if company_profile_id is not None
-                else existing["company_profile_id"]
-            ),
-            "call_opener": (
-                call_opener if call_opener is not None else existing["call_opener"]
-            ),
-            "messaging_angle": (
-                messaging_angle
-                if messaging_angle is not None
-                else existing["messaging_angle"]
-            ),
-            "pain_points": (
-                pain_points if pain_points is not None else existing["pain_points"]
-            ),
-            "qualification_questions": (
-                qualification_questions
-                if qualification_questions is not None
-                else existing["qualification_questions"]
-            ),
-            "consent_ref": (
-                consent_ref if consent_ref is not None else existing["consent_ref"]
-            ),
+        values: dict[str, Any] = {
+            "updated_at": datetime.now(timezone.utc).isoformat(),
         }
+        if status is not None:
+            values["status"] = status
+        if room is not None:
+            values["room"] = room
+        if outcome is not None:
+            values["outcome"] = outcome
+        if error is not None:
+            values["error"] = error
+        if phone is not None:
+            values["phone"] = phone
+        if lead_name is not None:
+            values["lead_name"] = lead_name
+        if company_name is not None:
+            values["company_name"] = company_name
+        if company_profile_id is not None:
+            values["company_profile_id"] = company_profile_id
+        if call_opener is not None:
+            values["call_opener"] = call_opener
+        if messaging_angle is not None:
+            values["messaging_angle"] = messaging_angle
+        if pain_points is not None:
+            values["pain_points_json"] = json.dumps(pain_points)
+        if qualification_questions is not None:
+            values["qualification_questions_json"] = json.dumps(
+                qualification_questions
+            )
+        if consent_ref is not None:
+            values["consent_ref"] = consent_ref
+        with self._db.session() as session:
+            result = session.execute(
+                update(CallTask).where(CallTask.id == task_id).values(**values)
+            )
+            if result.rowcount == 0:
+                return None
+        return await self.get(task_id)
+
+    async def update_if_editable(
+        self,
+        task_id: str,
+        **fields: Any,
+    ) -> dict[str, Any] | None:
+        """PATCH/cancel write: one UPDATE guarded by queued/failed status.
+
+        Returns the refreshed row, or None if the task is missing or no
+        longer editable (already claimed, done, or cancelled).
+        """
+        values: dict[str, Any] = {
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if "status" in fields and fields["status"] is not None:
+            values["status"] = fields["status"]
+        if "phone" in fields and fields["phone"] is not None:
+            values["phone"] = fields["phone"]
+        if "lead_name" in fields and fields["lead_name"] is not None:
+            values["lead_name"] = fields["lead_name"]
+        if "company_name" in fields and fields["company_name"] is not None:
+            values["company_name"] = fields["company_name"]
+        if "company_profile_id" in fields and fields["company_profile_id"] is not None:
+            values["company_profile_id"] = fields["company_profile_id"]
+        if "call_opener" in fields and fields["call_opener"] is not None:
+            values["call_opener"] = fields["call_opener"]
+        if "messaging_angle" in fields and fields["messaging_angle"] is not None:
+            values["messaging_angle"] = fields["messaging_angle"]
+        if "pain_points" in fields and fields["pain_points"] is not None:
+            values["pain_points_json"] = json.dumps(fields["pain_points"])
+        if (
+            "qualification_questions" in fields
+            and fields["qualification_questions"] is not None
+        ):
+            values["qualification_questions_json"] = json.dumps(
+                fields["qualification_questions"]
+            )
+        if "consent_ref" in fields and fields["consent_ref"] is not None:
+            values["consent_ref"] = fields["consent_ref"]
+        with self._db.session() as session:
+            result = session.execute(
+                update(CallTask)
+                .where(
+                    CallTask.id == task_id,
+                    CallTask.status.in_(("queued", "failed")),
+                )
+                .values(**values)
+            )
+            if result.rowcount == 0:
+                return None
+        return await self.get(task_id)
+
+    async def claim_for_dial(self, task_id: str) -> dict[str, Any] | None:
+        """Atomically move a queued/failed task to `dialing`.
+
+        Returns the claimed row, or None if the task is missing or another
+        worker already claimed it. One UPDATE ... WHERE so two workers
+        cannot both dial the same task.
+        """
         now = datetime.now(timezone.utc).isoformat()
-        await self._db.run(
-            """
-            UPDATE call_tasks
-            SET status = ?, room = ?, outcome = ?, error = ?,
-                phone = ?, lead_name = ?, company_name = ?,
-                company_profile_id = ?, call_opener = ?, messaging_angle = ?,
-                pain_points_json = ?, qualification_questions_json = ?,
-                consent_ref = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            patch["status"],
-            patch["room"],
-            patch["outcome"],
-            patch["error"],
-            patch["phone"],
-            patch["lead_name"],
-            patch["company_name"],
-            patch["company_profile_id"],
-            patch["call_opener"],
-            patch["messaging_angle"],
-            json.dumps(patch["pain_points"]),
-            json.dumps(patch["qualification_questions"]),
-            patch["consent_ref"],
-            now,
-            task_id,
-        )
+        with self._db.session() as session:
+            result = session.execute(
+                update(CallTask)
+                .where(
+                    CallTask.id == task_id,
+                    CallTask.status.in_(("queued", "failed")),
+                )
+                .values(status="dialing", updated_at=now)
+            )
+            if result.rowcount == 0:
+                return None
         return await self.get(task_id)
 
     async def find_by_phone(self, phone: str) -> dict[str, Any] | None:
         """Newest queued/dialing task for `phone` (inbound SIP match)."""
-        row = await self._db.first(
-            """
-            SELECT * FROM call_tasks
-            WHERE phone = ? AND status IN ('queued', 'dialing')
-            ORDER BY created_at DESC LIMIT 1
-            """,
-            phone,
-        )
-        return _map_row(row) if row else None
+        with self._db.session() as session:
+            row = session.scalars(
+                select(CallTask)
+                .where(
+                    CallTask.phone == phone,
+                    CallTask.status.in_(("queued", "dialing")),
+                )
+                .order_by(CallTask.created_at.desc())
+                .limit(1)
+            ).first()
+            return _map_row(row) if row is not None else None

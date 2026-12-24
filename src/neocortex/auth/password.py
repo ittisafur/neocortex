@@ -30,6 +30,9 @@ _SALT_BYTES = 16
 _DKLEN = 32
 _SHA256_BLOCK = 64
 _SHA256_DIGEST = 32
+# Well-formed dummy used when login cannot find the email. Built at import
+# without hashing so unknown emails still pay the same PBKDF2 cost.
+DUMMY_PASSWORD_HASH = f"{'00' * _SALT_BYTES}:{'00' * _DKLEN}"
 
 
 def _js_to_bytes(value: Any) -> bytes:

@@ -4,6 +4,7 @@ Places query building, ICP country normalisation and business facets."""
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -11,7 +12,7 @@ import pytest
 from scout_fakes import FakeD1, FakeRawD1Binding, _new_sqlite_conn
 from neocortex.auth.password import hash_password
 from neocortex.auth.sessions import new_expiry
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.campaign_leads import CampaignLeadsRepo
 from neocortex.db.repos.campaigns import CampaignsRepo
@@ -25,7 +26,15 @@ from neocortex.scout.providers.google_places import (
     _build_text_query,
     _city_pairs,
 )
-from neocortex.scout.routes import _validate_geography, handle
+import sys
+
+from neocortex.scout.schemas import validate_geography as _validate_geography
+
+_API_TESTS = Path(__file__).resolve().parents[1] / "api"
+if str(_API_TESTS) not in sys.path:
+    sys.path.insert(0, str(_API_TESTS))
+
+from support import call as handle
 
 
 # --- geo helpers -------------------------------------------------------------
@@ -281,7 +290,7 @@ async def _seed_businesses(env: _FakeEnv) -> tuple[str, str]:
 
 
 async def _session(env: _FakeEnv, user_id: str, role: str) -> dict[str, str]:
-    db = D1(env.DB)
+    db = Database(env.DB)
     await UsersRepo(db).create(
         id=user_id, email=f"{user_id}@example.com", name=user_id,
         password_hash=await hash_password("x"), role=role,

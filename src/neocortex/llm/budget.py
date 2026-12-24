@@ -1,12 +1,8 @@
-"""Per-provider daily usage tracking against the `provider_usage` D1 table.
+"""Per-provider daily usage tracking against the `provider_usage` table.
 
-Only this module (within `neocortex.llm`, besides `routes.py`) knows about
-D1 — see the package docstring in `neocortex.llm.__init__`. Everything here
-is written against the small async `db` interface implemented by
-`neocortex.db.d1.D1` (`all`, `first`, `run`), so tests can pass a plain-Python
-fake instead of a real Pyodide D1 binding. No `workers`/`js` import here;
-no third-party HTTP client either — this module never calls a provider, it
-only records/reads usage rows.
+Callers pass a `Database`. No `workers`/`js` import here; no third-party
+HTTP client either — this module never calls a provider, it only
+records/reads usage rows.
 """
 
 from __future__ import annotations
@@ -14,22 +10,20 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import Any
+
+from sqlalchemy import func, select
+
+from neocortex.db.models import ProviderUsage
+from neocortex.db.session import Database
 
 
-class _D1Like(Protocol):
-    """Structural interface this module needs from a D1 binding — matches
-    `neocortex.db.d1.D1`. Lets tests supply a plain-Python fake."""
-
-    async def all(self, sql: str, *params: Any) -> list[dict]: ...
-
-    async def first(self, sql: str, *params: Any) -> dict | None: ...
-
-    async def run(self, sql: str, *params: Any) -> dict: ...
+def _database(db: Any) -> Database:
+    return db if isinstance(db, Database) else Database(db)
 
 
 async def record_usage(
-    db: _D1Like,
+    db: Any,
     *,
     provider: str,
     operation: str,
@@ -40,40 +34,56 @@ async def record_usage(
     """Insert one `provider_usage` row for a single provider call."""
     row_id = uuid.uuid4().hex
     created_at = datetime.now(timezone.utc).isoformat()
-    await db.run(
-        """
-        INSERT INTO provider_usage
-            (id, provider, operation, credits_used, estimated_cost_usd, meta_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        """,
-        row_id,
-        provider,
-        operation,
-        credits,
-        cost_usd,
-        json.dumps(meta or {}),
-        created_at,
-    )
+    database = _database(db)
+    with database.session() as session:
+        session.add(
+            ProviderUsage(
+                id=row_id,
+                provider=provider,
+                operation=operation,
+                credits_used=credits,
+                estimated_cost_usd=cost_usd,
+                meta_json=json.dumps(meta or {}),
+                created_at=created_at,
+            )
+        )
 
 
-async def usage_today(db: _D1Like, provider: str) -> dict:
+async def usage_today(db: Any, provider: str) -> dict:
     """Sum today's (UTC) credits_used and estimated_cost_usd for `provider`."""
+    totals = await usage_today_for(db, [provider])
+    return totals.get(provider, {"credits": 0.0, "cost_usd": 0.0})
+
+
+async def usage_today_for(db: Any, providers: list[str]) -> dict[str, dict]:
+    """Today's usage for each provider in one grouped query."""
     today = datetime.now(timezone.utc).date().isoformat()
-    rows = await db.all(
-        """
-        SELECT credits_used, estimated_cost_usd
-        FROM provider_usage
-        WHERE provider = ? AND created_at LIKE ?
-        """,
-        provider,
-        f"{today}%",
-    )
-    credits = sum(row.get("credits_used", 0) or 0 for row in rows)
-    cost_usd = sum(row.get("estimated_cost_usd", 0) or 0 for row in rows)
-    return {"credits": float(credits), "cost_usd": float(cost_usd)}
+    usage = {provider: {"credits": 0.0, "cost_usd": 0.0} for provider in providers}
+    if not providers:
+        return usage
+    database = _database(db)
+    with database.session() as session:
+        rows = session.execute(
+            select(
+                ProviderUsage.provider,
+                func.coalesce(func.sum(ProviderUsage.credits_used), 0),
+                func.coalesce(func.sum(ProviderUsage.estimated_cost_usd), 0),
+            )
+            .where(
+                ProviderUsage.provider.in_(providers),
+                ProviderUsage.created_at.like(f"{today}%"),
+            )
+            .group_by(ProviderUsage.provider)
+        ).all()
+    for provider, credits, cost_usd in rows:
+        usage[str(provider)] = {
+            "credits": float(credits or 0),
+            "cost_usd": float(cost_usd or 0),
+        }
+    return usage
 
 
-async def has_budget(db: _D1Like, provider: str, daily_cap_credits: float | None) -> bool:
+async def has_budget(db: Any, provider: str, daily_cap_credits: float | None) -> bool:
     """True if `provider` has remaining budget today.
 
     Always True when `daily_cap_credits` is None (unlimited/not tracked).

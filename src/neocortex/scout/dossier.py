@@ -16,7 +16,9 @@ import json
 import re
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import select
+
+from neocortex.db.models import CampaignLead
 from neocortex.db.repos.business_research import BusinessResearchRepo
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.campaigns import CampaignsRepo
@@ -27,7 +29,10 @@ from neocortex.db.repos.lead_scores import LeadScoresRepo
 from neocortex.db.repos.opportunities import OpportunitiesRepo
 from neocortex.db.repos.pain_points import PainPointsRepo
 from neocortex.db.repos.profiles import ProfilesRepo
+from neocortex.db.session import Database
 from neocortex.knowledge.icp_generation import extract_json
+from neocortex.obs import error_text
+from neocortex.scout.pipeline_schemas import DossierLlmOutput, load_json_object, load_signals
 from neocortex.llm.complete import chat_complete
 from neocortex.llm.prompts import seller_framing
 from neocortex.scout.lifecycle import ACTED, QUALIFY_THRESHOLD
@@ -106,7 +111,7 @@ def dossier_system(seller: dict[str, Any] | None) -> str:
 
 
 async def _resolve_seller(
-    db: D1, campaign_id: str, icp_id: str
+    db: Database, campaign_id: str, icp_id: str
 ) -> dict[str, Any] | None:
     """The company profile selling to this lead: the campaign's
     `atlas_profile_id`, else the profile that owns the campaign's ICP."""
@@ -123,7 +128,7 @@ async def _resolve_seller(
 
 
 async def _resolve_icp(
-    db: D1, campaign_id: str
+    db: Database, campaign_id: str
 ) -> tuple[str, dict[str, Any], list[str]]:
     """Returns `(icp_id, icp_snapshot, messaging_angles)`."""
     if not campaign_id:
@@ -146,12 +151,7 @@ async def _resolve_icp(
         if isinstance(raw, dict):
             icp_snapshot = raw
         elif isinstance(raw, str) and raw:
-            try:
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict):
-                    icp_snapshot = parsed
-            except (TypeError, ValueError):
-                icp_snapshot = {}
+            icp_snapshot = load_json_object(raw)
 
     messaging_angles = (
         [str(a) for a in icp_snapshot.get("messaging_angles") or []]
@@ -165,7 +165,7 @@ async def run_generate_dossier(
     env: Any, business_id: str, campaign_id: str = "", force: bool = False
 ) -> dict[str, Any]:
     """Port of `DossierService.runGenerate` (+ skip-if-ready from enqueue)."""
-    db = D1(env.DB)
+    db = Database(env.DB)
     businesses = BusinessesRepo(db)
     dossiers = LeadDossiersRepo(db)
 
@@ -204,15 +204,15 @@ async def run_generate_dossier(
 
     resolved_campaign_id = campaign_id or ""
     if not resolved_campaign_id:
-        lead = await db.first(
-            """
-            SELECT campaign_id FROM campaign_leads
-            WHERE business_id = ? ORDER BY added_at DESC LIMIT 1
-            """,
-            business_id,
-        )
-        if lead:
-            resolved_campaign_id = str(lead.get("campaign_id") or "")
+        with db.session() as session:
+            campaign_from_lead = session.scalars(
+                select(CampaignLead.campaign_id)
+                .where(CampaignLead.business_id == business_id)
+                .order_by(CampaignLead.added_at.desc())
+                .limit(1)
+            ).first()
+        if campaign_from_lead:
+            resolved_campaign_id = str(campaign_from_lead or "")
 
     icp_id, icp_snapshot, messaging_angles = await _resolve_icp(
         db, resolved_campaign_id
@@ -239,17 +239,10 @@ async def run_generate_dossier(
     research = research_row
     headings: list[str] = []
     if research and research.get("signals_json"):
-        try:
-            parsed_signals = json.loads(research["signals_json"])
-            raw_headings = (
-                parsed_signals.get("headings")
-                if isinstance(parsed_signals, dict)
-                else None
-            )
-            if isinstance(raw_headings, list):
-                headings = [str(h) for h in raw_headings[:15] if h]
-        except (TypeError, ValueError):
-            headings = []
+        parsed_signals = load_signals(research["signals_json"])
+        raw_headings = parsed_signals.get("headings")
+        if isinstance(raw_headings, list):
+            headings = [str(h) for h in raw_headings[:15] if h]
     website_signals = {
         "has_booking": bool((research or {}).get("has_booking")),
         "has_contact_form": bool((research or {}).get("has_contact_form")),
@@ -313,21 +306,26 @@ async def run_generate_dossier(
             operation="dossier",
         )
     except Exception as exc:
-        raise ValueError(f"LLM call failed for dossier: {exc}") from exc
+        raise ValueError(f"LLM call failed for dossier: {error_text(exc)}") from exc
 
     try:
-        parsed = extract_json(raw)
+        parsed_raw = extract_json(raw)
     except ValueError:
-        parsed = {}
+        parsed_raw = {}
+    parsed = (
+        DossierLlmOutput.model_validate(parsed_raw)
+        if isinstance(parsed_raw, dict)
+        else None
+    )
 
     biz_name = business.get("name") or "this business"
     note_bits = []
-    if isinstance(parsed, dict):
+    if parsed is not None:
         note_bits = [
-            str(parsed.get("angle") or ""),
-            str(parsed.get("call_opener") or ""),
-            str(parsed.get("email_snippet") or ""),
-            *[str(t) for t in (parsed.get("talk_track") or []) if t],
+            str(parsed.angle or ""),
+            str(parsed.call_opener or ""),
+            str(parsed.email_snippet or ""),
+            *[str(t) for t in (parsed.talk_track or []) if t],
         ]
     if any(_has_unsupported_claim(bit, user_prompt, biz_name) for bit in note_bits):
         try:
@@ -350,11 +348,16 @@ async def run_generate_dossier(
                 max_tokens=_MAX_TOKENS,
                 operation="dossier_retry",
             )
-            parsed = extract_json(raw)
+            retried = extract_json(raw)
+            parsed = (
+                DossierLlmOutput.model_validate(retried)
+                if isinstance(retried, dict)
+                else None
+            )
         except Exception:
             pass
 
-    talk_track = parsed.get("talk_track") if isinstance(parsed, dict) else None
+    talk_track = parsed.talk_track if parsed is not None else None
     if not isinstance(talk_track, list):
         talk_track = gbp_gaps[:3]
     else:
@@ -366,7 +369,7 @@ async def run_generate_dossier(
     talk_fallback = gbp_gaps[:3]
     angle = _drop_unsupported_sentences(
         _without_placeholders(
-            str(parsed.get("angle") or angle_fallback), angle_fallback
+            str((parsed.angle if parsed is not None else "") or angle_fallback), angle_fallback
         ),
         user_prompt,
         biz_name,
@@ -374,7 +377,7 @@ async def run_generate_dossier(
     )
     call_opener = _drop_unsupported_sentences(
         _without_placeholders(
-            str(parsed.get("call_opener") or call_fallback), call_fallback
+            str((parsed.call_opener if parsed is not None else "") or call_fallback), call_fallback
         ),
         user_prompt,
         biz_name,
@@ -382,7 +385,7 @@ async def run_generate_dossier(
     )
     email_snippet = _drop_unsupported_sentences(
         _without_placeholders(
-            str(parsed.get("email_snippet") or email_fallback), email_fallback
+            str((parsed.email_snippet if parsed is not None else "") or email_fallback), email_fallback
         ),
         user_prompt,
         biz_name,

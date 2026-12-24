@@ -27,3 +27,15 @@ def test_log_error_prints_json_to_stderr(capsys):
     assert payload["error"] == "boom"
     assert payload["error_type"] == "ValueError"
     assert payload["path"] == "/api/x"
+
+
+def test_log_error_sqlalchemy_uses_orig_not_sql(capsys):
+    from sqlalchemy.exc import OperationalError
+
+    err = OperationalError("SELECT secret FROM users", {}, Exception("no such table: users"))
+    log_error("request_failed", err, path="/api/x")
+    logged = capsys.readouterr().err
+    payload = json.loads(logged.strip())
+    assert payload["error"] == "no such table: users"
+    assert "SELECT secret" not in logged
+    assert "SELECT secret" not in payload["error"]

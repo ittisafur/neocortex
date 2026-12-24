@@ -1,8 +1,9 @@
-"""Shared FastAPI dependencies: env, D1, and auth wrappers."""
+"""Shared FastAPI dependencies: env, Database, and auth wrappers."""
 
 from __future__ import annotations
 
 import json
+import re
 from typing import Annotated, Any
 from urllib.parse import parse_qs, parse_qsl
 
@@ -21,8 +22,8 @@ from neocortex.auth.middleware import (
     require_admin_session,
     require_session_user,
 )
-from neocortex.auth.roles import is_superadmin
-from neocortex.db.d1 import D1
+from neocortex.auth.roles import is_demo, is_superadmin
+from neocortex.db.session import Database
 from neocortex.settings import Settings
 from neocortex.voice.auth import require_agent_auth
 
@@ -41,9 +42,9 @@ def get_settings(request: Request) -> Settings:
     return settings
 
 
-async def get_db(request: Request) -> D1:
-    """One D1 wrapper per request, matching today's `D1(env.DB)`."""
-    return D1(get_env(request).DB)
+async def get_db(request: Request) -> Database:
+    """One Database per request, wrapping `env.DB`."""
+    return Database(get_env(request).DB)
 
 
 def query_param(request: Request, name: str) -> str:
@@ -124,10 +125,61 @@ async def _raise_if_denied(response: Any) -> None:
     raise ApiError(int(response.status), await _workers_response_payload(response))
 
 
+# Demo sessions may read freely. Writes are denied unless the matched route
+# template is on this allowlist. Param names are normalized so `{id}` and
+# `{campaign_id}` are the same route.
+_DEMO_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_ROUTE_PARAM_RE = re.compile(r"\{[^{}]+\}")
+DEMO_WRITE_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("POST", "/api/campaigns"),
+        ("POST", "/api/campaigns/{}/discover"),
+        ("POST", "/api/campaigns/{}/research"),
+        ("POST", "/api/businesses/{}/research"),
+        ("POST", "/api/businesses/{}/analyze"),
+        ("POST", "/api/businesses/{}/dossier"),
+        ("POST", "/api/businesses/{}/brief"),
+        ("POST", "/api/knowledge/search"),
+        ("POST", "/api/auth/login"),
+        ("POST", "/api/auth/logout"),
+    }
+)
+
+
+def _normalized_route_template(path: str) -> str:
+    return _ROUTE_PARAM_RE.sub("{}", path)
+
+
+def _matched_route_template(request: Request) -> str:
+    """Route template from the matched Starlette/FastAPI route, not the raw URL."""
+    route = request.scope.get("route")
+    path = getattr(route, "path", None)
+    if not isinstance(path, str) or not path:
+        return ""
+    return _normalized_route_template(path)
+
+
+def deny_if_demo_write(request: Request, user: dict[str, Any] | None) -> None:
+    """403 `demo_read_only` for a live demo session on a non-allowlisted write.
+
+    Machine tokens (`user is None`) and non-demo roles are unchanged. Call
+    only after session resolution so 401 / `demo_expired` still win.
+    """
+    if user is None or not is_demo(user.get("role")):
+        return
+    method = (request.method or "GET").upper()
+    if method in _DEMO_READ_METHODS:
+        return
+    if (method, _matched_route_template(request)) in DEMO_WRITE_ALLOWLIST:
+        return
+    raise ApiError(403, {"error": "demo_read_only"})
+
+
 async def require_operator(request: Request) -> None:
     if getattr(request.state, "_auth_operator", False):
         return
-    await session_user(request)
+    user = await session_user(request)
+    deny_if_demo_write(request, user)
     request.state._auth_operator = True
 
 

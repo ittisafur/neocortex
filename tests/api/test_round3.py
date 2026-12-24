@@ -27,7 +27,7 @@ from neocortex.api.errors import ApiError, ErrorStyle, domain_router
 from neocortex.api.responses import json_response
 from neocortex.auth.password import hash_password
 from neocortex.auth.sessions import new_expiry
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.sessions import SessionsRepo
 from neocortex.db.repos.users import UsersRepo
 from support import call
@@ -228,7 +228,7 @@ async def _user_cookie(
     token: str,
     expires_at: str = "",
 ) -> str:
-    db = D1(env.DB)
+    db = Database(env.DB)
     await UsersRepo(db).create(
         id=user_id,
         email=f"{user_id}@example.com",

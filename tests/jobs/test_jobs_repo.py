@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
-from datetime import datetime
+import sys
+import types
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -25,6 +28,35 @@ _support_spec.loader.exec_module(_support)
 SqliteTableMap = _support.SqliteTableMap
 make_binding = _support.make_binding
 make_engine = _support.make_engine
+
+
+@pytest.fixture
+def d1_worker_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    js = types.ModuleType("js")
+
+    class JSON:
+        @staticmethod
+        def parse(payload: str) -> Any:
+            if payload == "null":
+                return _support.JS_NULL
+            return json.loads(payload)
+
+    js.JSON = JSON
+    monkeypatch.setitem(sys.modules, "js", js)
+    pyodide = sys.modules.get("pyodide") or types.ModuleType("pyodide")
+    ffi = types.ModuleType("pyodide.ffi")
+
+    def run_sync(coro: Any) -> Any:
+        try:
+            coro.send(None)
+        except StopIteration as exc:
+            return exc.value
+        raise RuntimeError("D1 coroutine did not complete synchronously")
+
+    ffi.run_sync = run_sync
+    pyodide.ffi = ffi
+    monkeypatch.setitem(sys.modules, "pyodide", pyodide)
+    monkeypatch.setitem(sys.modules, "pyodide.ffi", ffi)
 
 
 class FakeDb:
@@ -120,6 +152,62 @@ async def test_update_status_updates_status_and_error():
     job = await repo.get(job_id)
     assert job["status"] == "errored"
     assert job["error"] == "boom"
+
+
+@pytest.mark.asyncio
+async def test_update_status_leaves_unrelated_job_untouched():
+    db = FakeDb()
+    repo = JobsRepo(db.database)
+    job_id = await repo.create(id="j1", type="spike")
+    other_id = await repo.create(id="j2", type="spike", payload={"keep": True})
+    other_before = await repo.get(other_id)
+
+    await repo.update_status(job_id, "running", error="working")
+    await repo.set_workflow_instance(job_id, "wf-1")
+
+    assert await repo.get(other_id) == other_before
+    updated = await repo.get(job_id)
+    assert updated is not None
+    assert updated["status"] == "running"
+    assert updated["workflow_instance_id"] == "wf-1"
+
+
+@pytest.mark.asyncio
+async def test_find_active_returns_the_newest_live_job():
+    db = FakeDb()
+    repo = JobsRepo(db.database)
+    await repo.create(
+        id="old",
+        type="discover_campaign",
+        entity_type="campaign",
+        entity_id="c1",
+    )
+    older = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    db._conn.execute(
+        "UPDATE jobs SET created_at = ? WHERE id = ?",
+        (older, "old"),
+    )
+    await repo.create(
+        id="new",
+        type="discover_campaign",
+        entity_type="campaign",
+        entity_id="c1",
+    )
+    found = await repo.find_active(
+        type="discover_campaign", entity_type="campaign", entity_id="c1"
+    )
+    assert found is not None
+    assert found["id"] == "new"
+
+
+@pytest.mark.asyncio
+async def test_jobs_repo_reads_on_d1_dialect(d1_worker_runtime):
+    binding = _support.make_d1_binding()
+    repo = JobsRepo(Database(binding))
+    job_id = await repo.create(id="d1-job", type="spike", payload={"keep": True})
+    job = await repo.get(job_id)
+    assert job is not None
+    assert job["payload"] == {"keep": True}
 
 
 @pytest.mark.asyncio

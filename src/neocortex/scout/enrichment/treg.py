@@ -23,6 +23,7 @@ from neocortex.scout.enrichment.types import (
     error_detail,
     normalize_email,
 )
+from neocortex.scout.enrichment.schemas import TREG_EMAIL, TREG_PERSON, TREG_VERIFY, parse_treg
 from neocortex.scout.free_tier import secret, spend
 
 _CALL = "https://treg.to/call"
@@ -77,13 +78,14 @@ class TregProvider:
             },
             {"X-Treg-Route": "flash"},
         )
-        output = body.get("output")
+        output = body.output
         if not isinstance(output, dict):
             return None
-        email = _email_at(output.get("email"), domain)
+        parsed = TREG_EMAIL.validate_python(output)
+        email = _email_at(parsed.email, domain)
         if not email:
             return None
-        confidence = output.get("confidence")  # 0-1
+        confidence = parsed.confidence  # 0-1
         if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
             confidence = confidence * 100
         return with_email(person, self.name, email, percent(confidence))
@@ -97,7 +99,7 @@ class TregProvider:
         body = await self._call(
             "crawl4ai.people.search", {"where": where, "limit": _SEARCH_LIMIT}
         )
-        rows = body.get("data")
+        rows = body.data
         people = [
             self._map_row(row, domain)
             for row in (rows if isinstance(rows, list) else [])
@@ -106,16 +108,17 @@ class TregProvider:
         return [p for p in people if p["full_name"] or p["email"]]
 
     def _map_row(self, row: dict[str, Any], domain: str) -> dict[str, Any]:
-        full_name = text(row.get("name"))
+        parsed = TREG_PERSON.validate_python(row)
+        full_name = text(parsed.name)
         first, _, last = full_name.partition(" ")
-        email = row.get("email")
-        linkedin = text(row.get("linkedin"))
+        email = parsed.email
+        linkedin = text(parsed.linkedin)
         return enrich_person(
             source_provider=self.name,
             full_name=full_name,
             first_name=first,
             last_name=last.strip(),
-            title=text(row.get("title")),
+            title=text(parsed.title),
             email=_email_at(
                 email.get("value") if isinstance(email, dict) else "", domain
             ),
@@ -130,7 +133,7 @@ class TregProvider:
         headers: dict[str, str] | None = None,
         *,
         max_cost: float = _MAX_COST_USD,
-    ) -> dict[str, Any]:
+    ):
         token = secret(self._env, "TREG_API_KEY")
         await spend(self._env, "treg", max_cost)
         res = await fetch(
@@ -146,28 +149,29 @@ class TregProvider:
         )
         # 451: this person opted out of people lookups.
         if res.status == 451:
-            return {}
+            return parse_treg({})
         if not (200 <= res.status < 300):
             raise ProviderRotateError(
                 f"Treg HTTP {res.status}{await error_detail(res, token)}", res.status
             )
-        body = await res.json()
-        return body if isinstance(body, dict) else {}
+        return parse_treg(await res.json())
 
 
-def map_treg_verify(body: dict[str, Any]) -> str:
+def map_treg_verify(body: Any) -> str:
     """Map Treg's verify payload onto the shared email statuses."""
-    output = body.get("output")
+    parsed_body = body if hasattr(body, "output") else parse_treg(body)
+    output = parsed_body.output
     if not isinstance(output, dict):
         return "unknown"
-    status = str(output.get("status") or "").strip().lower().replace("-", "_")
+    parsed = TREG_VERIFY.validate_python(output)
+    status = str(parsed.status or "").strip().lower().replace("-", "_")
     if status in ("valid", "invalid", "catch_all"):
         return status
     if status in ("unknown", "unknown_provider"):
         return "unknown"
-    if output.get("valid") is True:
+    if parsed.valid is True:
         return "valid"
-    if output.get("valid") is False:
+    if parsed.valid is False:
         return "invalid"
     return "unknown"
 

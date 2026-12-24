@@ -36,6 +36,7 @@ from urllib.parse import urljoin, urlsplit
 
 from workers import fetch
 
+from neocortex.obs import error_text
 from neocortex.scout.ssrf import assert_safe_url
 
 MAX_BYTES = 500_000
@@ -173,7 +174,7 @@ async def _fetch_with_redirects(start_url: str, *, allow_text: bool = False) -> 
                 "final_url": current,
                 "content_type": "",
                 "html": "",
-                "error": str(exc) or "Fetch failed",
+                "error": error_text(exc) or "Fetch failed",
             }
 
     return {

@@ -1,6 +1,5 @@
-"""Thin repository classes over `neocortex.db.d1.D1`.
+"""Repository classes over `Database`.
 
-Each repo takes a `D1` instance in `__init__` and exposes small, explicit
-methods — no ORM, no query builder. Kept out of the Worker's cold-start
-critical path aside from the stdlib `datetime`/`uuid` imports.
+Each repo takes a `Database` (or a D1 binding `Database` can wrap) and
+returns plain dict/list values.
 """

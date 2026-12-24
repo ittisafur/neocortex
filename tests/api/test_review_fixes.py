@@ -18,11 +18,14 @@ from urllib.parse import urlencode
 import pytest
 from pydantic import BaseModel, StrictStr, field_validator
 
+from starlette.responses import Response
+
 from neocortex.api.app import app
 from neocortex.api.deps import require_agent, require_machine, require_operator
 from neocortex.api.errors import ApiRoute, ErrorStyle, domain_router
+from neocortex.api.responses import stream_response
 from neocortex.auth.password import hash_password
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.inbound_texts import InboundTextsRepo
 from neocortex.db.repos.users import UsersRepo
 import support
@@ -157,6 +160,55 @@ class _ValidatedBody(BaseModel):
         return value
 
 
+class _Chunk:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    def to_bytes(self) -> bytes:
+        return self._data
+
+
+class _Stream:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._done = False
+
+    def __aiter__(self) -> "_Stream":
+        return self
+
+    async def __anext__(self) -> _Chunk:
+        if self._done:
+            raise StopAsyncIteration
+        self._done = True
+        return _Chunk(self._data)
+
+
+class NativeResponse:
+    """workers.Response shape: `.body` is a stream, never str/bytes."""
+
+    def __init__(
+        self,
+        data: bytes,
+        status: int = 200,
+        headers: list[tuple[str, str]] | None = None,
+    ) -> None:
+        self._data = data
+        self.status = status
+        self.headers = HTTPMessage()
+        for key, value in headers or []:
+            self.headers.add_header(key, value)
+        self.body = _Stream(data)
+        self.used: list[str] = []
+
+    async def text(self) -> str:
+        self.used.append("text")
+        return self._data.decode("utf-8", "replace")
+
+    async def bytes(self) -> bytes:
+        self.used.append("bytes")
+        return self._data
+
+
 def _ensure_review_routes() -> None:
     if getattr(app.state, "review_routes_mounted", False):
         return
@@ -227,6 +279,45 @@ def _ensure_review_routes() -> None:
     async def probe_agent() -> dict:
         return {"ok": True}
 
+    recording = NativeResponse(
+        b"OggS\x00\x02\xff\xfe\x80\x81audio",
+        headers=[
+            ("content-type", "audio/ogg"),
+            ("Set-Cookie", "a=1"),
+            ("Set-Cookie", "b=2"),
+        ],
+    )
+    native_json = NativeResponse(
+        b'{"ok": true}',
+        headers=[("content-type", "application/json")],
+    )
+    app.state.review_recording = recording
+    app.state.review_native_json = native_json
+
+    cleanup = domain_router()
+
+    @cleanup.get("/api/_legacy/recordings-probe")
+    async def recordings_probe() -> Response:
+        rec = app.state.review_recording
+        return stream_response(
+            rec.body,
+            headers=[
+                ("content-type", "audio/ogg"),
+                ("Set-Cookie", "a=1"),
+                ("Set-Cookie", "b=2"),
+            ],
+        )
+
+    @cleanup.get("/api/native-json")
+    async def native_json_probe() -> Response:
+        native = app.state.review_native_json
+        data = await native.bytes()
+        return Response(content=data, media_type="application/json")
+
+    @cleanup.get("/api/boom")
+    async def boom_probe() -> None:
+        raise RuntimeError("kaboom")
+
     app.include_router(probe)
     app.include_router(empty_ok)
     app.include_router(non_object)
@@ -234,60 +325,12 @@ def _ensure_review_routes() -> None:
     app.include_router(mapped)
     app.include_router(machine)
     app.include_router(agent)
+    app.include_router(cleanup)
     _remount_catch_all()
     app.state.review_routes_mounted = True
 
 
 _ensure_review_routes()
-
-
-class _Chunk:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-
-    def to_bytes(self) -> bytes:
-        return self._data
-
-
-class _Stream:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-        self._done = False
-
-    def __aiter__(self) -> "_Stream":
-        return self
-
-    async def __anext__(self) -> _Chunk:
-        if self._done:
-            raise StopAsyncIteration
-        self._done = True
-        return _Chunk(self._data)
-
-
-class NativeResponse:
-    """workers.Response shape: `.body` is a stream, never str/bytes."""
-
-    def __init__(
-        self,
-        data: bytes,
-        status: int = 200,
-        headers: list[tuple[str, str]] | None = None,
-    ) -> None:
-        self._data = data
-        self.status = status
-        self.headers = HTTPMessage()
-        for key, value in headers or []:
-            self.headers.add_header(key, value)
-        self.body = _Stream(data)
-        self.used: list[str] = []
-
-    async def text(self) -> str:
-        self.used.append("text")
-        return self._data.decode("utf-8", "replace")
-
-    async def bytes(self) -> bytes:
-        self.used.append("bytes")
-        return self._data
 
 
 @pytest.mark.asyncio
@@ -324,7 +367,7 @@ async def test_signed_urlencoded_zadarma_sms_is_stored():
     body = json.loads(response.body)
     assert body["ok"] is True
     assert body["inserted"] is True
-    rows = await InboundTextsRepo(D1(env.DB)).list()
+    rows = await InboundTextsRepo(Database(env.DB)).list()
     assert len(rows) == 1
     assert rows[0]["body"] == "hello form"
 
@@ -406,32 +449,17 @@ async def test_form_get_returns_first_duplicate():
         "/webhooks/zadarma",
         "POST",
     )
-    # Signature is over the first `result`. Last-wins would 401.
-    assert response.status == 200
+    # Duplicate field names are rejected even when the signature matches the first `result`.
+    assert response.status == 401
+    assert json.loads(response.body) == {"detail": "unauthorized"}
 
 
 @pytest.mark.asyncio
-async def test_recording_stream_bytes_are_not_decoded(monkeypatch):
+async def test_recording_stream_bytes_are_not_decoded():
     payload = b"OggS\x00\x02\xff\xfe\x80\x81audio"
-    native = NativeResponse(
-        payload,
-        headers=[
-            ("content-type", "audio/ogg"),
-            ("Set-Cookie", "a=1"),
-            ("Set-Cookie", "b=2"),
-        ],
-    )
-
-    async def handle(request, env, path, method):
-        if path == "/api/recordings/file":
-            return native
-        return None
-
-    monkeypatch.setattr(
-        "neocortex.api.legacy._legacy_handlers", lambda: (handle,)
-    )
+    native = app.state.review_recording
     env = FakeEnv()
-    response = await call(FakeRequest(), env, "/api/recordings/file", "GET")
+    response = await call(FakeRequest(), env, "/api/_legacy/recordings-probe", "GET")
     assert response.status == 200
     assert response.raw_body == payload
     assert "text" not in native.used
@@ -440,20 +468,8 @@ async def test_recording_stream_bytes_are_not_decoded(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_native_json_response_uses_bytes_not_text(monkeypatch):
-    native = NativeResponse(
-        b'{"ok": true}',
-        headers=[("content-type", "application/json")],
-    )
-
-    async def handle(request, env, path, method):
-        if path == "/api/native-json":
-            return native
-        return None
-
-    monkeypatch.setattr(
-        "neocortex.api.legacy._legacy_handlers", lambda: (handle,)
-    )
+async def test_native_json_response_uses_bytes_not_text():
+    native = app.state.review_native_json
     response = await call(FakeRequest(), FakeEnv(), "/api/native-json", "GET")
     assert response.raw_body == b'{"ok": true}'
     assert native.used == ["bytes"]
@@ -562,7 +578,7 @@ async def test_non_object_invalid_style():
 @pytest.mark.asyncio
 async def test_login_accepts_bom_and_invalid_utf8():
     env = FakeEnv()
-    await UsersRepo(D1(env.DB)).create(
+    await UsersRepo(Database(env.DB)).create(
         id="u1",
         email="a@x.com",
         password_hash=await hash_password("secret"),
@@ -811,28 +827,22 @@ async def test_adapter_json_raise_is_not_silently_empty(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_legacy_uncaught_error_logs_dispatch(monkeypatch, capsys):
-    async def boom(request, env, path, method):
-        if path == "/api/boom":
-            raise RuntimeError("kaboom")
-        return None
-
-    monkeypatch.setattr("neocortex.api.legacy._legacy_handlers", lambda: (boom,))
+async def test_legacy_uncaught_error_logs_dispatch(capsys):
     with pytest.raises(RuntimeError, match="kaboom"):
         await call(FakeRequest(), FakeEnv(), "/api/boom", "GET")
     err = capsys.readouterr().err
     events = [json.loads(line) for line in err.splitlines() if line.startswith("{")]
     failed = [e for e in events if e.get("event") == "request_failed"]
     assert failed
-    assert failed[-1]["handler"] == "dispatch"
+    assert failed[-1]["handler"] == "test_review_fixes"
 
 
 @pytest.mark.asyncio
 async def test_llm_budget_json_keeps_nan(monkeypatch):
-    async def usage_today(db, provider):
-        return {"spent": float("nan")}
+    async def usage_today_for(db, providers):
+        return {provider: {"spent": float("nan")} for provider in providers}
 
-    monkeypatch.setattr("neocortex.llm.routes.budget.usage_today", usage_today)
+    monkeypatch.setattr("neocortex.llm.routes.budget.usage_today_for", usage_today_for)
     env = FakeEnv()
     response = await call(
         FakeRequest(headers=_auth_headers(env)), env, "/api/llm/budget", "GET"

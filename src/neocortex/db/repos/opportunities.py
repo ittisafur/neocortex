@@ -10,21 +10,34 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import delete, insert, select
+
+from neocortex.db.models import Opportunity
+from neocortex.db.repos.pain_points import chunk_rows
+from neocortex.db.session import Database, row_to_dict
+
+# 10 bound columns per row; stay under D1's 100-parameter cap.
+_INSERT_CHUNK = 9
 
 
 class OpportunitiesRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def list_for_business(self, business_id: str) -> list[dict[str, Any]]:
-        return await self._db.all(
-            "SELECT * FROM opportunities WHERE business_id = ? ORDER BY created_at DESC",
-            business_id,
-        )
+        with self._db.session() as session:
+            rows = session.scalars(
+                select(Opportunity)
+                .where(Opportunity.business_id == business_id)
+                .order_by(Opportunity.created_at.desc())
+            ).all()
+            return [row_to_dict(row) for row in rows]
 
     async def delete_for_business(self, business_id: str) -> None:
-        await self._db.run("DELETE FROM opportunities WHERE business_id = ?", business_id)
+        with self._db.session() as session:
+            session.execute(
+                delete(Opportunity).where(Opportunity.business_id == business_id)
+            )
 
     async def insert_many(
         self, business_id: str, items: list[dict[str, Any]]
@@ -36,25 +49,6 @@ class OpportunitiesRepo:
             service_category = str(
                 item.get("service_category") or item.get("serviceCategory") or ""
             ).upper()
-            await self._db.run(
-                """
-                INSERT INTO opportunities (
-                    id, business_id, service_category, title, description,
-                    estimated_value_low, estimated_value_high, confidence,
-                    evidence, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                row_id,
-                business_id,
-                service_category,
-                str(item.get("title") or ""),
-                str(item.get("description") or ""),
-                float(item.get("estimated_value_low") or 0),
-                float(item.get("estimated_value_high") or 0),
-                float(item.get("confidence") or 0),
-                str(item.get("evidence") or ""),
-                now,
-            )
             created.append(
                 {
                     "id": row_id,
@@ -69,4 +63,7 @@ class OpportunitiesRepo:
                     "created_at": now,
                 }
             )
+        for chunk in chunk_rows(created, _INSERT_CHUNK):
+            with self._db.session() as session:
+                session.execute(insert(Opportunity).values(chunk))
         return created

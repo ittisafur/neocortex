@@ -9,7 +9,7 @@ import pytest
 
 import neocortex.scout.discovery as discovery
 import neocortex.scout.research as research
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.contacts import ContactsRepo
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.lead_scores import LeadScoresRepo
@@ -178,14 +178,14 @@ def test_dedupe_keeps_different_people_apart():
 
 
 async def _lead(env, score):
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(name="Acme", domain="acme.test", website_url="https://acme.test")
     await _score(env, biz["id"], score)
     return biz["id"]
 
 
 async def _score(env, business_id, score):
-    await LeadScoresRepo(D1(env.DB)).upsert(
+    await LeadScoresRepo(Database(env.DB)).upsert(
         business_id, overall_score=score, fit_score=0, need_score=0, timing_score=0,
         contactability_score=0, service_fit_score=0, confidence_score=0,
         explanation=[], model_version="",
@@ -219,7 +219,7 @@ async def test_rejected_leads_spend_nothing_until_they_qualify(monkeypatch):
 async def test_email_found_later_joins_the_profile_only_contact():
     env = _env()
     business_id = await _lead(env, 90)
-    repo = ContactsRepo(D1(env.DB))
+    repo = ContactsRepo(Database(env.DB))
     profile = "https://www.linkedin.com/in/janedoe"
     saved = await repo.insert(business_id, full_name="Jane Doe", linkedin_url=profile)
     match = await repo.find_match(business_id, email="jane@acme.test", linkedin_url=profile)
@@ -274,7 +274,7 @@ async def test_facebook_page_is_not_used_to_look_up_emails(monkeypatch):
         return router
 
     monkeypatch.setattr("neocortex.scout.enrichment.router.create_enrichment_router", _router)
-    biz = await BusinessesRepo(D1(env.DB)).create(
+    biz = await BusinessesRepo(Database(env.DB)).create(
         name="Acme", domain="facebook.com", website_url="https://www.facebook.com/acme"
     )
     await run_business_enrichment(env, biz["id"])
@@ -317,7 +317,7 @@ async def test_unreadable_site_is_paid_for_once(monkeypatch):
     monkeypatch.setattr(research, "fetch_website", _dead)
     monkeypatch.setattr(research, "_analyze_and_enrich", _skip)
     monkeypatch.setattr("neocortex.scout.firecrawl.fetch_with_firecrawl", _scrape)
-    biz = await BusinessesRepo(D1(env.DB)).create(name="Acme", website_url="https://acme.test")
+    biz = await BusinessesRepo(Database(env.DB)).create(name="Acme", website_url="https://acme.test")
     for _ in range(3):
         assert not (await research.run_business_research(env, biz["id"]))["ok"]
     assert len(calls) == 1

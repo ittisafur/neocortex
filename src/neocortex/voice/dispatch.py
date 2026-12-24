@@ -37,13 +37,17 @@ from typing import Any
 
 from workers import fetch
 
-from neocortex.db.d1 import D1
 from neocortex.db.repos.call_logs import CallLogsRepo
+from neocortex.db.session import Database
 from neocortex.db.repos.call_tasks import CallTasksRepo
 from neocortex.db.repos.error_logs import ErrorLogsRepo
 from neocortex.db.repos.profiles import ProfilesRepo
+from neocortex.obs import error_text
+from pydantic import ValidationError
+
 from neocortex.voice.livekit_jwt import room_admin_token
 from neocortex.voice.phone import to_e164
+from neocortex.voice.schemas import LiveKitParticipant, LiveKitRoom
 
 # ---------------------------------------------------------------------------
 # Env / URL helpers
@@ -208,10 +212,10 @@ async def create_room(
             return await _twirp(env, "livekit.RoomService/CreateRoom", body)
         except Exception as err:
             try:
-                db = D1(env.DB)
+                db = Database(env.DB)
                 await ErrorLogsRepo(db).create(
                     source="worker",
-                    message=f"createRoom with egress failed: {err}",
+                    message=f"createRoom with egress failed: {error_text(err)}",
                     detail=f"room={room_name}",
                     level="warning",
                 )
@@ -243,7 +247,28 @@ async def list_rooms(env: Any, names: list[str] | None = None) -> list[dict[str,
         body["names"] = names
     data = await _twirp(env, "livekit.RoomService/ListRooms", body)
     rooms = data.get("rooms") or []
-    return list(rooms) if isinstance(rooms, list) else []
+    raw_rooms = list(rooms) if isinstance(rooms, list) else []
+    out: list[dict[str, Any]] = []
+    for room in raw_rooms:
+        if not isinstance(room, dict):
+            out.append(room)
+            continue
+        try:
+            parsed = LiveKitRoom.model_validate(room)
+        except ValidationError:
+            parsed = LiveKitRoom(
+                name=str(room.get("name") or ""),
+                metadata=room.get("metadata"),
+                numParticipants=room.get("numParticipants"),
+                num_participants=room.get("num_participants"),
+            )
+        merged = dict(room)
+        merged["name"] = parsed.name
+        merged["metadata"] = parsed.metadata
+        merged["numParticipants"] = parsed.numParticipants
+        merged["num_participants"] = parsed.num_participants
+        out.append(merged)
+    return out
 
 
 async def delete_room(env: Any, room_name: str) -> None:
@@ -272,7 +297,26 @@ async def list_participants(env: Any, room_name: str) -> list[dict[str, Any]]:
         room=room_name,
     )
     parts = data.get("participants") or []
-    return list(parts) if isinstance(parts, list) else []
+    raw_parts = list(parts) if isinstance(parts, list) else []
+    out: list[dict[str, Any]] = []
+    for part in raw_parts:
+        if not isinstance(part, dict):
+            out.append(part)
+            continue
+        try:
+            parsed = LiveKitParticipant.model_validate(part)
+        except ValidationError:
+            parsed = LiveKitParticipant(
+                identity=str(part.get("identity") or ""),
+                name=str(part.get("name") or ""),
+                tracks=part.get("tracks") if isinstance(part.get("tracks"), list) else [],
+            )
+        merged = dict(part)
+        merged["identity"] = parsed.identity
+        merged["name"] = parsed.name
+        merged["tracks"] = parsed.tracks
+        out.append(merged)
+    return out
 
 
 async def remove_participant(env: Any, room_name: str, identity: str) -> None:
@@ -309,7 +353,7 @@ async def resolve_dispatch_profile(
     profile_id = str(body.get("company_profile_id") or "").strip()
     if not profile_id:
         raise ValueError("company_profile_id is required")
-    profile = await ProfilesRepo(D1(env.DB)).get(profile_id)
+    profile = await ProfilesRepo(Database(env.DB)).get(profile_id)
     if not profile:
         raise ValueError("unknown company profile")
     requested = body.get("requested_service") or body.get("service_type")
@@ -328,11 +372,15 @@ async def _enforce_call_gate(env: Any, body: dict[str, Any], phone: str) -> None
     business_id = str(body.get("business_id") or "")
     consent_ref = str(body.get("consent_ref") or "")
     task_id = str(body.get("call_task_id") or "")
-    if task_id and (not business_id or not consent_ref):
-        task = await CallTasksRepo(D1(env.DB)).get(task_id)
+    # Dial passes the claimed row's own values, including empty ones. Re-read
+    # the task only when the caller omitted those keys.
+    if task_id and ("business_id" not in body or "consent_ref" not in body):
+        task = await CallTasksRepo(Database(env.DB)).get(task_id)
         if task:
-            business_id = business_id or str(task.get("business_id") or "")
-            consent_ref = consent_ref or str(task.get("consent_ref") or "")
+            if "business_id" not in body:
+                business_id = str(task.get("business_id") or "")
+            if "consent_ref" not in body:
+                consent_ref = str(task.get("consent_ref") or "")
     await assert_can_ai_call(
         env, phone=phone, business_id=business_id, consent_ref=consent_ref
     )
@@ -374,7 +422,7 @@ async def dispatch_outbound_call(env: Any, body: dict[str, Any]) -> dict[str, An
     )
     await create_room(env, room_name)
     await create_agent_dispatch(env, room_name, metadata)
-    db = D1(env.DB)
+    db = Database(env.DB)
     try:
         await CallLogsRepo(db).create(
             phone_number=phone,
@@ -410,7 +458,7 @@ async def livekit_agent_ready(env: Any) -> dict[str, Any]:
     try:
         await list_rooms(env)
     except Exception as err:
-        return {"registered": False, "status": f"livekit unreachable: {err}"}
+        return {"registered": False, "status": f"livekit unreachable: {error_text(err)}"}
     if not getattr(env, "LIVEKIT_AGENT_ID", None):
         return {"registered": False, "status": "LIVEKIT_AGENT_ID not set"}
     # Cloud GetAgent is best-effort; id + reachable LiveKit is enough.

@@ -98,6 +98,7 @@ class FakeD1:
 
     def __init__(self, conn: sqlite3.Connection | None = None) -> None:
         self._conn = conn or new_sqlite_conn()
+        self.sqlalchemy_engine = _support.engine_from_connection(self._conn)
 
     def _assert_no_none(self, sql: str, params: tuple[Any, ...]) -> None:
         for i, value in enumerate(params):
@@ -181,7 +182,7 @@ class _FakeD1Stmt:
 class FakeRawD1Binding:
     """Raw-binding-level stand-in for `env.DB` (NOT the `D1` wrapper).
 
-    Use as `env.DB` in route tests so `D1(env.DB)` exercises the real
+    Use as `env.DB` in route tests so `Database(env.DB)` exercises the real
     wrapper's None-guard / prepare-bind surface.
     """
 

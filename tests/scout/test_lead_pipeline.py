@@ -22,7 +22,7 @@ import neocortex.scout.enrichment.pdl as pdl
 import neocortex.scout.gbp_claim as gbp_claim
 import neocortex.scout.providers.google_places as google_places
 import neocortex.scout.website_fetcher as website_fetcher
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.db.repos.jobs import JobsRepo
 from neocortex.scout.enrichment.provider_throttle import MemoryKv
@@ -99,7 +99,7 @@ def world(monkeypatch):
     w = SimpleNamespace(
         conn=conn,
         env=env,
-        db=D1(env.DB),
+        db=Database(env.DB),
         calls=[],
         prompts=[],
         places_status=200,

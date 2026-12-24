@@ -1,17 +1,22 @@
-"""Tests for `POST /api/auth/seed` via `neocortex.auth.routes.handle`."""
+"""Tests for `POST /api/auth/seed` via FastAPI `call(...)`."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from neocortex.auth.routes import handle
-from neocortex.db.d1 import D1
+_API_TESTS = Path(__file__).resolve().parents[1] / "api"
+if str(_API_TESTS) not in sys.path:
+    sys.path.insert(0, str(_API_TESTS))
+
+from support import call as handle
+from neocortex.db.session import Database
 from neocortex.db.repos.users import UsersRepo
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -95,8 +100,15 @@ class FakeEnv:
 @pytest.mark.asyncio
 async def test_seed_returns_none_for_unowned_path():
     env = FakeEnv()
-    assert await handle(FakeRequest(), env, "/api/other", "POST") is None
-    assert await handle(FakeRequest(), env, "/api/auth/seed", "GET") is None
+    other = await handle(FakeRequest(), env, "/api/other", "POST")
+    assert other.status == 404
+    assert json.loads(other.body) == {"error": "not found", "path": "/api/other"}
+    wrong_method = await handle(FakeRequest(), env, "/api/auth/seed", "GET")
+    assert wrong_method.status == 404
+    assert json.loads(wrong_method.body) == {
+        "error": "not found",
+        "path": "/api/auth/seed",
+    }
 
 
 @pytest.mark.asyncio
@@ -141,13 +153,13 @@ async def test_seed_creates_admin_when_users_empty():
     assert resp.status == 200
     body = json.loads(resp.body)
     assert body == {"ok": True, "seeded": True}
-    assert await UsersRepo(D1(env.DB)).count() == 1
+    assert await UsersRepo(Database(env.DB)).count() == 1
 
 
 @pytest.mark.asyncio
 async def test_seed_creates_admin_when_other_users_exist():
     env = FakeEnv()
-    await UsersRepo(D1(env.DB)).create(
+    await UsersRepo(Database(env.DB)).create(
         email="existing@example.com",
         name="Existing",
         password_hash="x:y",
@@ -161,7 +173,7 @@ async def test_seed_creates_admin_when_other_users_exist():
     )
     assert resp.status == 200
     assert json.loads(resp.body) == {"ok": True, "seeded": True}
-    assert await UsersRepo(D1(env.DB)).count() == 2
+    assert await UsersRepo(Database(env.DB)).count() == 2
 
 
 @pytest.mark.asyncio
@@ -170,7 +182,7 @@ async def test_seed_syncs_password_when_admin_exists():
 
     env = FakeEnv()
     env.SEED_ADMIN_EMAIL = "admin@neocortex.local"
-    await UsersRepo(D1(env.DB)).create(
+    await UsersRepo(Database(env.DB)).create(
         email="admin@neocortex.local",
         name="Admin",
         password_hash=await hash_password("old-password"),
@@ -185,7 +197,7 @@ async def test_seed_syncs_password_when_admin_exists():
     assert resp.status == 200
     body = json.loads(resp.body)
     assert body == {"ok": True, "seeded": False, "password_synced": True}
-    user = await UsersRepo(D1(env.DB)).get_by_email("admin@neocortex.local")
+    user = await UsersRepo(Database(env.DB)).get_by_email("admin@neocortex.local")
     assert user is not None
     assert await verify_password(env.SEED_ADMIN_PASSWORD, user["password_hash"])
 
@@ -203,7 +215,7 @@ async def test_seed_normalizes_email_and_maps_reserved_address_to_superadmin():
         "POST",
     )
     assert resp.status == 200
-    user = await UsersRepo(D1(env.DB)).get_by_email(SUPERADMIN_EMAIL)
+    user = await UsersRepo(Database(env.DB)).get_by_email(SUPERADMIN_EMAIL)
     assert user is not None
     assert user["email"] == SUPERADMIN_EMAIL
     assert user["role"] == "superadmin"
@@ -215,7 +227,7 @@ async def test_seed_promotes_existing_reserved_admin_to_superadmin():
 
     env = FakeEnv()
     env.SEED_ADMIN_EMAIL = SUPERADMIN_EMAIL
-    await UsersRepo(D1(env.DB)).create(
+    await UsersRepo(Database(env.DB)).create(
         email=SUPERADMIN_EMAIL, name="Owner", password_hash="x:y", role="admin"
     )
     resp = await handle(
@@ -225,7 +237,7 @@ async def test_seed_promotes_existing_reserved_admin_to_superadmin():
         "POST",
     )
     assert resp.status == 200
-    user = await UsersRepo(D1(env.DB)).get_by_email(SUPERADMIN_EMAIL)
+    user = await UsersRepo(Database(env.DB)).get_by_email(SUPERADMIN_EMAIL)
     assert user is not None and user["role"] == "superadmin"
 
 
@@ -233,7 +245,7 @@ async def test_seed_promotes_existing_reserved_admin_to_superadmin():
 async def test_seed_matches_existing_admin_case_insensitively():
     env = FakeEnv()
     env.SEED_ADMIN_EMAIL = "Admin@Neocortex.Local"
-    await UsersRepo(D1(env.DB)).create(
+    await UsersRepo(Database(env.DB)).create(
         email="admin@neocortex.local", name="Admin", password_hash="x:y", role="admin"
     )
     resp = await handle(
@@ -244,7 +256,7 @@ async def test_seed_matches_existing_admin_case_insensitively():
     )
     assert resp.status == 200
     assert json.loads(resp.body)["seeded"] is False
-    assert await UsersRepo(D1(env.DB)).count() == 1
+    assert await UsersRepo(Database(env.DB)).count() == 1
 
 
 def _insert_raw_user(env, user_id: str, email: str, role: str, password_hash: str) -> None:
@@ -274,18 +286,18 @@ async def test_seed_refuses_to_promote_reserved_email_lookalike(capsys):
     )
     assert resp.status == 409
     assert json.loads(resp.body)["ok"] is False
-    row = await UsersRepo(D1(env.DB)).get_by_id("evil")
+    row = await UsersRepo(Database(env.DB)).get_by_id("evil")
     assert row["role"] == "admin"
     assert row["password_hash"] == old_hash
     assert row["email"] == SUPERADMIN_EMAIL.upper()
-    assert await UsersRepo(D1(env.DB)).count() == 1
+    assert await UsersRepo(Database(env.DB)).count() == 1
     assert "auth_seed_reserved_email_conflict" in capsys.readouterr().out
 
 
 async def _sessions_for(env, user_id: str) -> int:
-    row = await D1(env.DB).first(
-        "SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?", user_id
-    )
+    row = env.DB._conn.execute(
+        "SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?", (user_id,)
+    ).fetchone()
     return int(row["n"])
 
 
@@ -298,7 +310,7 @@ async def test_seed_password_rotation_revokes_sessions():
     env = FakeEnv()
     env.SEED_ADMIN_EMAIL = "admin@neocortex.local"
     _insert_raw_user(env, "adm", "admin@neocortex.local", "admin", await hash_password("old"))
-    await SessionsRepo(D1(env.DB)).create(user_id="adm", token="t1", expires_at=new_expiry())
+    await SessionsRepo(Database(env.DB)).create(user_id="adm", token="t1", expires_at=new_expiry())
 
     resp = await handle(
         FakeRequest(headers={"authorization": f"Bearer {env.SEED_ADMIN_PASSWORD}"}),
@@ -321,7 +333,7 @@ async def test_seed_with_unchanged_password_keeps_sessions():
     _insert_raw_user(
         env, "adm", "admin@neocortex.local", "admin", await hash_password(env.SEED_ADMIN_PASSWORD)
     )
-    await SessionsRepo(D1(env.DB)).create(user_id="adm", token="t1", expires_at=new_expiry())
+    await SessionsRepo(Database(env.DB)).create(user_id="adm", token="t1", expires_at=new_expiry())
 
     resp = await handle(
         FakeRequest(headers={"authorization": f"Bearer {env.SEED_ADMIN_PASSWORD}"}),
@@ -346,7 +358,7 @@ async def test_seed_promotion_revokes_existing_sessions():
     _insert_raw_user(
         env, "own", SUPERADMIN_EMAIL, "admin", await hash_password(env.SEED_ADMIN_PASSWORD)
     )
-    await SessionsRepo(D1(env.DB)).create(user_id="own", token="t1", expires_at=new_expiry())
+    await SessionsRepo(Database(env.DB)).create(user_id="own", token="t1", expires_at=new_expiry())
 
     resp = await handle(
         FakeRequest(headers={"authorization": f"Bearer {env.SEED_ADMIN_PASSWORD}"}),
@@ -355,6 +367,6 @@ async def test_seed_promotion_revokes_existing_sessions():
         "POST",
     )
     assert resp.status == 200
-    row = await UsersRepo(D1(env.DB)).get_by_id("own")
+    row = await UsersRepo(Database(env.DB)).get_by_id("own")
     assert row["role"] == "superadmin"
     assert await _sessions_for(env, "own") == 0

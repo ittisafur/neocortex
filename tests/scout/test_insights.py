@@ -250,6 +250,79 @@ async def test_costs_shape():
 
 
 @pytest.mark.asyncio
+async def test_segments_and_angles_keep_blank_and_unknown_apart():
+    """Old SQL grouped by the raw column, so '' and 'unknown' stayed two rows
+    that both display as 'unknown'."""
+    conn = _seed_conn()
+    now = "2026-10-18T00:00:00+00:00"
+    conn.execute(
+        """
+        INSERT INTO businesses (
+          id, name, industry, state, city, gbp_claim_status,
+          lifecycle_status, created_at, updated_at
+        ) VALUES ('biz_blank', 'Blank Co', '', '', '', '', 'discovered', ?, ?)
+        """,
+        (now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO businesses (
+          id, name, industry, state, city, gbp_claim_status,
+          lifecycle_status, created_at, updated_at
+        ) VALUES ('biz_unknown', 'Unknown Co', 'unknown', 'unknown', 'unknown',
+                  'unknown', 'discovered', ?, ?)
+        """,
+        (now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO lead_dossiers (
+          id, business_id, campaign_id, status, angle, created_at, updated_at
+        ) VALUES ('dos_blank', 'biz_blank', 'camp_1', 'draft', '', ?, ?)
+        """,
+        (now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO lead_dossiers (
+          id, business_id, campaign_id, status, angle, created_at, updated_at
+        ) VALUES ('dos_unknown', 'biz_unknown', 'camp_1', 'draft', 'unknown', ?, ?)
+        """,
+        (now, now),
+    )
+    conn.commit()
+
+    env = _FakeEnv(conn)
+    segments = _body(
+        await handle(
+            _FakeRequest(headers=_auth_headers(env)), env, "/api/insights/segments", "GET"
+        )
+    )
+    unknown_industry = [row for row in segments["byIndustry"] if row["industry"] == "unknown"]
+    unknown_gbp = [row for row in segments["byGbp"] if row["gbp_claim_status"] == "unknown"]
+    unknown_geo = [
+        row
+        for row in segments["byGeo"]
+        if row["state"] == "unknown" and row["city"] == "unknown"
+    ]
+    assert len(unknown_industry) == 2
+    assert sorted(row["leads"] for row in unknown_industry) == [1, 1]
+    assert len(unknown_gbp) == 2
+    assert sorted(row["leads"] for row in unknown_gbp) == [1, 2]
+    assert len(unknown_geo) == 2
+    assert sorted(row["leads"] for row in unknown_geo) == [1, 1]
+
+    angles = _body(
+        await handle(
+            _FakeRequest(headers=_auth_headers(env)), env, "/api/insights/angles", "GET"
+        )
+    )
+    unknown_angles = [row for row in angles["angles"] if row["angle"] == "unknown"]
+    assert len(unknown_angles) == 2
+    assert sorted(row["dossiers"] for row in unknown_angles) == [1, 1]
+
+
+@pytest.mark.asyncio
 async def test_digest_shape():
     env = _FakeEnv(_seed_conn())
     response = await handle(_FakeRequest(headers=_auth_headers(env)), env, "/api/insights/digest", "GET")

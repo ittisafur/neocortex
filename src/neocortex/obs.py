@@ -22,11 +22,20 @@ def log_event(event: str, **fields: Any) -> None:
     print(json.dumps(payload, default=str))
 
 
+def error_text(err: BaseException) -> str:
+    """Safe exception text: SQLAlchemy DBAPI errors use `exc.orig`, never SQL."""
+    module = type(err).__module__ or ""
+    orig = getattr(err, "orig", None)
+    if orig is not None and module.startswith("sqlalchemy"):
+        return str(orig)
+    return str(err)
+
+
 def log_error(event: str, err: BaseException, **fields: Any) -> None:
     """Emit an error-severity structured log (console.error → error level)."""
     payload: dict[str, Any] = {
         "event": event,
-        "error": str(err),
+        "error": error_text(err),
         "error_type": type(err).__name__,
     }
     for key, value in fields.items():

@@ -2,80 +2,24 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 import types
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from neocortex.llm.complete import chat_complete, extract_message_text
 
-
-class _FakeUsageDB:
-    def __init__(self) -> None:
-        self.rows: list[dict] = []
-
-    async def run(self, sql: str, *params: Any) -> dict:
-        normalized = " ".join(sql.split()).upper()
-        if normalized.startswith("INSERT INTO PROVIDER_USAGE"):
-            row_id, provider, operation, credits, cost_usd, meta_json, created_at = params
-            self.rows.append(
-                {
-                    "id": row_id,
-                    "provider": provider,
-                    "operation": operation,
-                    "credits_used": credits,
-                    "estimated_cost_usd": cost_usd,
-                    "meta_json": meta_json,
-                    "created_at": created_at,
-                }
-            )
-            return {"changes": 1, "last_row_id": None}
-        raise NotImplementedError(sql)
-
-    async def all(self, sql: str, *params: Any) -> list[dict]:
-        normalized = " ".join(sql.split()).upper()
-        if normalized.startswith("SELECT CREDITS_USED, ESTIMATED_COST_USD"):
-            return []
-        raise NotImplementedError(sql)
-
-    async def first(self, sql: str, *params: Any) -> dict | None:
-        raise NotImplementedError(sql)
-
-
-class _RawDB:
-    """Raw binding that D1 wraps — budget goes through D1(env.DB)."""
-
-    def __init__(self, inner: _FakeUsageDB) -> None:
-        self._inner = inner
-
-    def prepare(self, sql: str):
-        return _RawStmt(self._inner, sql)
-
-
-class _RawStmt:
-    def __init__(self, inner: _FakeUsageDB, sql: str) -> None:
-        self._inner = inner
-        self._sql = sql
-        self._params: tuple[Any, ...] = ()
-
-    def bind(self, *params: Any) -> _RawStmt:
-        self._params = params
-        return self
-
-    async def run(self):
-        normalized = " ".join(self._sql.split()).upper()
-        if normalized.startswith("SELECT CREDITS_USED"):
-            rows = await self._inner.all(self._sql, *self._params)
-            return types.SimpleNamespace(success=True, results=rows, meta={})
-        if normalized.startswith("INSERT INTO PROVIDER_USAGE"):
-            await self._inner.run(self._sql, *self._params)
-            return types.SimpleNamespace(success=True, results=[], meta={"changes": 1})
-        raise NotImplementedError(self._sql)
-
-    async def first(self):
-        return None
+_SUPPORT_PATH = Path(__file__).resolve().parents[1] / "db" / "db_support.py"
+_support_spec = importlib.util.spec_from_file_location(
+    "neocortex_test_db_support_llm_complete", _SUPPORT_PATH
+)
+_support = importlib.util.module_from_spec(_support_spec)
+assert _support_spec.loader is not None
+_support_spec.loader.exec_module(_support)
 
 
 class _FakeAI:
@@ -99,15 +43,21 @@ class _FakeFetchResponse:
 
 @pytest.fixture
 def usage_env(monkeypatch):
-    db = _FakeUsageDB()
+    engine = _support.make_engine()
+    binding = _support.make_binding(engine)
     env = types.SimpleNamespace(
-        DB=_RawDB(db),
+        DB=binding,
         AI=_FakeAI(),
         OPENROUTER_API_KEY="",
         OPENROUTER_MODEL="",
     )
-    env._usage = db
+    env._conn = binding._conn
     return env
+
+
+def _usage_rows(env) -> list[dict]:
+    cur = env._conn.execute("SELECT * FROM provider_usage")
+    return [dict(row) for row in cur.fetchall()]
 
 
 def test_extract_message_text_openai_shape():
@@ -129,7 +79,7 @@ async def test_chat_complete_falls_back_to_workers_ai_without_key(usage_env):
     assert text == "from workers-ai"
     assert plan.provider == "workers-ai"
     assert usage_env.AI.calls == 1
-    assert usage_env._usage.rows[0]["provider"] == "workers-ai"
+    assert _usage_rows(usage_env)[0]["provider"] == "workers-ai"
 
 
 @pytest.mark.asyncio
@@ -158,7 +108,7 @@ async def test_chat_complete_prefers_openrouter_when_keyed(usage_env, monkeypatc
     assert text == "from openrouter"
     assert plan.provider == "openrouter"
     assert usage_env.AI.calls == 0
-    assert usage_env._usage.rows[0]["provider"] == "openrouter"
+    assert _usage_rows(usage_env)[0]["provider"] == "openrouter"
 
 
 @pytest.mark.asyncio
@@ -183,3 +133,34 @@ async def test_chat_complete_openrouter_model_override(usage_env, monkeypatch):
         messages=[{"role": "user", "content": "x"}],
     )
     assert seen["model"] == "openai/gpt-4o-mini"
+
+
+@pytest.mark.asyncio
+async def test_chat_complete_builds_settings_once(usage_env, monkeypatch):
+    from neocortex.settings import Settings
+
+    usage_env.OPENROUTER_API_KEY = "sk-or-test"
+    calls = {"n": 0}
+    real = Settings.from_env
+
+    def counting(env):
+        calls["n"] += 1
+        return real(env)
+
+    monkeypatch.setattr("neocortex.llm.complete.Settings.from_env", counting)
+
+    async def fake_fetch(url, method="GET", headers=None, body=None):
+        return _FakeFetchResponse(
+            200, {"choices": [{"message": {"content": "ok"}}]}
+        )
+
+    fake_workers = types.ModuleType("workers")
+    fake_workers.fetch = fake_fetch
+    monkeypatch.setitem(sys.modules, "workers", fake_workers)
+
+    await chat_complete(
+        usage_env,
+        task="analysis",
+        messages=[{"role": "user", "content": "x"}],
+    )
+    assert calls["n"] == 1

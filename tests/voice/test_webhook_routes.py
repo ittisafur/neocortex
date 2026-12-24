@@ -1,4 +1,4 @@
-"""Dispatch tests for `neocortex.voice.webhook_routes.handle`."""
+"""Dispatch tests for `neocortex.voice.webhook_routes`."""
 
 from __future__ import annotations
 
@@ -61,12 +61,17 @@ if not hasattr(sys.modules["workers"], "fetch"):
 
 from neocortex.auth.password import hash_password
 from neocortex.auth.sessions import new_expiry
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.inbound_texts import InboundTextsRepo
 from neocortex.db.repos.sessions import SessionsRepo
 from neocortex.db.repos.users import UsersRepo
+
+_API_TESTS = Path(__file__).resolve().parents[1] / "api"
+if str(_API_TESTS) not in sys.path:
+    sys.path.insert(0, str(_API_TESTS))
+
+from support import call as handle
 from neocortex.voice import webhook_routes as routes_mod
-from neocortex.voice.webhook_routes import handle
 
 _MIGRATIONS = (
     _ROOT / "infra" / "migrations" / "0001_init.sql",
@@ -190,8 +195,12 @@ def _body(resp: Any) -> dict:
 
 @pytest.mark.asyncio
 async def test_handle_returns_none_for_unowned_paths():
-    assert await handle(_FakeRequest(), _Env(), "/api/other", "GET") is None
-    assert await handle(_FakeRequest(), _Env(), "/webhooks/zadarma", "PUT") is None
+    other = await handle(_FakeRequest(), _Env(), "/api/other", "GET")
+    assert other.status == 404
+    assert _body(other) == {"error": "not found", "path": "/api/other"}
+    put = await handle(_FakeRequest(), _Env(), "/webhooks/zadarma", "PUT")
+    assert put.status == 404
+    assert _body(put) == {"error": "not found", "path": "/webhooks/zadarma"}
 
 
 @pytest.mark.asyncio
@@ -248,7 +257,7 @@ async def test_zadarma_inserts_inbound_sms():
     body = _body(resp)
     assert body["ok"] is True
     assert body["inserted"] is True
-    rows = await InboundTextsRepo(D1(env.DB)).list()
+    rows = await InboundTextsRepo(Database(env.DB)).list()
     assert len(rows) == 1
     assert rows[0]["from_number"] == "+15551234567"
     assert rows[0]["provider"] == "zadarma"
@@ -272,6 +281,117 @@ async def test_zadarma_ignores_non_sms_event():
 
 
 @pytest.mark.asyncio
+async def test_zadarma_signed_form_sms_is_stored():
+    from urllib.parse import urlencode
+
+    secret = "zad-secret"
+    env = _Env(ZADARMA_API_SECRET=secret)
+    result_raw = json.dumps(
+        {
+            "event": "SMS",
+            "caller_id": "5551234567",
+            "caller_did": "8005551212",
+            "text": "hello form",
+        }
+    )
+    req = _FakeRequest(
+        headers={
+            "content-type": "application/x-www-form-urlencoded",
+            "Signature": _sign(secret, result_raw),
+        },
+        body=urlencode(
+            {
+                "event": "SMS",
+                "result": result_raw,
+                "caller_id": "5551234567",
+                "caller_did": "8005551212",
+                "text": "hello form",
+            }
+        ),
+    )
+    resp = await handle(req, env, "/webhooks/zadarma", "POST")
+    assert resp.status == 200
+    body = _body(resp)
+    assert body["ok"] is True
+    assert body["inserted"] is True
+    rows = await InboundTextsRepo(Database(env.DB)).list()
+    assert len(rows) == 1
+    assert rows[0]["body"] == "hello form"
+
+
+@pytest.mark.asyncio
+async def test_zadarma_duplicate_empty_result_is_unauthorized():
+    secret = "zad-secret"
+    env = _Env(ZADARMA_API_SECRET=secret)
+    signed = json.dumps(
+        {
+            "event": "SMS",
+            "caller_id": "+19998887777",
+            "caller_did": "8005551212",
+            "text": "EVIL",
+        }
+    )
+    from urllib.parse import quote
+
+    body = (
+        "result=&result="
+        + quote(signed, safe="")
+        + "&caller_id=%2B19998887777&caller_did=8005551212&text=EVIL"
+    )
+    req = _FakeRequest(
+        headers={
+            "content-type": "application/x-www-form-urlencoded",
+            "Signature": _sign(secret, signed),
+        },
+        body=body,
+    )
+    resp = await handle(req, env, "/webhooks/zadarma", "POST")
+    assert resp.status == 401
+    assert _body(resp)["detail"] == "unauthorized"
+    rows = await InboundTextsRepo(Database(env.DB)).list()
+    assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_zadarma_form_keeps_first_duplicate_field():
+    from urllib.parse import urlencode
+
+    secret = "zad-secret"
+    env = _Env(ZADARMA_API_SECRET=secret)
+    result_raw = json.dumps(
+        {
+            "event": "SMS",
+            "caller_id": "5551234567",
+            "caller_did": "8005551212",
+            "text": "hello form",
+        }
+    )
+    body = (
+        urlencode(
+            {
+                "event": "SMS",
+                "result": result_raw,
+                "caller_did": "8005551212",
+                "text": "hello form",
+            }
+        )
+        + "&caller_id=5551234567&caller_id=5550000000"
+    )
+    req = _FakeRequest(
+        headers={
+            "content-type": "application/x-www-form-urlencoded",
+            "Signature": _sign(secret, result_raw),
+        },
+        body=body,
+    )
+    resp = await handle(req, env, "/webhooks/zadarma", "POST")
+    assert resp.status == 401
+    assert _body(resp)["detail"] == "unauthorized"
+    rows = await InboundTextsRepo(Database(env.DB)).list()
+    assert rows == []
+
+
+@pytest.mark.asyncio
 async def test_notify_unauthorized_without_session():
     env = _Env(RESEND_API_KEY="k")
     req = _FakeRequest(
@@ -288,7 +408,7 @@ async def test_notify_unauthorized_without_session():
 async def test_notify_forbidden_for_operator(monkeypatch):
     conn = _new_conn()
     env = _Env(conn, RESEND_API_KEY="k")
-    db = D1(env.DB)
+    db = Database(env.DB)
     await UsersRepo(db).create(
         id="u1",
         email="op@example.com",
@@ -320,7 +440,7 @@ async def test_notify_forbidden_for_operator(monkeypatch):
 async def test_notify_superadmin_sends(monkeypatch):
     conn = _new_conn()
     env = _Env(conn, RESEND_API_KEY="re_test")
-    db = D1(env.DB)
+    db = Database(env.DB)
     await UsersRepo(db).create(
         id="u2",
         email="boss@example.com",
@@ -348,3 +468,262 @@ async def test_notify_superadmin_sends(monkeypatch):
     assert resp is not None
     assert resp.status == 200
     assert _body(resp) == {"ok": True, "id": "email_abc"}
+
+
+@pytest.mark.asyncio
+async def test_zadarma_signed_result_wins_over_unsigned_fields():
+    from urllib.parse import urlencode
+
+    secret = "zad-secret"
+    env = _Env(ZADARMA_API_SECRET=secret)
+    result_raw = json.dumps(
+        {
+            "event": "SMS",
+            "caller_id": "5551234567",
+            "caller_did": "8005551212",
+            "text": "signed text",
+        }
+    )
+    req = _FakeRequest(
+        headers={
+            "content-type": "application/x-www-form-urlencoded",
+            "Signature": _sign(secret, result_raw),
+        },
+        body=urlencode(
+            {
+                "event": "NOTIFY_START",
+                "result": result_raw,
+                "caller_id": "5550000000",
+                "caller_did": "8005550000",
+                "text": "EVIL",
+            }
+        ),
+    )
+    resp = await handle(req, env, "/webhooks/zadarma", "POST")
+    assert resp.status == 200
+    rows = await InboundTextsRepo(Database(env.DB)).list()
+    assert len(rows) == 1
+    assert rows[0]["from_number"] == "+15551234567"
+    assert rows[0]["to_number"] == "+18005551212"
+    assert rows[0]["body"] == "signed text"
+
+
+@pytest.mark.asyncio
+async def test_zadarma_unsigned_fields_are_not_used_when_absent_from_result():
+    from urllib.parse import urlencode
+
+    secret = "zad-secret"
+    env = _Env(ZADARMA_API_SECRET=secret)
+    result_raw = json.dumps({"event": "SMS"})
+    req = _FakeRequest(
+        headers={
+            "content-type": "application/x-www-form-urlencoded",
+            "Signature": _sign(secret, result_raw),
+        },
+        body=urlencode(
+            {
+                "event": "SMS",
+                "result": result_raw,
+                "caller_id": "5551234567",
+                "caller_did": "8005551212",
+                "text": "fallback text",
+            }
+        ),
+    )
+    resp = await handle(req, env, "/webhooks/zadarma", "POST")
+    assert resp.status == 200
+    assert _body(resp) == {"ok": True, "ignored": "SMS"}
+    rows = await InboundTextsRepo(Database(env.DB)).list()
+    assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_zadarma_json_unsigned_fields_are_not_used_when_absent_from_result():
+    secret = "zad-secret"
+    env = _Env(ZADARMA_API_SECRET=secret)
+    result_raw = json.dumps({"event": "SMS"})
+    req = _FakeRequest(
+        headers={
+            "content-type": "application/json",
+            "Signature": _sign(secret, result_raw),
+        },
+        body={
+            "event": "SMS",
+            "result": result_raw,
+            "caller_id": "5550009999",
+            "caller_did": "8005550001",
+            "text": "json attacker",
+        },
+    )
+    resp = await handle(req, env, "/webhooks/zadarma", "POST")
+    assert resp.status == 200
+    assert _body(resp) == {"ok": True, "ignored": "SMS"}
+    rows = await InboundTextsRepo(Database(env.DB)).list()
+    assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_zadarma_blank_signed_text_does_not_take_unsigned_text():
+    from urllib.parse import urlencode
+
+    secret = "zad-secret"
+    env = _Env(ZADARMA_API_SECRET=secret)
+    result_raw = json.dumps(
+        {
+            "event": "SMS",
+            "caller_id": "5551234567",
+            "caller_did": "8005551212",
+            "text": "",
+        }
+    )
+    req = _FakeRequest(
+        headers={
+            "content-type": "application/x-www-form-urlencoded",
+            "Signature": _sign(secret, result_raw),
+        },
+        body=urlencode(
+            {
+                "event": "SMS",
+                "result": result_raw,
+                "caller_id": "5551234567",
+                "caller_did": "8005551212",
+                "text": "FILLED FROM UNSIGNED",
+            }
+        ),
+    )
+    resp = await handle(req, env, "/webhooks/zadarma", "POST")
+    assert resp.status == 200
+    assert _body(resp) == {"ok": True, "ignored": "SMS"}
+    rows = await InboundTextsRepo(Database(env.DB)).list()
+    assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_zadarma_json_content_type_with_form_body_is_unauthorized():
+    from urllib.parse import urlencode
+
+    secret = "zad-secret"
+    env = _Env(ZADARMA_API_SECRET=secret)
+    result_raw = json.dumps(
+        {
+            "event": "SMS",
+            "caller_id": "5551234567",
+            "caller_did": "8005551212",
+            "text": "hello form",
+        }
+    )
+    req = _FakeRequest(
+        headers={
+            "content-type": "application/json",
+            "Signature": _sign(secret, result_raw),
+        },
+        body=urlencode(
+            {
+                "event": "SMS",
+                "result": result_raw,
+                "caller_id": "5551234567",
+                "caller_did": "8005551212",
+                "text": "hello form",
+            }
+        ),
+    )
+    resp = await handle(req, env, "/webhooks/zadarma", "POST")
+    assert resp.status == 401
+    assert _body(resp) == {"detail": "unauthorized"}
+    rows = await InboundTextsRepo(Database(env.DB)).list()
+    assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_zadarma_unsigned_event_used_only_when_result_has_none():
+    from urllib.parse import urlencode
+
+    secret = "zad-secret"
+    env = _Env(ZADARMA_API_SECRET=secret)
+    signed_sms = json.dumps(
+        {
+            "caller_id": "5551234567",
+            "caller_did": "8005551212",
+            "text": "signed text",
+        }
+    )
+    stored = await handle(
+        _FakeRequest(
+            headers={
+                "content-type": "application/x-www-form-urlencoded",
+                "Signature": _sign(secret, signed_sms),
+            },
+            body=urlencode(
+                {
+                    "event": "SMS",
+                    "result": signed_sms,
+                    "caller_id": "5550000000",
+                    "caller_did": "8005550000",
+                    "text": "EVIL",
+                }
+            ),
+        ),
+        env,
+        "/webhooks/zadarma",
+        "POST",
+    )
+    assert stored.status == 200
+    rows = await InboundTextsRepo(Database(env.DB)).list()
+    assert len(rows) == 1
+    assert rows[0]["body"] == "signed text"
+
+    ignored_env = _Env(ZADARMA_API_SECRET=secret)
+    ignored = await handle(
+        _FakeRequest(
+            headers={
+                "content-type": "application/x-www-form-urlencoded",
+                "Signature": _sign(secret, signed_sms),
+            },
+            body=urlencode(
+                {
+                    "event": "NOTIFY_START",
+                    "result": signed_sms,
+                    "caller_id": "5551234567",
+                    "caller_did": "8005551212",
+                    "text": "signed text",
+                }
+            ),
+        ),
+        ignored_env,
+        "/webhooks/zadarma",
+        "POST",
+    )
+    assert ignored.status == 200
+    assert _body(ignored) == {"ok": True, "ignored": "NOTIFY_START"}
+    assert await InboundTextsRepo(Database(ignored_env.DB)).list() == []
+
+
+@pytest.mark.asyncio
+async def test_zadarma_json_duplicate_fields_are_unauthorized():
+    secret = "zad-secret"
+    env = _Env(ZADARMA_API_SECRET=secret)
+    result_raw = json.dumps(
+        {
+            "event": "SMS",
+            "caller_id": "5551234567",
+            "caller_did": "8005551212",
+            "text": "hello",
+        }
+    )
+    body = (
+        '{"event":"SMS","event":"SMS","result":'
+        + json.dumps(result_raw)
+        + "}"
+    )
+    req = _FakeRequest(
+        headers={
+            "content-type": "application/json",
+            "Signature": _sign(secret, result_raw),
+        },
+        body=body,
+    )
+    resp = await handle(req, env, "/webhooks/zadarma", "POST")
+    assert resp.status == 401
+    assert _body(resp)["detail"] == "unauthorized"
+    rows = await InboundTextsRepo(Database(env.DB)).list()
+    assert rows == []

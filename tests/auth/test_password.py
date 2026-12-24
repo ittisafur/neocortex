@@ -13,7 +13,7 @@ if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
 from neocortex.auth import password as password_mod
-from neocortex.auth.password import hash_password, verify_password
+from neocortex.auth.password import DUMMY_PASSWORD_HASH, hash_password, verify_password
 
 _ORACLE = hashlib.pbkdf2_hmac
 _SALT = b"0123456789abcdef"
@@ -262,3 +262,26 @@ async def test_malformed_stored_value_does_not_derive(monkeypatch):
 
     monkeypatch.setattr(password_mod, "_derive_key", boom)
     assert await verify_password("anything", "not-a-valid-stored-hash") is False
+
+
+def test_dummy_password_hash_is_well_formed_and_not_hashed():
+    salt_hex, digest_hex = DUMMY_PASSWORD_HASH.split(":", 1)
+    assert len(bytes.fromhex(salt_hex)) == password_mod._SALT_BYTES
+    assert len(bytes.fromhex(digest_hex)) == password_mod._DKLEN
+    assert DUMMY_PASSWORD_HASH == (
+        f"{'00' * password_mod._SALT_BYTES}:{'00' * password_mod._DKLEN}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_dummy_password_hash_still_runs_derivation(monkeypatch):
+    seen: list[tuple[bytes, bytes]] = []
+    real = password_mod._derive_key
+
+    async def spy(password, salt, iterations=password_mod._ITERATIONS, dklen=password_mod._DKLEN):
+        seen.append((password, salt))
+        return await real(password, salt, iterations, dklen)
+
+    monkeypatch.setattr(password_mod, "_derive_key", spy)
+    assert await verify_password("guess", DUMMY_PASSWORD_HASH) is False
+    assert seen == [(b"guess", bytes(password_mod._SALT_BYTES))]

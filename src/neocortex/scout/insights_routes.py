@@ -7,6 +7,8 @@ agent. Session cookie or AGENT/SCOUT Bearer is required via operator auth.
 
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import Depends, Request
 from starlette.responses import Response
 
@@ -17,13 +19,15 @@ from neocortex.api.deps import (
     require_operator,
     viewer_scope,
 )
-from neocortex.api.errors import domain_router
+from neocortex.api.errors import ErrorStyle, domain_router
 from neocortex.api.responses import json_response
-from neocortex.db.d1 import D1
 from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.scout.insights import create_insights_service
 
-router = domain_router(auth=require_operator)
+router = domain_router(
+    errors=ErrorStyle(shape="ok_error"),
+    auth=require_operator,
+)
 
 
 def _owner_user_id(scope: tuple) -> str | None:
@@ -34,7 +38,7 @@ def _owner_user_id(scope: tuple) -> str | None:
 @router.get("/api/insights/funnel")
 async def insights_funnel(
     request: Request,
-    db: D1 = Depends(get_db),
+    db: Any = Depends(get_db),
     scope: tuple = Depends(viewer_scope),
 ) -> Response:
     user_id, unrestricted = scope

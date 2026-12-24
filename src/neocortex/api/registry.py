@@ -1,9 +1,8 @@
-"""Ordered route modules. A module with `router` is mounted; otherwise `handle` is bridged.
+"""Ordered route modules. Each module exports `router`.
 
 Keep today's dispatch order. ICP import stays before scout so
 `POST /api/campaigns/from-icp` is claimed before `/api/campaigns/*`.
-Converted modules add `router` in their own file; do not edit this list
-except to insert a new module in the right place.
+Do not edit this list except to insert a new module in the right place.
 """
 
 from __future__ import annotations

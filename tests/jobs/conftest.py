@@ -50,3 +50,14 @@ if "workers" not in sys.modules:
 
         fake_workers.Response = _FakeResponse
         sys.modules["workers"] = fake_workers
+
+# `src/entry.py` imports the FastAPI app, which imports knowledge routes and
+# `from workers import Blob`. A jobs-only fake without Blob fails that import.
+if "workers" in sys.modules and not hasattr(sys.modules["workers"], "Blob"):
+
+    class _FakeBlob:
+        def __init__(self, blob_parts, content_type: str | None = None, **_kwargs) -> None:
+            self.blob_parts = blob_parts
+            self.content_type = content_type
+
+    sys.modules["workers"].Blob = _FakeBlob

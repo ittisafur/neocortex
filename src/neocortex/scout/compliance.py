@@ -23,9 +23,12 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import or_, select
+
+from neocortex.db.models import CallTask
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.suppressions import SuppressionsRepo
+from neocortex.db.session import Database
 from neocortex.voice.phone import to_e164
 
 _CANADA_AREA_CODES = frozenset(
@@ -135,26 +138,31 @@ def decide_call(
 
 
 async def can_ai_call(
-    db: D1, *, phone: str, business_id: str = "", consent_ref: str = ""
+    db: Any, *, phone: str, business_id: str = "", consent_ref: str = ""
 ) -> CallDecision:
     """Resolve suppression + business context from D1 and decide."""
     parsed = to_e164(phone)
     if not parsed["ok"]:
         return CallDecision(False, "OTHER", "", parsed["error"])
     e164 = parsed["phone"]
+    database = db if isinstance(db, Database) else Database(db)
 
     if not business_id or not consent_ref:
         # A redial/dial carries no business context: reuse the one recorded on
         # the most recent task for this number (that task passed this gate).
-        prior = await db.first(
-            "SELECT business_id, consent_ref FROM call_tasks WHERE phone = ? "
-            "AND (business_id <> '' OR consent_ref <> '') "
-            "ORDER BY created_at DESC LIMIT 1",
-            e164,
-        )
+        with database.session() as session:
+            prior = session.execute(
+                select(CallTask.business_id, CallTask.consent_ref)
+                .where(
+                    CallTask.phone == e164,
+                    or_(CallTask.business_id != "", CallTask.consent_ref != ""),
+                )
+                .order_by(CallTask.created_at.desc())
+                .limit(1)
+            ).first()
         if prior:
-            business_id = business_id or str(prior.get("business_id") or "")
-            consent_ref = consent_ref or str(prior.get("consent_ref") or "")
+            business_id = business_id or str(prior.business_id or "")
+            consent_ref = consent_ref or str(prior.consent_ref or "")
 
     business_phone = business_country = ""
     if business_id:
@@ -200,7 +208,7 @@ class CallBlockedError(ValueError):
 
 
 async def assert_can_ai_call(env: Any, **kwargs: str) -> CallDecision:
-    decision = await can_ai_call(D1(env.DB), **kwargs)
+    decision = await can_ai_call(Database(env.DB), **kwargs)
     if not decision.allowed:
         raise CallBlockedError(decision)
     return decision

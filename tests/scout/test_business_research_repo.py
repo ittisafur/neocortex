@@ -85,6 +85,23 @@ async def test_upsert_on_existing_row_is_a_partial_merge_not_a_full_replace():
 
 
 @pytest.mark.asyncio
+async def test_upsert_leaves_an_unrelated_research_row_untouched():
+    db = FakeD1()
+    businesses = BusinessesRepo(db)
+    repo = BusinessResearchRepo(db)
+    target = await businesses.create(name="Acme")
+    other = await businesses.create(name="Other")
+    await repo.upsert(target["id"], research_status="completed", website_title="Acme")
+    await repo.upsert(other["id"], research_status="completed", website_title="Other")
+
+    await repo.upsert(target["id"], research_status="failed", research_summary="timeout")
+
+    untouched = await repo.get_by_business_id(other["id"])
+    assert untouched["research_status"] == "completed"
+    assert untouched["website_title"] == "Other"
+
+
+@pytest.mark.asyncio
 async def test_upsert_only_ever_creates_one_row_per_business():
     db = FakeD1()
     businesses = BusinessesRepo(db)

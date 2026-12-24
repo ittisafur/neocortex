@@ -20,8 +20,6 @@ from sqlalchemy.pool import StaticPool
 from sqlalchemy.util import LRUCache
 from sqlalchemy_cloudflare_d1 import SyncWorkerConnection, create_engine_from_binding
 
-from neocortex.db.d1 import D1
-
 # Dialect and compiled SQL only. Holds no D1 binding.
 _TEMPLATE = create_engine_from_binding(None)
 _COMPILED = LRUCache(500)
@@ -44,18 +42,6 @@ def row_to_dict(obj: Any) -> dict[str, Any]:
     return {attr.key: getattr(obj, attr.key) for attr in mapper.column_attrs}
 
 
-def as_database(db: Any) -> Database:
-    """Accept `Database`, a D1 wrapper, an Engine, or a raw binding.
-
-    Callers still pass `D1(env.DB)` until later tasks switch them over.
-    """
-    if isinstance(db, Database):
-        return db
-    if isinstance(db, D1):
-        return Database(db._db)
-    return Database(db)
-
-
 class Database:
     """One engine per instance. Never cache a binding or engine globally."""
 
@@ -75,7 +61,6 @@ class Database:
         self._session_factory = sessionmaker(
             bind=self._engine, expire_on_commit=False, class_=Session
         )
-        self._legacy_d1: D1 | None = None
 
     @contextmanager
     def session(self) -> Iterator[Session]:
@@ -88,30 +73,3 @@ class Database:
             raise
         finally:
             sess.close()
-
-    def _legacy(self) -> D1:
-        # Temporary: remaining repos still speak the raw D1 async API.
-        if self._d1_binding is None:
-            raise RuntimeError(
-                "Database.all/first/run/exec_batch need a D1 binding; "
-                "this Database was built from a bare Engine"
-            )
-        if self._legacy_d1 is None:
-            self._legacy_d1 = D1(self._d1_binding)
-        return self._legacy_d1
-
-    async def all(self, sql: str, *params: Any) -> list[dict]:
-        """Temporary: delegate to D1 so half-converted callers keep working."""
-        return await self._legacy().all(sql, *params)
-
-    async def first(self, sql: str, *params: Any) -> dict | None:
-        """Temporary: delegate to D1 so half-converted callers keep working."""
-        return await self._legacy().first(sql, *params)
-
-    async def run(self, sql: str, *params: Any) -> dict:
-        """Temporary: delegate to D1 so half-converted callers keep working."""
-        return await self._legacy().run(sql, *params)
-
-    async def exec_batch(self, statements: list[tuple[str, tuple]]) -> None:
-        """Temporary: delegate to D1 so half-converted callers keep working."""
-        await self._legacy().exec_batch(statements)

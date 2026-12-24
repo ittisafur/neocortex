@@ -15,6 +15,12 @@ from urllib.parse import quote
 from workers import fetch
 
 from neocortex.scout.enrichment.types import ProviderRotateError, error_detail
+from neocortex.scout.enrichment.schemas import (
+    VERIFALIA_ENTRIES,
+    VERIFALIA_ENTRY,
+    VERIFALIA_OVERVIEW,
+    parse_verifalia,
+)
 from neocortex.scout.free_tier import secret, spend
 
 _JOBS = "https://api.verifalia.com/v2.7/email-validations"
@@ -70,26 +76,36 @@ class VerifaliaProvider:
             {"entries": [{"inputData": email}], "quality": "Standard"},
         )
         for _ in range(_POLL_ATTEMPTS):
-            overview = job.get("overview")
-            overview = overview if isinstance(overview, dict) else {}
-            job_id = overview.get("id")
-            if overview.get("status") != "InProgress" or not isinstance(job_id, str):
+            overview_raw = job.overview
+            overview = (
+                VERIFALIA_OVERVIEW.validate_python(overview_raw)
+                if isinstance(overview_raw, dict)
+                else VERIFALIA_OVERVIEW.validate_python({})
+            )
+            job_id = overview.id
+            if overview.status != "InProgress" or not isinstance(job_id, str):
                 break
             await asyncio.sleep(_POLL_SECONDS)
             job = await self._request(
                 f"{_JOBS}/{quote(job_id, safe='')}?waitTime={_WAIT_MS}", "GET"
             )
 
-        entries = job.get("entries")
-        rows = entries.get("data") if isinstance(entries, dict) else None
+        entries_raw = job.entries
+        entries = (
+            VERIFALIA_ENTRIES.validate_python(entries_raw)
+            if isinstance(entries_raw, dict)
+            else None
+        )
+        rows = entries.data if entries is not None else None
         entry = rows[0] if isinstance(rows, list) and rows else None
         if not isinstance(entry, dict):
             return "unknown"
-        return map_verifalia_entry(entry.get("status"), entry.get("classification"))
+        parsed_entry = VERIFALIA_ENTRY.validate_python(entry)
+        return map_verifalia_entry(parsed_entry.status, parsed_entry.classification)
 
     async def _request(
         self, url: str, method: str, payload: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
+    ):
         username = secret(self._env, "VERIFALIA_USERNAME")
         password = secret(self._env, "VERIFALIA_PASSWORD")
         token = base64.b64encode(f"{username}:{password}".encode()).decode()
@@ -101,5 +117,4 @@ class VerifaliaProvider:
         if not (200 <= res.status < 300):
             detail = await error_detail(res, token, password, username)
             raise ProviderRotateError(f"Verifalia HTTP {res.status}{detail}", res.status)
-        body = await res.json()
-        return body if isinstance(body, dict) else {}
+        return parse_verifalia(await res.json())

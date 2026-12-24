@@ -81,3 +81,23 @@ async def test_list_for_campaign_only_returns_rows_for_that_campaign():
 
     assert len(await leads.list_for_campaign(campaign_a["id"])) == 1
     assert len(await leads.list_for_campaign(campaign_b["id"])) == 0
+
+
+@pytest.mark.asyncio
+async def test_list_unscored_with_website_skips_businesses_without_a_website():
+    db = FakeD1()
+    campaigns = CampaignsRepo(db)
+    businesses = BusinessesRepo(db)
+    leads = CampaignLeadsRepo(db)
+    campaign = await campaigns.create(
+        name="C", industry="x", geography={"country": "US"}, filters={}
+    )
+    with_site = await businesses.create(
+        name="Has site", website_url="https://has.example"
+    )
+    no_site = await businesses.create(name="No site", website_url="")
+    await leads.attach(campaign_id=campaign["id"], business_id=with_site["id"])
+    await leads.attach(campaign_id=campaign["id"], business_id=no_site["id"])
+
+    found = await leads.list_unscored_with_website(campaign["id"])
+    assert found == [with_site["id"]]

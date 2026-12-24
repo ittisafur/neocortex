@@ -2,13 +2,9 @@
 for schema.
 
 Ported from `DiscoveryService.attachSource` in
-`scout-legacy/apps/api/src/services/discovery.ts`: find-then-update-or-
-insert against the `(provider, provider_record_id)` unique index
-(`business_sources_provider_record_uidx` in the migration) rather than a
-real upsert statement — mirrors the TS's explicit select-then-branch
-instead of a `ON CONFLICT` clause (D1/SQLite supports `ON CONFLICT`, but
-there's no in-repo precedent for it yet, and the TS didn't use it either,
-so this stays a direct, obvious port).
+`scout-legacy/apps/api/src/services/discovery.ts`. Writes one
+`INSERT … ON CONFLICT (provider, provider_record_id) DO UPDATE` so a
+retry keeps the original `id` and `first_seen_at`.
 """
 
 from __future__ import annotations
@@ -17,12 +13,16 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert
+
+from neocortex.db.models import BusinessSource
+from neocortex.db.session import Database, row_to_dict
 
 
 class BusinessSourcesRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def upsert(
         self,
@@ -40,42 +40,32 @@ class BusinessSourcesRepo:
         """
         now = datetime.now(timezone.utc).isoformat()
         final_raw_reference = raw_reference or provider_record_id
-
-        existing = await self._db.first(
-            "SELECT id FROM business_sources WHERE provider = ? AND provider_record_id = ?",
-            provider,
-            provider_record_id,
-        )
-        if existing:
-            await self._db.run(
-                "UPDATE business_sources SET business_id = ?, last_seen_at = ?, "
-                "raw_reference = ? WHERE id = ?",
-                business_id,
-                now,
-                final_raw_reference,
-                existing["id"],
-            )
-            return
-
         source_id = "src_" + uuid.uuid4().hex
-        await self._db.run(
-            """
-            INSERT INTO business_sources (
-                id, business_id, provider, provider_record_id, raw_reference,
-                first_seen_at, last_seen_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            source_id,
-            business_id,
-            provider,
-            provider_record_id,
-            final_raw_reference,
-            now,
-            now,
+        stmt = insert(BusinessSource).values(
+            id=source_id,
+            business_id=business_id,
+            provider=provider,
+            provider_record_id=provider_record_id,
+            raw_reference=final_raw_reference,
+            first_seen_at=now,
+            last_seen_at=now,
         )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["provider", "provider_record_id"],
+            set_={
+                "business_id": business_id,
+                "last_seen_at": now,
+                "raw_reference": final_raw_reference,
+            },
+        )
+        with self._db.session() as session:
+            session.execute(stmt)
 
     async def list_for_business(self, business_id: str) -> list[dict[str, Any]]:
-        return await self._db.all(
-            "SELECT * FROM business_sources WHERE business_id = ? ORDER BY first_seen_at ASC",
-            business_id,
-        )
+        with self._db.session() as session:
+            rows = session.scalars(
+                select(BusinessSource)
+                .where(BusinessSource.business_id == business_id)
+                .order_by(BusinessSource.first_seen_at.asc())
+            ).all()
+            return [row_to_dict(row) for row in rows]

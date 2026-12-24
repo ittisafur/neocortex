@@ -7,7 +7,7 @@ import json
 import pytest
 
 from scout_fakes import FakeRawD1Binding
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.businesses import BusinessesRepo
 from neocortex.db.repos.campaign_leads import CampaignLeadsRepo
 from neocortex.db.repos.campaigns import CampaignsRepo
@@ -46,7 +46,7 @@ async def test_dossier_uses_icp_fk_and_persists(monkeypatch):
             }
         )
     )
-    db = D1(env.DB)
+    db = Database(env.DB)
 
     profile = await ProfilesRepo(db).create(name="Ittisafur Consulting")
     icp = await IcpsRepo(db).create(
@@ -111,7 +111,7 @@ async def test_dossier_uses_icp_fk_and_persists(monkeypatch):
 @pytest.mark.asyncio
 async def test_dossier_skip_when_ready():
     env = _FakeEnv('{"angle":"x","call_opener":"y","email_snippet":"z","talk_track":[]}')
-    db = D1(env.DB)
+    db = Database(env.DB)
     biz = await BusinessesRepo(db).create(name="Acme", website_url="https://acme.example")
     await LeadDossiersRepo(db).upsert(
         biz["id"], status="ready", angle="existing", call_opener="hi", email_snippet="hey"
@@ -130,7 +130,7 @@ def _system_prompt(env: _FakeEnv) -> str:
 
 async def _dossier_for_kind(kind: str | None) -> str:
     env = _FakeEnv('{"angle":"a","call_opener":"b","email_snippet":"c","talk_track":[]}')
-    db = D1(env.DB)
+    db = Database(env.DB)
     campaign_kwargs = {}
     if kind is not None:
         profile = await ProfilesRepo(db).create(name="Seller Co", kind=kind)

@@ -17,7 +17,9 @@ import {
 import { errMessage } from "@/features/voice/err";
 import { PageHeader } from "@/features/knowledge/PageHeader";
 import { ProfileSelect } from "@/features/knowledge/ProfileSelect";
+import { DemoUnavailable } from "@/components/DemoUnavailable";
 import { api } from "@/lib/api";
+import { useIsDemo } from "@/lib/useCurrentUser";
 import type { KnowledgeDocument, Job } from "@/lib/types";
 
 function fileToBase64(file: File): Promise<string> {
@@ -43,6 +45,7 @@ type EditDraft = {
 
 export function DocumentsPage() {
   const qc = useQueryClient();
+  const isDemo = useIsDemo();
   const [params, setParams] = useSearchParams();
   const profileId = params.get("profile_id") ?? "";
   const [file, setFile] = useState<File | null>(null);
@@ -141,7 +144,7 @@ export function DocumentsPage() {
 
   function handleUpload(event: React.FormEvent) {
     event.preventDefault();
-    if (!profileId || !file) return;
+    if (isDemo || !profileId || !file) return;
     upload.mutate(file);
   }
 
@@ -157,7 +160,7 @@ export function DocumentsPage() {
 
   function handleSaveEdit(event: React.FormEvent) {
     event.preventDefault();
-    if (!editDraft || !editDraft.filename.trim() || !editDraft.profileId) return;
+    if (isDemo || !editDraft || !editDraft.filename.trim() || !editDraft.profileId) return;
     patchDocument.mutate(editDraft);
   }
 
@@ -172,6 +175,9 @@ export function DocumentsPage() {
 
       <div className="reveal reveal-delay-1 grid gap-4 border border-line bg-panel p-5 md:grid-cols-2">
         <ProfileSelect value={profileId} onChange={setProfileId} />
+        {isDemo ? (
+          <DemoUnavailable />
+        ) : (
         <form onSubmit={handleUpload} className="space-y-3">
           <div className="space-y-1.5">
             <Label htmlFor="doc-file">File (PDF / txt)</Label>
@@ -191,6 +197,7 @@ export function DocumentsPage() {
             {upload.isPending ? "Uploading…" : "Upload & index"}
           </Button>
         </form>
+        )}
         {upload.isError ? (
           <p className="text-sm text-danger md:col-span-2">{errMessage(upload.error)}</p>
         ) : null}
@@ -258,6 +265,9 @@ export function DocumentsPage() {
                         {doc.uploaded_at?.slice(0, 19) || "—"}
                       </TableCell>
                       <TableCell>
+                        {isDemo ? (
+                          <span className="text-xs text-ink/50">Not available in demo accounts</span>
+                        ) : (
                         <Button
                           type="button"
                           variant="outline"
@@ -267,6 +277,7 @@ export function DocumentsPage() {
                         >
                           Edit
                         </Button>
+                        )}
                       </TableCell>
                     </TableRow>
                     {editDraft?.documentId === doc.id ? (

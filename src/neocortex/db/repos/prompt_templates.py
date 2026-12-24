@@ -10,32 +10,34 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert
+
+from neocortex.db.models import PromptTemplate
+from neocortex.db.session import Database, row_to_dict
 
 
 class PromptTemplatesRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def get(self, template_id: str) -> dict[str, Any] | None:
-        return await self._db.first(
-            "SELECT * FROM prompt_templates WHERE id = ?", template_id
-        )
+        with self._db.session() as session:
+            row = session.scalars(
+                select(PromptTemplate).where(PromptTemplate.id == template_id)
+            ).first()
+            return row_to_dict(row) if row is not None else None
 
     async def upsert(self, template_id: str, body: str) -> dict[str, Any]:
         """Insert or replace body + updated_at for `template_id`."""
         now = datetime.now(timezone.utc).isoformat()
-        await self._db.run(
-            """
-            INSERT INTO prompt_templates (id, body, updated_at) VALUES (?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                body = excluded.body,
-                updated_at = excluded.updated_at
-            """,
-            template_id,
-            body,
-            now,
+        stmt = insert(PromptTemplate).values(id=template_id, body=body, updated_at=now)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["id"],
+            set_={"body": stmt.excluded.body, "updated_at": stmt.excluded.updated_at},
         )
+        with self._db.session() as session:
+            session.execute(stmt)
         row = await self.get(template_id)
         assert row is not None
         return row

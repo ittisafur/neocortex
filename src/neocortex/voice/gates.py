@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
 from neocortex.db.repos.runtime_settings import RuntimeSettingsRepo
 
 GATE_IDS = ("en_hello", "en_booking", "bn_hello")
@@ -44,7 +43,7 @@ def bangla_lock_message(state: dict[str, Any]) -> str:
     return f"Bangla is locked until English gates pass ({', '.join(missing)})."
 
 
-async def get_gates(db: D1) -> dict[str, Any]:
+async def get_gates(db: Any) -> dict[str, Any]:
     repo = RuntimeSettingsRepo(db)
     gates: list[dict[str, Any]] = []
     for gate_id in GATE_IDS:
@@ -67,7 +66,7 @@ async def get_gates(db: D1) -> dict[str, Any]:
 
 
 async def report_gate(
-    db: D1,
+    db: Any,
     gate: str,
     room: str,
     jake_voiced: bool,

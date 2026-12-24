@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from voice_fakes import FakeRawD1Binding, new_sqlite_conn
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.profiles import ProfilesRepo
 from neocortex.voice import dispatch as dispatch_mod
 from neocortex.voice.livekit_jwt import room_admin_token, room_join_token
@@ -94,7 +94,7 @@ class _Env:
 @pytest.mark.asyncio
 async def test_dispatch_outbound_call_creates_room_and_dispatch():
     env = _Env()
-    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme Plumbing")
+    profile = await ProfilesRepo(Database(env.DB)).create(name="Acme Plumbing")
 
     calls: list[tuple[str, dict]] = []
 
@@ -135,7 +135,7 @@ async def test_dispatch_outbound_call_creates_room_and_dispatch():
     assert meta["attempt"] == 2
     from neocortex.db.repos.call_logs import CallLogsRepo
 
-    seeded = await CallLogsRepo(D1(env.DB)).get_by_room(result["room"])
+    seeded = await CallLogsRepo(Database(env.DB)).get_by_room(result["room"])
     assert seeded is not None
     assert seeded["phone_number"] == "+15551234567"
     assert seeded["outcome"] == ""
@@ -190,7 +190,7 @@ async def test_dispatch_blocks_unconsented_and_suppressed_numbers():
     from neocortex.scout.compliance import CallBlockedError
 
     env = _Env()
-    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
+    profile = await ProfilesRepo(Database(env.DB)).create(name="Acme")
     fetch = AsyncMock(return_value=_FetchResponse(200, {}))
     with patch.object(dispatch_mod, "fetch", fetch):
         # No business context and no consent: refused before any LiveKit call.
@@ -199,7 +199,7 @@ async def test_dispatch_blocks_unconsented_and_suppressed_numbers():
                 env, {"phone": "+15551234567", "company_profile_id": profile["id"]}
             )
         # A suppression beats even documented consent.
-        await SuppressionsRepo(D1(env.DB)).add("phone", "+15551234567", reason="DNC")
+        await SuppressionsRepo(Database(env.DB)).add("phone", "+15551234567", reason="DNC")
         with pytest.raises(CallBlockedError, match="suppression list"):
             await dispatch_mod.dispatch_outbound_call(
                 env,

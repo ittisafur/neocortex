@@ -18,6 +18,7 @@ from neocortex.scout.enrichment.types import (
     error_detail,
     normalize_email,
 )
+from neocortex.scout.enrichment.schemas import TOMBA_ENVELOPE, TOMBA_ROW, tomba_data
 from neocortex.scout.free_tier import secret, spend
 
 _API = "https://api.tomba.io/v1"
@@ -53,7 +54,7 @@ class TombaProvider:
             "domain-search",
             {"domain": domain, "limit": str(_SEARCH_LIMIT), "type": "personal"},
         )
-        emails = data.get("emails")
+        emails = data.emails
         people = [
             self._map_row(row)
             for row in (emails if isinstance(emails, list) else [])
@@ -69,18 +70,19 @@ class TombaProvider:
         return sorted(people, key=rank, reverse=True)[:_MAX_PEOPLE]
 
     def _map_row(self, row: dict[str, Any]) -> dict[str, Any]:
-        first, last = text(row.get("first_name")), text(row.get("last_name"))
+        parsed = TOMBA_ROW.validate_python(row)
+        first, last = text(parsed.first_name), text(parsed.last_name)
         # `phone_number` is only a yes/no flag here, so it is not mapped.
         return enrich_person(
             source_provider=self.name,
             first_name=first,
             last_name=last,
-            full_name=text(row.get("full_name"))
+            full_name=text(parsed.full_name)
             or " ".join(p for p in (first, last) if p),
-            title=text(row.get("position")),
-            email=normalize_email(text(row.get("email"))),
-            linkedin_url=text(row.get("linkedin")),
-            confidence=percent(row.get("score")),
+            title=text(parsed.position),
+            email=normalize_email(text(parsed.email)),
+            linkedin_url=text(parsed.linkedin),
+            confidence=percent(parsed.score),
         )
 
     async def _find_email(
@@ -94,19 +96,19 @@ class TombaProvider:
                 "last_name": text(person.get("last_name")),
             },
         )
-        email = normalize_email(text(data.get("email")))
+        email = normalize_email(text(data.email))
         if not email:
             return None
         return with_email(
             person,
             self.name,
             email,
-            percent(data.get("score")),
-            title=text(data.get("position")),
-            linkedin_url=text(data.get("linkedin")),
+            percent(data.score),
+            title=text(data.position),
+            linkedin_url=text(data.linkedin),
         )
 
-    async def _get(self, path: str, params: dict[str, str]) -> dict[str, Any]:
+    async def _get(self, path: str, params: dict[str, str]):
         """The `data` object of a response; costs one credit at most."""
         key = secret(self._env, "TOMBA_API_KEY")
         api_secret = secret(self._env, "TOMBA_API_SECRET")
@@ -118,7 +120,7 @@ class TombaProvider:
         )
         # 451: this person asked Tomba not to share their data.
         if res.status == 451:
-            return {}
+            return tomba_data({})
         if not (200 <= res.status < 300):
             detail = await error_detail(res, key, api_secret)
             # Tomba answers 400 for some bad keys; report those as 401 so the
@@ -128,5 +130,5 @@ class TombaProvider:
                 f"Tomba HTTP {res.status}{detail}", 401 if bad_key else res.status
             )
         body = await res.json()
-        data = body.get("data") if isinstance(body, dict) else None
-        return data if isinstance(data, dict) else {}
+        parsed = TOMBA_ENVELOPE.validate_python(body) if isinstance(body, dict) else TOMBA_ENVELOPE.validate_python({})
+        return tomba_data(parsed.data)

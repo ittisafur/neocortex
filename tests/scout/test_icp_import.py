@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -17,13 +18,19 @@ import pytest
 
 from scout_fakes import FakeD1, FakeRawD1Binding
 from neocortex.scout.icp_import import create_campaign_from_icp
-from neocortex.scout.icp_routes import handle
+
+_API_TESTS = Path(__file__).resolve().parents[1] / "api"
+if str(_API_TESTS) not in sys.path:
+    sys.path.insert(0, str(_API_TESTS))
+
+from support import call as handle
 
 _ROOT = Path(__file__).resolve().parents[2]
 _MIGRATIONS = (
     _ROOT / "infra" / "migrations" / "0001_init.sql",
     _ROOT / "infra" / "migrations" / "0002_atlas.sql",
     _ROOT / "infra" / "migrations" / "0003_scout.sql",
+    _ROOT / "infra" / "migrations" / "0006_fk_indexes.sql",
     _ROOT / "infra" / "migrations" / "0007_rbac_demo.sql",
     _ROOT / "infra" / "migrations" / "0013_profile_kind.sql",
 )
@@ -225,8 +232,12 @@ async def test_create_campaign_via_fake_d1_repo_path():
 @pytest.mark.asyncio
 async def test_handle_returns_none_for_unowned_path():
     env = _FakeEnv()
-    assert await handle(_FakeRequest(), env, "/api/campaigns", "POST") is None
-    assert await handle(_FakeRequest(), env, "/api/campaigns/from-icp", "GET") is None
+    # Full-app dispatch: unauthenticated POSTs are 401; GET from-icp is not
+    # an ICP-import route (campaign GET), so it is 401 without a session.
+    post_campaigns = await handle(_FakeRequest(), env, "/api/campaigns", "POST")
+    assert post_campaigns.status == 401
+    get_from_icp = await handle(_FakeRequest(), env, "/api/campaigns/from-icp", "GET")
+    assert get_from_icp.status == 401
 
 
 @pytest.mark.asyncio
@@ -296,3 +307,21 @@ async def test_route_allow_draft_flag():
     )
     assert resp.status == 201
     assert json.loads(resp.body)["campaign"]["atlas_icp_id"] == "icp_draft_1"
+
+
+@pytest.mark.asyncio
+async def test_from_icp_wins_over_generic_campaign_post():
+    conn = _new_conn()
+    _seed_icp(conn)
+    env = _FakeEnv(conn)
+    resp = await handle(
+        _FakeRequest(
+            body={"icp_id": "icp_approved_1", "name": "From ICP Route"},
+            headers=_auth_headers(env),
+        ),
+        env,
+        "/api/campaigns/from-icp",
+        "POST",
+    )
+    assert resp.status == 201
+    assert json.loads(resp.body)["campaign"]["name"] == "From ICP Route"

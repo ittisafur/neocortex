@@ -12,6 +12,7 @@ from workers import fetch
 from neocortex.scout.enrichment.types import ProviderRotateError, error_detail
 from neocortex.scout.free_tier import spend
 from neocortex.scout.geo import country_name, to_iso2
+from neocortex.scout.enrichment.schemas import FOURSQUARE_PLACE, parse_foursquare
 from neocortex.scout.providers.geoapify import BackupSource, business, number, obj, rows, text
 
 SEARCH_URL = "https://places-api.foursquare.com/places/search"
@@ -37,25 +38,26 @@ PRO_FIELDS = ",".join(
 
 
 def _map_place(place: dict, industry: str) -> dict:
+    parsed = FOURSQUARE_PLACE.validate_python(place)
     # Flags mark places reported as closed, duplicate, private or non-existent.
-    if place.get("date_closed") or place.get("unresolved_flags"):
+    if parsed.date_closed or parsed.unresolved_flags:
         return {}
-    location = obj(place.get("location"))
+    location = obj(parsed.location)
     return business(
         "foursquare",
-        place.get("fsq_place_id"),
-        place.get("name"),
-        place.get("website"),
+        parsed.fsq_place_id,
+        parsed.name,
+        parsed.website,
         address=text(location.get("formatted_address")) or text(location.get("address")),
         city=text(location.get("locality")) or text(location.get("post_town")),
         state=text(location.get("region")),
         country=to_iso2(location.get("country")) or "",
         postal_code=text(location.get("postcode")),
-        latitude=number(place.get("latitude")),
-        longitude=number(place.get("longitude")),
-        phone=text(place.get("tel")),
+        latitude=number(parsed.latitude),
+        longitude=number(parsed.longitude),
+        phone=text(parsed.tel),
         industry=industry,
-        types=[t for t in (text(c.get("name")) for c in rows(place.get("categories"))) if t],
+        types=[t for t in (text(c.get("name")) for c in rows(parsed.categories)) if t],
     )
 
 
@@ -87,5 +89,5 @@ class FoursquareProvider(BackupSource):
             raise ProviderRotateError(
                 f"Foursquare HTTP {res.status}{await error_detail(res, api_key)}", res.status
             )
-        data = obj(await res.json())
-        return [_map_place(place, industry) for place in rows(data.get("results"))]
+        data = parse_foursquare(await res.json())
+        return [_map_place(place, industry) for place in rows(data.results)]

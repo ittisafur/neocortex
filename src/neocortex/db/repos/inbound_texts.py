@@ -10,12 +10,15 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import select
+
+from neocortex.db.models import InboundText
+from neocortex.db.session import Database, row_to_dict
 
 
 class InboundTextsRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def create(
         self,
@@ -29,65 +32,50 @@ class InboundTextsRepo:
         Returns `{"inserted": bool, "id": str}` matching sales-agent.
         """
         cutoff = (datetime.now(timezone.utc) - timedelta(seconds=120)).isoformat()
-        existing = await self._db.first(
-            """
-            SELECT id FROM inbound_texts
-            WHERE from_number = ? AND to_number = ? AND body = ?
-              AND received_at > ?
-            LIMIT 1
-            """,
-            from_number,
-            to_number,
-            body,
-            cutoff,
-        )
-        if existing:
-            return {"inserted": False, "id": existing["id"]}
+        with self._db.session() as session:
+            existing = session.scalars(
+                select(InboundText.id)
+                .where(
+                    InboundText.from_number == from_number,
+                    InboundText.to_number == to_number,
+                    InboundText.body == body,
+                    InboundText.received_at > cutoff,
+                )
+                .limit(1)
+            ).first()
+            if existing:
+                return {"inserted": False, "id": existing}
 
-        text_id = str(uuid.uuid4())
-        now = datetime.now(timezone.utc).isoformat()
-        await self._db.run(
-            """
-            INSERT INTO inbound_texts (
-                id, from_number, to_number, body, received_at, provider
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            text_id,
-            from_number,
-            to_number,
-            body,
-            now,
-            provider,
-        )
+            text_id = str(uuid.uuid4())
+            now = datetime.now(timezone.utc).isoformat()
+            session.add(
+                InboundText(
+                    id=text_id,
+                    from_number=from_number,
+                    to_number=to_number,
+                    body=body,
+                    received_at=now,
+                    provider=provider,
+                )
+            )
         return {"inserted": True, "id": text_id}
 
     async def get(self, text_id: str) -> dict[str, Any] | None:
-        return await self._db.first(
-            "SELECT * FROM inbound_texts WHERE id = ?", text_id
-        )
+        if not isinstance(text_id, str):
+            return None
+        with self._db.session() as session:
+            row = session.scalars(
+                select(InboundText).where(InboundText.id == text_id)
+            ).first()
+            return row_to_dict(row) if row is not None else None
 
     async def list(
         self, *, phone: str = "", page: int = 1, limit: int = 20
     ) -> list[dict[str, Any]]:
         offset = max(0, (page - 1) * limit)
-        if phone:
-            return await self._db.all(
-                """
-                SELECT * FROM inbound_texts
-                WHERE from_number = ?
-                ORDER BY received_at DESC
-                LIMIT ? OFFSET ?
-                """,
-                phone,
-                limit,
-                offset,
-            )
-        return await self._db.all(
-            """
-            SELECT * FROM inbound_texts
-            ORDER BY received_at DESC
-            LIMIT ? OFFSET ?
-            """,
-            limit,
-            offset,
-        )
+        with self._db.session() as session:
+            stmt = select(InboundText).order_by(InboundText.received_at.desc())
+            if phone:
+                stmt = stmt.where(InboundText.from_number == phone)
+            rows = session.scalars(stmt.limit(limit).offset(offset)).all()
+            return [row_to_dict(row) for row in rows]

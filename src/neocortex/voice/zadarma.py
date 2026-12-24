@@ -15,12 +15,18 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
 
-from workers import Response, fetch
+from pydantic import ValidationError
 
-from neocortex.db.d1 import D1
+from starlette.responses import Response
+from workers import fetch
+
+from neocortex.api.forms import read_form_pairs
+from neocortex.api.responses import json_response
 from neocortex.db.repos.inbound_texts import InboundTextsRepo
 from neocortex.db.repos.runtime_settings import RuntimeSettingsRepo
+from neocortex.db.session import Database
 from neocortex.voice.phone import to_e164_loose
+from neocortex.voice.schemas import ZadarmaBalance, ZadarmaSmsFields
 
 _log = logging.getLogger(__name__)
 
@@ -29,12 +35,8 @@ CACHE_KEY = "zadarma_cost_cache"
 CACHE_TTL_MS = 12 * 60 * 1000
 
 
-def _json_response(body: dict[str, Any], status: int = 200) -> Response:
-    return Response(
-        json.dumps(body),
-        status=status,
-        headers={"content-type": "application/json"},
-    )
+class DuplicateZadarmaField(ValueError):
+    """Raised when a webhook payload repeats a field name."""
 
 
 def verify_zadarma_signature(
@@ -79,6 +81,59 @@ def _first_string(*values: Any) -> str:
     return ""
 
 
+def _signed_text(value: Any) -> str:
+    """SMS number or text from the signed result. Numbers become strings."""
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if value != value:
+            return ""
+        if value.is_integer():
+            return str(int(value))
+        return str(value)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return ""
+
+
+def _sms_event(nested: dict[str, Any], fields: dict[str, Any]) -> str:
+    """Signed `event` wins. Unsigned top-level `event` only when result has none."""
+    signed = nested.get("event")
+    if isinstance(signed, str) and signed.strip():
+        return signed.strip().upper()
+    if signed not in (None, ""):
+        return ""
+    return _first_string(fields.get("event")).upper()
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for key, value in pairs:
+        name = str(key)
+        if name in fields:
+            raise DuplicateZadarmaField(name)
+        fields[name] = value
+    return fields
+
+
+def _sms_fields(data: dict[str, Any]) -> dict[str, Any]:
+    """Coerce known SMS keys through `ZadarmaSmsFields` and keep the rest."""
+    try:
+        parsed = ZadarmaSmsFields.model_validate(data)
+    except ValidationError:
+        return data
+    merged = dict(data)
+    for key in ("event", "caller_id", "caller_did", "destination", "text", "message"):
+        original = data.get(key)
+        if key not in data or isinstance(original, str):
+            merged[key] = getattr(parsed, key)
+    if parsed.result is not None:
+        merged["result"] = parsed.result
+    return merged
+
+
 def _header(request: Any, name: str) -> str | None:
     headers = getattr(request, "headers", None)
     if headers is None:
@@ -111,19 +166,31 @@ def _zd_echo(request: Any) -> str | None:
     return vals[0] if vals else ""
 
 
+async def _request_text(request: Any) -> str:
+    body = getattr(request, "body", None)
+    if callable(body):
+        raw = await body()
+        if isinstance(raw, (bytes, bytearray)):
+            return bytes(raw).decode("utf-8", "replace").removeprefix("\ufeff")
+        return str(raw or "")
+    text = getattr(request, "text", None)
+    if callable(text):
+        return str(await text() or "")
+    return ""
+
+
 async def read_zadarma_payload(
     request: Any,
 ) -> tuple[dict[str, Any], str]:
     """Return `(fields, result_raw)` from JSON or form body."""
     content_type = (_header(request, "content-type") or "").lower()
     if "json" in content_type:
-        json_method = getattr(request, "json", None)
-        if callable(json_method):
-            body = await json_method()
-        else:
-            body = json.loads(await request.text())
+        body = json.loads(
+            await _request_text(request), object_pairs_hook=_unique_fields
+        )
         if not isinstance(body, dict):
             body = {}
+        body = _sms_fields(body)
         result = body.get("result")
         if isinstance(result, str):
             result_raw = result
@@ -133,47 +200,22 @@ async def read_zadarma_payload(
             result_raw = ""
         return body, result_raw
 
-    form_method = getattr(request, "form_data", None) or getattr(
-        request, "formData", None
-    )
-    fields: dict[str, Any] = {}
-    result_raw = ""
-    if callable(form_method):
-        form = await form_method()
-        entries = getattr(form, "entries", None)
-        if callable(entries):
-            for key, value in entries():
-                if isinstance(value, str):
-                    fields[str(key)] = value
-        elif isinstance(form, dict):
-            for key, value in form.items():
-                if isinstance(value, str):
-                    fields[str(key)] = value
-        getter = getattr(form, "get", None)
-        if callable(getter):
-            result_raw = str(getter("result") or "")
-        else:
-            result_raw = str(fields.get("result") or "")
-    return fields, result_raw
+    pairs = await read_form_pairs(request)
+    fields = _unique_fields(pairs)
+    result_raw = str(fields.get("result") or "")
+    return _sms_fields(fields), result_raw
 
 
 def extract_sms(
     fields: dict[str, Any],
 ) -> dict[str, str] | None:
     nested = _parse_result(fields.get("result"))
-    event = _first_string(fields.get("event"), nested.get("event")).upper()
-    from_n = _first_string(fields.get("caller_id"), nested.get("caller_id"))
-    to_n = _first_string(
-        fields.get("caller_did"),
-        nested.get("caller_did"),
-        nested.get("destination"),
+    event = _sms_event(nested, fields)
+    from_n = _signed_text(nested.get("caller_id"))
+    to_n = _signed_text(nested.get("caller_did")) or _signed_text(
+        nested.get("destination")
     )
-    body = _first_string(
-        fields.get("text"),
-        fields.get("message"),
-        nested.get("text"),
-        nested.get("message"),
-    )
+    body = _signed_text(nested.get("text")) or _signed_text(nested.get("message"))
     if not from_n or not to_n or not body:
         return None
     return {"event": event, "from": from_n, "to": to_n, "body": body}
@@ -184,46 +226,48 @@ async def handle_zadarma_webhook(request: Any, env: Any) -> Response:
     echo = _zd_echo(request)
     if echo is not None:
         return Response(
-            echo,
-            headers={"content-type": "text/plain; charset=utf-8"},
+            content=echo,
+            media_type="text/plain; charset=utf-8",
         )
 
     method = (getattr(request, "method", None) or "GET").upper()
     if method != "POST":
-        return _json_response({"detail": "method not allowed"}, status=405)
+        return json_response({"detail": "method not allowed"}, status=405)
 
     secret = getattr(env, "ZADARMA_API_SECRET", "") or ""
-    fields, result_raw = await read_zadarma_payload(request)
+    try:
+        fields, result_raw = await read_zadarma_payload(request)
+    except (DuplicateZadarmaField, json.JSONDecodeError):
+        return json_response({"detail": "unauthorized"}, status=401)
     signature = _header(request, "Signature")
     if not verify_zadarma_signature(secret, result_raw, signature):
-        return _json_response({"detail": "unauthorized"}, status=401)
+        return json_response({"detail": "unauthorized"}, status=401)
 
-    event = _first_string(
-        fields.get("event"), _parse_result(fields.get("result")).get("event")
-    ).upper()
+    nested = _parse_result(fields.get("result"))
+    event = _sms_event(nested, fields)
     if event and event != "SMS":
-        return _json_response({"ok": True, "ignored": event})
+        return json_response({"ok": True, "ignored": event})
 
     sms = extract_sms(fields)
     if not sms or (sms["event"] and sms["event"] != "SMS"):
-        return _json_response({"ok": True, "ignored": event or "empty"})
+        return json_response({"ok": True, "ignored": event or "empty"})
 
     from_parsed = to_e164_loose(sms["from"])
     to_parsed = to_e164_loose(sms["to"])
     if not from_parsed.get("ok") or not to_parsed.get("ok"):
-        return _json_response({"detail": "invalid phone"}, status=400)
+        return json_response({"detail": "invalid phone"}, status=400)
 
     db_binding = getattr(env, "DB", None)
     if db_binding is None:
-        return _json_response({"detail": "DB binding missing"}, status=503)
+        return json_response({"detail": "DB binding missing"}, status=503)
 
-    saved = await InboundTextsRepo(D1(db_binding)).create(
+    saved = await InboundTextsRepo(Database(db_binding)).create(
         from_number=from_parsed["phone"],
         to_number=to_parsed["phone"],
         body=sms["body"],
         provider="zadarma",
     )
-    return _json_response(
+    return json_response(
         {"ok": True, "inserted": saved["inserted"], "id": saved["id"]}
     )
 
@@ -280,9 +324,10 @@ async def _zadarma_get(
 def _parse_balance(body: dict[str, Any] | None) -> dict[str, Any]:
     if not body:
         return {"balance": None, "currency": "USD"}
-    currency = body.get("currency")
+    parsed = ZadarmaBalance.model_validate(body)
+    currency = parsed.currency
     return {
-        "balance": _money_of(body.get("balance")),
+        "balance": _money_of(parsed.balance),
         "currency": currency if isinstance(currency, str) and currency else "USD",
     }
 
@@ -360,7 +405,7 @@ async def get_cached_zadarma_cost(
     db_binding = getattr(env, "DB", None)
     cached: dict[str, Any] | None = None
     if db_binding is not None:
-        raw = await RuntimeSettingsRepo(D1(db_binding)).get(CACHE_KEY)
+        raw = await RuntimeSettingsRepo(Database(db_binding)).get(CACHE_KEY)
         cached = _read_cache(raw)
         if cached and _cache_fresh(cached, range_["key"]):
             return {
@@ -400,7 +445,7 @@ async def get_cached_zadarma_cost(
             "currency": balance["currency"],
         }
         if db_binding is not None:
-            await RuntimeSettingsRepo(D1(db_binding)).set(
+            await RuntimeSettingsRepo(Database(db_binding)).set(
                 CACHE_KEY, json.dumps(next_row)
             )
         return {

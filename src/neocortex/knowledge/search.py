@@ -19,11 +19,17 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from neocortex.db.d1 import _to_py
 from neocortex.db.repos.chunks import ChunksRepo
 from neocortex.db.session import Database
 from neocortex.knowledge.embeddings import embed_texts
 from neocortex.knowledge.schemas import VectorizeMatch, VectorizeMetadata, VectorizeQueryResult
+
+def _to_py(value: Any) -> Any:
+    to_py = getattr(value, "to_py", None)
+    if callable(to_py):
+        return to_py()
+    return value
+
 
 NO_COMPANY_INFO = "No approved company information found."
 

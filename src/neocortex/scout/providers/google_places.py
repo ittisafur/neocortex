@@ -31,6 +31,11 @@ from workers import fetch
 from neocortex.scout.free_tier import FreeTierExhausted, spend
 from neocortex.scout.geo import country_name
 from neocortex.scout.normalize import normalize_domain
+from neocortex.scout.pipeline_schemas import (
+    GOOGLE_PLACE_ADAPTER,
+    GOOGLE_SEARCH_ADAPTER,
+    GooglePlacesSearchResponse,
+)
 
 TEXT_SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
 PLACE_DETAILS_URL = "https://places.googleapis.com/v1/places"
@@ -79,47 +84,62 @@ _PAGE_SIZE = 20
 _MAX_PAGES = 3
 
 
-def _component(place: dict, type_: str, prefer_short: bool = False) -> str:
-    for candidate in place.get("addressComponents") or []:
-        if type_ in (candidate.get("types") or []):
+def _component(components: Any, type_: str, prefer_short: bool = False) -> str:
+    for candidate in components or []:
+        types = candidate.types if hasattr(candidate, "types") else candidate.get("types")
+        if type_ in (types or []):
+            short = (
+                candidate.shortText
+                if hasattr(candidate, "shortText")
+                else candidate.get("shortText")
+            )
+            long = (
+                candidate.longText
+                if hasattr(candidate, "longText")
+                else candidate.get("longText")
+            )
             if prefer_short:
-                return candidate.get("shortText") or candidate.get("longText") or ""
-            return candidate.get("longText") or candidate.get("shortText") or ""
+                return short or long or ""
+            return long or short or ""
     return ""
 
 
 def map_place(place: dict, industry_fallback: str) -> dict:
     """Port of `mapPlace`. Returns `{}` (falsy) if `place` is missing
     `id`/`displayName.text`, mirroring the TS `null` return."""
-    display_name = place.get("displayName") or {}
-    name = display_name.get("text") or ""
-    if not place.get("id") or not name:
+    if not isinstance(place, dict):
+        place.get("displayName")
+    parsed = GOOGLE_PLACE_ADAPTER.validate_python(place)
+    display_name = parsed.displayName
+    name = (display_name.text if display_name is not None else "") or ""
+    if not parsed.id or not name:
         return {}
 
-    website_url = place.get("websiteUri") or ""
-    location = place.get("location") or {}
+    website_url = parsed.websiteUri or ""
+    location = parsed.location
+    components = parsed.addressComponents
     return {
         "provider": "google_places",
-        "provider_record_id": place["id"],
+        "provider_record_id": parsed.id,
         "name": name,
-        "address": place.get("formattedAddress") or "",
-        "city": _component(place, "locality") or _component(place, "postal_town"),
-        "state": _component(place, "administrative_area_level_1", prefer_short=True),
-        "country": _component(place, "country", prefer_short=True),
-        "postal_code": _component(place, "postal_code"),
-        "latitude": location.get("latitude") or 0,
-        "longitude": location.get("longitude") or 0,
-        "phone": place.get("nationalPhoneNumber") or "",
+        "address": parsed.formattedAddress or "",
+        "city": _component(components, "locality") or _component(components, "postal_town"),
+        "state": _component(components, "administrative_area_level_1", prefer_short=True),
+        "country": _component(components, "country", prefer_short=True),
+        "postal_code": _component(components, "postal_code"),
+        "latitude": location.latitude if location is not None else 0,
+        "longitude": location.longitude if location is not None else 0,
+        "phone": parsed.nationalPhoneNumber or "",
         "website_url": website_url,
         "domain": normalize_domain(website_url),
         "industry": industry_fallback,
-        "types": place.get("types") or [],
-        "business_status": place.get("businessStatus") or "",
-        "google_maps_uri": place.get("googleMapsUri") or "",
-        "rating": place.get("rating") or 0,
-        "review_count": place.get("userRatingCount") or 0,
-        "photo_count": len(place.get("photos") or []),
-        "raw_reference": place["id"],
+        "types": parsed.types or [],
+        "business_status": parsed.businessStatus or "",
+        "google_maps_uri": parsed.googleMapsUri or "",
+        "rating": parsed.rating or 0,
+        "review_count": parsed.userRatingCount or 0,
+        "photo_count": len(parsed.photos or []),
+        "raw_reference": parsed.id,
     }
 
 
@@ -228,7 +248,7 @@ class GooglePlacesProvider:
                         return _pick_businesses(by_city, max_results * 2)
                     raise
                 data = await self._search_page(body)
-                for place in data.get("places") or []:
+                for place in data.places or []:
                     mapped = map_place(place, industry)
                     if not mapped:
                         continue
@@ -241,7 +261,7 @@ class GooglePlacesProvider:
                     city_rows.append(mapped)
                     if int(mapped.get("review_count") or 0) <= _SMALL_REVIEW_MAX:
                         small += 1
-                next_token = data.get("nextPageToken") or ""
+                next_token = data.nextPageToken or ""
                 if not next_token or small >= share:
                     break
                 body = {**body, "pageToken": next_token}
@@ -251,7 +271,7 @@ class GooglePlacesProvider:
         # Same pages as a run of `max_results`; extras are spares for blocked sites.
         return _pick_businesses(by_city, max_results * 2)
 
-    async def _search_page(self, body: dict[str, Any]) -> dict[str, Any]:
+    async def _search_page(self, body: dict[str, Any]) -> GooglePlacesSearchResponse:
         response = await fetch(
             TEXT_SEARCH_URL,
             method="POST",
@@ -265,7 +285,10 @@ class GooglePlacesProvider:
         if not (200 <= response.status < 300):
             text = await response.text()
             raise RuntimeError(f"Google Places search failed ({response.status}): {text}")
-        return await response.json()
+        data = await response.json()
+        if not isinstance(data, dict):
+            data.get("places")
+        return GOOGLE_SEARCH_ADAPTER.validate_python(data)
 
     async def get_business_details(self, provider_record_id: str) -> dict:
         """Port of `getBusinessDetails`. Returns `{}` on a 404 (mirroring

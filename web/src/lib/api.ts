@@ -1,5 +1,7 @@
 /** Same-origin fetch wrapper with session cookies. */
 
+import { demoAwareMessage } from "@/lib/demo";
+
 const BASE = "";
 
 export class ApiError extends Error {
@@ -48,8 +50,10 @@ async function request<T = unknown>(path: string, options: ApiOptions = {}): Pro
     let message = `Request failed (${res.status})`;
     if (typeof parsed === "object" && parsed !== null) {
       const obj = parsed as { error?: unknown; detail?: unknown };
-      if (typeof obj.error === "string" && obj.error) message = obj.error;
-      else if (typeof obj.detail === "string" && obj.detail) message = obj.detail;
+      if (typeof obj.error === "string" && obj.error) message = demoAwareMessage(obj.error);
+      else if (typeof obj.detail === "string" && obj.detail) {
+        message = demoAwareMessage(obj.detail);
+      }
     }
     throw new ApiError(res.status, message, parsed);
   }

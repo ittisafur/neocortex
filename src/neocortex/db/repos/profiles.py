@@ -4,7 +4,7 @@ for schema.
 Ported from `atlas-legacy/src/db/profiles.ts` (`mapProfile`/`createProfile`/
 `updateProfile`/`deleteProfile`), adapted to this schema's "never NULL"
 convention (every optional column is `NOT NULL DEFAULT ''`/`DEFAULT 0`, see
-the migration's header comment and `neocortex.db.d1`'s `D1Error` docstring) —
+the migration's header comment) —
 so every optional parameter here defaults to `""`/`[]`, never `None`.
 """
 
@@ -15,13 +15,10 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import create_engine, delete, select, update
-from sqlalchemy.engine import Engine
-from sqlalchemy.pool import StaticPool
+from sqlalchemy import delete, select, update
 
-from neocortex.db.d1 import D1
 from neocortex.db.models import CompanyProfile, Icp, KnowledgeChunk, KnowledgeDocument
-from neocortex.db.session import Database, as_database, row_to_dict
+from neocortex.db.session import Database, row_to_dict
 from neocortex.knowledge.schemas import (
     DEFAULT_PROFILE_KIND,
     PROFILE_KINDS,
@@ -60,36 +57,6 @@ _STRING_FIELDS = (
 )
 
 
-def bind_database(db: Any) -> Database:
-    """Accept `Database`, `D1`, a raw binding, or a sqlite test fake with `_conn`.
-
-    Kept until scout `FakeD1` exposes `sqlalchemy_engine`. Bindings that
-    implement `prepare()` keep the production D1 dialect.
-    """
-    target = db._db if isinstance(db, D1) else db
-    if (
-        not isinstance(target, Database)
-        and not isinstance(target, Engine)
-        and getattr(target, "sqlalchemy_engine", None) is None
-        and getattr(target, "_conn", None) is not None
-        and getattr(target, "prepare", None) is None
-    ):
-        conn = target._conn
-        engine = create_engine(
-            "sqlite://",
-            creator=lambda: conn,
-            poolclass=StaticPool,
-            isolation_level="AUTOCOMMIT",
-            hide_parameters=True,
-        )
-        engine.dialect.insert_returning = False
-        engine.dialect.update_returning = False
-        engine.dialect.delete_returning = False
-        engine.dialect.use_insertmanyvalues = False
-        target.sqlalchemy_engine = engine
-    return as_database(db)
-
-
 def _map_row(row: dict[str, Any]) -> dict[str, Any]:
     """Convert a raw `company_profiles` row into the public dict shape:
     `<field>_json` columns are parsed into `<field>` keys holding real
@@ -108,7 +75,7 @@ def _profile_dict(row: CompanyProfile) -> dict[str, Any]:
 
 class ProfilesRepo:
     def __init__(self, db: Any) -> None:
-        self._db = bind_database(db)
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def list(self) -> list[dict[str, Any]]:
         """All profiles, newest `updated_at` first."""
@@ -271,6 +238,5 @@ __all__ = [
     "DEFAULT_PROFILE_KIND",
     "PROFILE_KINDS",
     "ProfilesRepo",
-    "bind_database",
     "normalize_kind",
 ]

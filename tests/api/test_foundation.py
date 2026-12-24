@@ -15,7 +15,7 @@ from neocortex.api.app import app
 from neocortex.api.deps import require_operator
 from neocortex.api.errors import ErrorStyle, domain_router
 from neocortex.auth.sessions import new_expiry
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.sessions import SessionsRepo
 from neocortex.db.repos.users import UsersRepo
 from support import call
@@ -140,7 +140,7 @@ def _auth_headers(env: FakeEnv) -> dict[str, str]:
 
 
 async def _admin_cookie(env: FakeEnv) -> str:
-    db = D1(env.DB)
+    db = Database(env.DB)
     users = UsersRepo(db)
     sessions = SessionsRepo(db)
     await users.create(

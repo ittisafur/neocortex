@@ -17,7 +17,11 @@ can still resolve to a private/metadata address at request time.
 
 from __future__ import annotations
 
+import ipaddress
 from urllib.parse import urlsplit, urlunsplit
+
+_NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
+_SIXTO4 = ipaddress.IPv6Network("2002::/16")
 
 BLOCKED_HOSTNAMES = {
     "localhost",
@@ -49,7 +53,36 @@ def _is_private_ipv4(hostname: str) -> bool:
     return False
 
 
+def _literal_ip(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(hostname)
+    except ValueError:
+        return None
+
+
+def _embedded_ipv4(ip: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
+    mapped = ip.ipv4_mapped
+    if mapped is not None:
+        return mapped
+    packed = int(ip)
+    # Deprecated IPv4-compatible form ::a.b.c.d, excluding :: and ::1.
+    if 1 < packed < 2**32:
+        return ipaddress.IPv4Address(packed)
+    if ip in _NAT64:
+        return ipaddress.IPv4Address(packed & 0xFFFFFFFF)
+    if ip in _SIXTO4:
+        return ipaddress.IPv4Address((packed >> 80) & 0xFFFFFFFF)
+    return None
+
+
 def _is_private_ipv6(hostname: str) -> bool:
+    parsed = _literal_ip(hostname)
+    if isinstance(parsed, ipaddress.IPv6Address):
+        embedded = _embedded_ipv4(parsed)
+        if embedded is not None:
+            return _is_private_ipv4(str(embedded))
+        # Unspecified (::), loopback, ULA, link-local, NAT64-local, Teredo, reserved.
+        return not parsed.is_global or parsed.is_reserved or parsed.is_multicast
     h = hostname.lower()
     return (
         h in ("::1", "0:0:0:0:0:0:0:1")

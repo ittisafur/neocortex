@@ -10,23 +10,21 @@ one-off `/api/spike/workflow` endpoint into a reusable pattern:
     GET  /api/jobs/{id}    -> looks up the job, and if it has a live
                               Workflow instance, refreshes its status from
                               the Workflow binding before responding.
-
-Only this module (within `neocortex.jobs`) imports `neocortex.db.d1` /
-`neocortex.db.repos.jobs` — kept lightweight beyond those in-repo imports.
 """
 
 from __future__ import annotations
 
 import json
+from typing import Any
 
-from fastapi import Depends, Request
+from fastapi import Request
 from starlette.responses import Response
 
-from neocortex.api.deps import get_db, get_env, require_operator
+from neocortex.api.deps import get_env, require_operator
 from neocortex.api.errors import ErrorStyle, domain_router
 from neocortex.api.responses import json_response
-from neocortex.db.d1 import D1, _to_py
 from neocortex.db.repos.jobs import JobsRepo
+from neocortex.db.session import Database
 
 # Maps a job `type` string to the `env` attribute name of the Workflow
 # binding that runs it. Atlas/Scout/Voice phases will add their own entries
@@ -63,10 +61,15 @@ router = domain_router(
 )
 
 
+def _to_py(value: Any) -> Any:
+    to_py = getattr(value, "to_py", None)
+    if callable(to_py):
+        return to_py()
+    return value
+
+
 @router.post("/api/jobs/spike")
-async def create_spike_job(
-    request: Request, db: D1 = Depends(get_db)
-) -> Response:
+async def create_spike_job(request: Request) -> Response:
     """Demonstrates the harness end-to-end for the `spike` job type."""
     env = get_env(request)
     if not hasattr(env, "SPIKE_WORKFLOW"):
@@ -74,7 +77,7 @@ async def create_spike_job(
             {"ok": False, "error": "SPIKE_WORKFLOW binding missing"}, status=503
         )
 
-    jobs = JobsRepo(db)
+    jobs = JobsRepo(Database(env.DB))
     job_id = await jobs.create(type="spike")
 
     instance = await env.SPIKE_WORKFLOW.create()
@@ -127,10 +130,8 @@ async def _live_workflow_status(env, job: dict) -> tuple[str, str]:
 
 
 @router.get("/api/jobs/{job_id}")
-async def get_job(
-    job_id: str, request: Request, db: D1 = Depends(get_db)
-) -> Response:
-    jobs = JobsRepo(db)
+async def get_job(job_id: str, request: Request) -> Response:
+    jobs = JobsRepo(Database(get_env(request).DB))
     job = await jobs.get(job_id)
     if job is None:
         return json_response({"ok": False, "error": "not found"}, status=404)

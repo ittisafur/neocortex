@@ -11,7 +11,7 @@ import pytest
 import neocortex.scout.providers.apify as apify
 import neocortex.scout.providers.foursquare as foursquare
 import neocortex.scout.providers.geoapify as geoapify
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.scout.enrichment.types import ProviderRotateError
 from neocortex.scout.free_tier import FreeTierExhausted
 from neocortex.scout.providers.google_places import map_place
@@ -107,9 +107,12 @@ def _env(**attrs):
 
 
 async def _booked(env):
-    rows = await D1(env.DB).all(
-        "SELECT credits_used FROM provider_usage WHERE operation = 'free_tier' ORDER BY rowid"
-    )
+    rows = [
+        dict(r)
+        for r in env.DB._conn.execute(
+            "SELECT credits_used FROM provider_usage WHERE operation = 'free_tier' ORDER BY rowid"
+        ).fetchall()
+    ]
     return [row["credits_used"] for row in rows]
 
 

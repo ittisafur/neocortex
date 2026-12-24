@@ -13,9 +13,17 @@ from urllib.parse import urlencode, urlsplit
 
 from workers import fetch
 
+from neocortex.obs import error_text
 from neocortex.scout.enrichment.provider_throttle import create_provider_throttle
 from neocortex.scout.enrichment.types import ProviderRotateError, error_detail
 from neocortex.scout.free_tier import is_configured, secret, spend, void_rejected
+from neocortex.scout.pipeline_schemas import (
+    BRAVE_SEARCH_ADAPTER,
+    EXA_SEARCH_ADAPTER,
+    SERPAPI_SEARCH_ADAPTER,
+    SERPER_SEARCH_ADAPTER,
+    TAVILY_SEARCH_ADAPTER,
+)
 
 # No provider charges more for ten results than for one; Exa does above ten.
 MAX_RESULTS = 10
@@ -99,7 +107,14 @@ async def _request(
         raise ProviderRotateError(f"{provider} sent an unreadable response") from None
     if not isinstance(data, dict):
         raise ProviderRotateError(f"{provider} sent an unexpected response")
-    return data
+    adapters = {
+        "exa": EXA_SEARCH_ADAPTER,
+        "tavily": TAVILY_SEARCH_ADAPTER,
+        "brave": BRAVE_SEARCH_ADAPTER,
+        "serpapi": SERPAPI_SEARCH_ADAPTER,
+        "serper": SERPER_SEARCH_ADAPTER,
+    }
+    return adapters[provider].validate_python(data)
 
 
 def _with_site(query: str, site: str) -> str:
@@ -126,7 +141,7 @@ async def search_exa(env: Any, query: str, limit: int, site: str) -> list[dict[s
         headers={"x-api-key": key, "Content-Type": "application/json"},
         body=json.dumps(body),
     )
-    return _results(data.get("results"), "url", "highlights", limit)
+    return _results(data.results, "url", "highlights", limit)
 
 
 async def search_tavily(env: Any, query: str, limit: int, site: str) -> list[dict[str, str]]:
@@ -149,7 +164,7 @@ async def search_tavily(env: Any, query: str, limit: int, site: str) -> list[dic
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
         body=json.dumps(body),
     )
-    return _results(data.get("results"), "url", "content", limit)
+    return _results(data.results, "url", "content", limit)
 
 
 async def search_brave(env: Any, query: str, limit: int, site: str) -> list[dict[str, str]]:
@@ -171,8 +186,8 @@ async def search_brave(env: Any, query: str, limit: int, site: str) -> list[dict
         method="GET",
         headers={"X-Subscription-Token": key, "Accept": "application/json"},
     )
-    web = data.get("web")
-    rows = web.get("results") if isinstance(web, dict) else None
+    web = data.web
+    rows = web.results if web is not None else None
     return _results(rows, "url", "description", limit)
 
 
@@ -189,7 +204,7 @@ async def search_serpapi(env: Any, query: str, limit: int, site: str) -> list[di
         method="GET",
     )
     # An empty search is a 200 with an `error` text and no `organic_results`.
-    return _results(data.get("organic_results"), "link", "snippet", limit)
+    return _results(data.organic_results, "link", "snippet", limit)
 
 
 async def search_serper(env: Any, query: str, limit: int, site: str) -> list[dict[str, str]]:
@@ -204,7 +219,7 @@ async def search_serper(env: Any, query: str, limit: int, site: str) -> list[dic
         headers={"X-API-KEY": key, "Content-Type": "application/json"},
         body=json.dumps({"q": _with_site(query, site)}),
     )
-    return _results(data.get("organic"), "link", "snippet", limit)
+    return _results(data.organic, "link", "snippet", limit)
 
 
 # In the order they are tried.
@@ -254,7 +269,7 @@ async def web_search(
         try:
             return name, await PROVIDERS[name](env, query, limit, site)
         except ProviderRotateError as error:
-            reasons.append(str(error)[:160])
+            reasons.append(error_text(error)[:160])
             cooldown = _cooldown_seconds(name, error.status)
             if cooldown:
                 await throttle.mark_cooldown(name, cooldown)

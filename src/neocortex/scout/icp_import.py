@@ -13,48 +13,34 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from neocortex.db.d1 import D1
 from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.db.repos.icps import IcpsRepo
+from neocortex.db.session import Database
 from neocortex.scout.geo import to_iso2
+from neocortex.scout.schemas import IcpBody, IcpGeographyHint
 
 _DEFAULT_INDUSTRY = "Local Services"
 _DEFAULT_MAX_RESULTS = 40
 _MAX_RESULTS_CEILING = 200
 
 
-def _geography_from_icp(icp_body: dict[str, Any]) -> dict[str, Any]:
+def _geography_from_icp(icp_body: dict[str, Any] | IcpBody) -> dict[str, Any]:
     """Port of `geographyFromIcp` in lead-gen `icp-import.ts`."""
-    geos = icp_body.get("geographies") or []
-    if not isinstance(geos, list):
-        geos = []
+    parsed = icp_body if isinstance(icp_body, IcpBody) else IcpBody.model_validate(
+        icp_body if isinstance(icp_body, dict) else {}
+    )
+    geos: list[IcpGeographyHint] = parsed.geographies
     country = "US"
     for g in geos:
-        if isinstance(g, dict) and g.get("country"):
-            raw = str(g["country"])
+        if g.country:
+            raw = g.country
             # ICPs carry names like "Bangladesh"; campaigns store ISO-2.
             country = to_iso2(raw) or raw
             break
-    states = list(
-        dict.fromkeys(
-            str(g["state"])
-            for g in geos
-            if isinstance(g, dict) and g.get("state")
-        )
-    )
-    cities = list(
-        dict.fromkeys(
-            str(g["city"])
-            for g in geos
-            if isinstance(g, dict) and g.get("city")
-        )
-    )
+    states = list(dict.fromkeys(g.state for g in geos if g.state))
+    cities = list(dict.fromkeys(g.city for g in geos if g.city))
     geography: dict[str, Any] = {"country": country, "states": states, "cities": cities}
-    city_states = {
-        str(g["city"]): str(g["state"])
-        for g in geos
-        if isinstance(g, dict) and g.get("city") and g.get("state")
-    }
+    city_states = {g.city: g.state for g in geos if g.city and g.state}
     if city_states:
         geography["city_states"] = city_states
     return geography
@@ -62,34 +48,27 @@ def _geography_from_icp(icp_body: dict[str, Any]) -> dict[str, Any]:
 
 def _industries_from_icp(icp_row: dict[str, Any]) -> list[str]:
     """Port of `industriesFromIcp` — merge discovery hints + target industries."""
-    body = icp_row.get("icp") or {}
-    if not isinstance(body, dict):
-        body = {}
-    hints = body.get("discovery_hints") or {}
-    if not isinstance(hints, dict):
-        hints = {}
-    hint_industries = hints.get("industries") or []
-    targets = body.get("target_industries") or []
-    if not isinstance(hint_industries, list):
-        hint_industries = []
-    if not isinstance(targets, list):
-        targets = []
+    raw = icp_row.get("icp") if isinstance(icp_row.get("icp"), dict) else {}
+    body = IcpBody.model_validate(raw)
     merged = [
         s.strip()
-        for s in [*hint_industries, *targets]
-        if isinstance(s, str) and s.strip()
+        for s in [*body.discovery_hints.industries, *body.target_industries]
+        if s.strip()
     ]
     return list(dict.fromkeys(merged)) if merged else [_DEFAULT_INDUSTRY]
 
 
-def _max_results_from_icp(icp_body: dict[str, Any], override: int | None) -> int:
+def _max_results_from_icp(
+    icp_body: dict[str, Any] | IcpBody, override: int | None
+) -> int:
     if override is not None:
         return max(1, min(int(override), _MAX_RESULTS_CEILING))
-    hints = icp_body.get("discovery_hints") or {}
-    if isinstance(hints, dict):
-        raw = hints.get("max_results_per_campaign")
-        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
-            return min(raw, _MAX_RESULTS_CEILING)
+    parsed = icp_body if isinstance(icp_body, IcpBody) else IcpBody.model_validate(
+        icp_body if isinstance(icp_body, dict) else {}
+    )
+    raw = parsed.discovery_hints.max_results_per_campaign
+    if raw is not None:
+        return min(raw, _MAX_RESULTS_CEILING)
     return _DEFAULT_MAX_RESULTS
 
 
@@ -123,7 +102,7 @@ async def create_campaign_from_icp(
     Requires `status == "approved"` unless `allow_draft=True` (draft only).
     Raises `ValueError` on missing ICP or disallowed status.
     """
-    db = D1(env.DB)
+    db = Database(env.DB)
     icps = IcpsRepo(db)
     row = await icps.get(icp_id)
     if row is None:
@@ -137,7 +116,8 @@ async def create_campaign_from_icp(
     else:
         raise ValueError("Only approved ICPs can be imported (pass allow_draft=True for drafts)")
 
-    icp_body = row.get("icp") if isinstance(row.get("icp"), dict) else {}
+    icp_raw = row.get("icp") if isinstance(row.get("icp"), dict) else {}
+    icp_body = IcpBody.model_validate(icp_raw)
     industries = _industries_from_icp(row)
     chosen_industry = (industry or industries[0])[:120]
     title = (row.get("title") or "Atlas ICP").strip() or "Atlas ICP"
@@ -165,7 +145,7 @@ async def create_campaign_from_icp(
         geography=campaign_geography,
         filters=campaign_filters,
         atlas_icp_id=row["id"],
-        atlas_icp_json=json.dumps(icp_body),
+        atlas_icp_json=json.dumps(icp_raw),
         atlas_profile_id=row.get("profile_id") or "",
         autopilot_enabled=autopilot_enabled,
         autopilot_target_leads=autopilot_target_leads,

@@ -1,9 +1,5 @@
 """Operator voice HTTP APIs — port of sales-agent `/api/call*` desk routes.
 
-Wire in `src/entry.py` (lazy import, do not eager-load):
-
-    from neocortex.voice.routes import handle as handle_voice
-
 Auth: Bearer AGENT_API_TOKEN or SCOUT_API_TOKEN, or desk session cookie
 (`session` via `neocortex.auth`). POST `/api/call-tasks` prefers machine
 Bearer (Scout handoff); other `/api/*` accept either.
@@ -17,15 +13,25 @@ import json
 import random
 import re
 from typing import Any
-from urllib.parse import parse_qs, urlparse
 
-from workers import Response
+from fastapi import APIRouter, Depends, Request
+from starlette.responses import Response
 
-from neocortex.auth.middleware import machine_auth_ok, require_operator_auth
-from neocortex.db.d1 import D1
+from neocortex.api.deps import (
+    get_db,
+    get_env,
+    json_body,
+    query_model,
+    require_machine,
+    require_operator,
+    viewer_scope,
+)
+from neocortex.api.errors import ApiError, ErrorStyle, domain_router
+from neocortex.api.responses import json_response, stream_response
 from neocortex.db.repos.appointments import AppointmentsRepo
 from neocortex.db.repos.call_logs import CallLogsRepo
 from neocortex.db.repos.call_tasks import CallTasksRepo
+from neocortex.db.session import Database
 from neocortex.scout.compliance import CallBlockedError, can_ai_call
 from neocortex.db.repos.error_logs import ErrorLogsRepo
 from neocortex.db.repos.inbound_texts import InboundTextsRepo
@@ -33,6 +39,7 @@ from neocortex.db.repos.latency_metrics import LatencyMetricsRepo
 from neocortex.db.repos.profiles import ProfilesRepo
 from neocortex.db.repos.recordings import RecordingsRepo
 from neocortex.db.repos.runtime_settings import RuntimeSettingsRepo
+from neocortex.obs import error_text, log_error
 from neocortex.voice.dispatch import (
     configured,
     count_active_rooms,
@@ -69,6 +76,22 @@ from neocortex.voice.internal_routes import (
 )
 from neocortex.voice.livekit_jwt import room_join_token
 from neocortex.voice.phone import to_e164, to_e164_loose
+from neocortex.voice.schemas import (
+    CallProgressQuery,
+    CallStatusQuery,
+    CallTasksQuery,
+    CreateCallTaskBody,
+    DispatchCallBody,
+    DropCallBody,
+    PageQuery,
+    PatchCallTaskBody,
+    RecordingFileQuery,
+    RecordingsQuery,
+    SandboxTokenBody,
+    SettingsPatchBody,
+    ShiftQuery,
+    TextsQuery,
+)
 
 _LIVE_ROOM = re.compile(r"^(call-|sandbox-)")
 _CALL_TASK_EDITABLE = frozenset({"queued", "failed"})
@@ -88,43 +111,16 @@ _FINAL_OUTCOMES = frozenset(
     }
 )
 
-def _json(body: Any, status: int = 200) -> Response:
-    return Response(
-        json.dumps(body), status=status, headers={"content-type": "application/json"}
-    )
+_DETAIL = ErrorStyle(shape="detail")
+_DROP_BODY = ErrorStyle(shape="detail", invalid_json_as_empty=True)
 
 
-def _fail(detail: str, status: int = 400) -> Response:
-    return _json({"detail": detail}, status)
+def _fail(detail: str, status: int = 400) -> None:
+    raise ApiError(status, {"detail": detail})
 
 
-async def _read_json_body(request: Any) -> dict[str, Any]:
-    json_method = getattr(request, "json", None)
-    if callable(json_method):
-        data = await json_method()
-        return data if isinstance(data, dict) else {}
-    text = await request.text()
-    if not text:
-        return {}
-    data = json.loads(text)
-    return data if isinstance(data, dict) else {}
-
-
-def _query_param(request: Any, name: str) -> str:
-    url = getattr(request, "url", None)
-    raw = url if isinstance(url, str) else str(url) if url is not None else ""
-    values = parse_qs(urlparse(raw).query).get(name)
-    return values[0] if values else ""
-
-
-def _int_query(request: Any, name: str, default: int) -> int:
-    raw = _query_param(request, name)
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        return default
+def _db(env: Any) -> Database:
+    return Database(env.DB)
 
 
 def _default_timezone(market: str) -> str:
@@ -148,7 +144,7 @@ def catalog_models() -> list[dict[str, str]]:
 async def bangla_blocked(env: Any, language: str | None, market: str | None) -> str:
     if not wants_bangla(language, market):
         return ""
-    state = await get_gates(D1(env.DB))
+    state = await get_gates(_db(env))
     return (
         ""
         if state["bangla_unlocked"]
@@ -156,7 +152,7 @@ async def bangla_blocked(env: Any, language: str | None, market: str | None) -> 
     )
 
 
-async def update_settings(db: D1, env: Any, patch: dict[str, Any]) -> dict[str, Any]:
+async def update_settings(db: Any, env: Any, patch: dict[str, Any]) -> dict[str, Any]:
     current = await get_settings(db, env)
     next_settings = dict(current)
     for key in SETTING_KEYS:
@@ -191,7 +187,7 @@ async def update_settings(db: D1, env: Any, patch: dict[str, Any]) -> dict[str, 
     return next_settings
 
 
-async def get_slot_value_usd(db: D1) -> float | None:
+async def get_slot_value_usd(db: Any) -> float | None:
     raw = await RuntimeSettingsRepo(db).get("slot_value_usd")
     if not raw:
         return None
@@ -201,7 +197,7 @@ async def get_slot_value_usd(db: D1) -> float | None:
         return None
 
 
-async def set_slot_value_usd(db: D1, value: float | None) -> None:
+async def set_slot_value_usd(db: Any, value: float | None) -> None:
     repo = RuntimeSettingsRepo(db)
     if value is None:
         await repo.set("slot_value_usd", "")
@@ -368,7 +364,7 @@ async def inspect_room(env: Any, room_name: str) -> dict[str, Any]:
 
 
 async def note_operator_drop(env: Any, room: str, write_call_row: bool = False) -> None:
-    db = D1(env.DB)
+    db = _db(env)
     await ErrorLogsRepo(db).create(
         source="worker",
         message=f"Operator dropped {room}",
@@ -426,9 +422,9 @@ async def drop_live_rooms(env: Any, room_filter: str | None = None) -> dict[str,
                 try:
                     await remove_participant(env, name, identity)
                 except Exception as err:
-                    await ErrorLogsRepo(D1(env.DB)).create(
+                    await ErrorLogsRepo(_db(env)).create(
                         source="worker",
-                        message=f"Operator drop remove failed for {identity}: {err}",
+                        message=f"Operator drop remove failed for {identity}: {error_text(err)}",
                         detail=f"room={name}",
                         level="warning",
                     )
@@ -455,9 +451,9 @@ async def drop_live_rooms(env: Any, room_filter: str | None = None) -> dict[str,
                 await note_operator_drop(env, name, False)
             dropped.append(name)
         except Exception as err:
-            await ErrorLogsRepo(D1(env.DB)).create(
+            await ErrorLogsRepo(_db(env)).create(
                 source="worker",
-                message=f"Operator drop failed for {name}: {err}",
+                message=f"Operator drop failed for {name}: {error_text(err)}",
                 detail=f"room={name}",
                 level="warning",
             )
@@ -465,7 +461,7 @@ async def drop_live_rooms(env: Any, room_filter: str | None = None) -> dict[str,
 
 
 async def call_progress(env: Any, phone: str, hint_room: str = "") -> dict[str, Any]:
-    db = D1(env.DB)
+    db = _db(env)
     errors = await ErrorLogsRepo(db).list(page=1, limit=40)
     calls = await CallLogsRepo(db).list(page=1, limit=20)
     latest_call = None
@@ -573,573 +569,585 @@ async def call_progress(env: Any, phone: str, hint_room: str = "") -> dict[str, 
     }
 
 
-# ---------------------------------------------------------------------------
-# handle()
-# ---------------------------------------------------------------------------
+router = APIRouter()
+operator_router = domain_router(
+    errors=_DETAIL,
+    auth=require_operator,
+    dependencies=[Depends(viewer_scope)],
+)
+machine_router = domain_router(errors=_DETAIL, auth=require_machine)
+drop_router = domain_router(
+    errors=_DROP_BODY,
+    auth=require_operator,
+    dependencies=[Depends(viewer_scope)],
+)
 
 
-async def handle(request: Any, env: Any, path: str, method: str) -> Response | None:
-    """Dispatch operator `/api/call*` and related desk routes, or None."""
-    if not _owns(path, method):
-        return None
-
-    # Auth: call-tasks POST = machine Bearer; everything else = machine OR session
-    if path == "/api/call-tasks" and method == "POST":
-        if not machine_auth_ok(request, env):
-            return _fail("unauthorized", 401)
-    else:
-        denied = await require_operator_auth(request, env)
-        if denied is not None:
-            return denied
-
-    db = D1(env.DB)
-
-    if path == "/api/call-tasks" and method == "GET":
-        tasks = await CallTasksRepo(db).list(_int_query(request, "limit", 50))
-        return _json({"tasks": tasks})
-
-    if path == "/api/call-tasks" and method == "POST":
-        return await _handle_create_call_task(request, env, db)
-
-    if path.startswith("/api/call-tasks/") and method == "POST" and path.endswith("/dial"):
-        return await _handle_dial_call_task(env, db, path.split("/")[3] or "")
-
-    if path.startswith("/api/call-tasks/") and method == "PATCH":
-        task_id = _call_task_id_from_path(path)
-        if task_id and "/" not in path[len("/api/call-tasks/") :]:
-            return await _handle_patch_call_task(request, db, task_id)
-
-    if path.startswith("/api/call-tasks/") and method == "POST" and path.endswith("/cancel"):
-        task_id = path.split("/")[3] or ""
-        return await _handle_cancel_call_task(db, task_id)
-
-    if path == "/api/call" and method == "POST":
-        return await _handle_dispatch_call(request, env)
-
-    if path == "/api/call/drop" and method == "POST":
-        return await _handle_drop_call(request, env)
-
-    if path == "/api/call-status" and method == "GET":
-        lk_url, key, secret = lk_creds(env)
-        if not all(configured(v) for v in (lk_url, key, secret)):
-            return _fail("LiveKit credentials not configured", 503)
-        room_name = _query_param(request, "room").strip()
-        if not room_name:
-            return _fail("room required")
-        return _json(await inspect_room(env, room_name))
-
-    if path == "/api/call-progress" and method == "GET":
-        parsed = to_e164(_query_param(request, "phone"))
-        if not parsed["ok"]:
-            return _fail(parsed["error"])
-        return _json(
-            await call_progress(env, parsed["phone"], _query_param(request, "room") or "")
-        )
-
-    if path == "/api/recordings" and method == "GET":
-        room = _query_param(request, "room").strip()
-        raw_phone = _query_param(request, "phone")
-        parsed_phone = to_e164(raw_phone) if raw_phone.strip() else {"ok": False}
-        phone = parsed_phone["phone"] if parsed_phone.get("ok") else raw_phone.strip()
-        items_raw = await RecordingsRepo(db).list(room=room, phone=phone, limit=50)
-        items = [
-            {
-                "kind": classify_recording_key(str(r.get("r2_key") or "")),
-                "key": r.get("r2_key"),
-                "url": f"/api/recordings/file?key={r.get('r2_key')}",
-                "room": r.get("room"),
-            }
-            for r in items_raw
-        ]
-        rooms = [room] if room else ([r.get("room") for r in items_raw if r.get("room")])
-        return _json(
-            {
-                "items": items,
-                "rooms": list(dict.fromkeys(rooms)),
-                "r2": bool(getattr(env, "RECORDINGS", None)),
-                "egress": bool(
-                    getattr(env, "R2_ACCESS_KEY_ID", None)
-                    and getattr(env, "R2_SECRET_ACCESS_KEY", None)
-                ),
-            }
-        )
-
-    if path == "/api/recordings/file" and method == "GET":
-        key = safe_recording_key(_query_param(request, "key") or "")
-        if not key:
-            return _fail("invalid key")
-        bucket = getattr(env, "RECORDINGS", None)
-        if not bucket:
-            return _fail("R2 recordings bucket is not bound", 503)
-        obj = await bucket.get(key)
-        if not obj:
-            return _fail("recording not found — file was never uploaded", 404)
-        content_type = "audio/ogg"
-        meta = getattr(obj, "httpMetadata", None)
-        if meta and getattr(meta, "contentType", None):
-            content_type = meta.contentType
-        body = getattr(obj, "body", obj)
-        return Response(
-            body,
-            headers={
-                "content-type": content_type,
-                "cache-control": "private, max-age=3600",
-            },
-        )
-
-    if path == "/api/calls/live" and method == "GET":
-        live = await list_live_call_rooms(env)
-        logs = CallLogsRepo(db)
-        for item in live:
-            row = await logs.get_by_room(str(item.get("room") or ""))
-            if not row:
-                continue
-            if not item.get("phone"):
-                item["phone"] = row.get("phone_number") or ""
-            if not item.get("lead_name"):
-                item["lead_name"] = row.get("lead_name") or ""
-            item["call_log_id"] = row.get("id")
-            item["outcome"] = row.get("outcome") or ""
-            item["reason"] = row.get("reason") or ""
-        return _json({"active_calls": len(live), "rooms": live})
-
-    if path.startswith("/api/calls/") and method == "GET":
-        call_id = path[len("/api/calls/") :]
-        if not call_id or "/" in call_id or call_id == "live":
-            return None
-        call = await CallLogsRepo(db).get(call_id)
-        if not call:
-            return _fail("not found", 404)
-        return _json(call)
-
-    if path == "/api/calls" and method == "GET":
-        return _json(
-            await CallLogsRepo(db).list(
-                page=_int_query(request, "page", 1),
-                limit=_int_query(request, "limit", 20),
-            )
-        )
-
-    if path == "/api/appointments" and method == "GET":
-        return _json(
-            await AppointmentsRepo(db).list_with_call(
-                page=_int_query(request, "page", 1),
-                limit=_int_query(request, "limit", 20),
-            )
-        )
-
-    if path == "/api/errors" and method == "GET":
-        return _json(
-            await ErrorLogsRepo(db).list(
-                page=_int_query(request, "page", 1),
-                limit=_int_query(request, "limit", 20),
-            )
-        )
-
-    if path == "/api/texts" and method == "GET":
-        raw_phone = _query_param(request, "phone")
-        phone = ""
-        if raw_phone.strip():
-            parsed = to_e164_loose(raw_phone)
-            if not parsed["ok"]:
-                return _fail(parsed["error"])
-            phone = parsed["phone"]
-        return _json(
-            await InboundTextsRepo(db).list(
-                phone=phone,
-                page=_int_query(request, "page", 1),
-                limit=_int_query(request, "limit", 20),
-            )
-        )
-
-    if path == "/api/metrics/latency" and method == "GET":
-        return _json(await LatencyMetricsRepo(db).get_latency())
-
-    if path == "/api/shift" and method == "GET":
-        # Minimal stub — full Zadarma cost / series port is out of scope.
-        range_name = _query_param(request, "range") or "today"
-        calls = await CallLogsRepo(db).list(page=1, limit=200)
-        booked = sum(1 for c in calls if c.get("outcome") == "booked")
-        talk_minutes = round(
-            sum(int(c.get("duration_seconds") or 0) for c in calls) / 60, 2
-        )
-        return _json(
-            {
-                "range": range_name,
-                "kpis": {
-                    "calls": len(calls),
-                    "booked": booked,
-                    "talk_minutes": talk_minutes,
-                },
-                "series": [],
-                "outcomes": {},
-                "latency": await LatencyMetricsRepo(db).get_latency(),
-                "cost": {
-                    "pstn_est_usd": round(talk_minutes * 0.012, 4),
-                    "zadarma_billed_usd": None,
-                    "note": "stub — full shift summary not ported",
-                },
-            }
-        )
-
-    if path == "/api/settings" and method == "GET":
-        state = await get_gates(db)
-        return _json(
-            {
-                "settings": await get_settings(db, env),
-                "voices": catalog_voices(state["bangla_unlocked"]),
-                "voice_models": catalog_models(),
-                "slot_value_usd": await get_slot_value_usd(db),
-                "gates": state,
-            }
-        )
-
-    if path == "/api/settings" and method == "POST":
-        try:
-            body = await _read_json_body(request)
-        except (ValueError, TypeError):
-            return _fail("invalid json body")
-        slot_value = body.pop("slot_value_usd", None) if "slot_value_usd" in body else None
-        patch = {k: body[k] for k in SETTING_KEYS if k in body}
-        if patch.get("vad_end_sensitivity"):
-            patch["vad_end_sensitivity"] = str(patch["vad_end_sensitivity"]).upper()
-            if patch["vad_end_sensitivity"] not in ("HIGH", "LOW"):
-                return _fail("vad_end_sensitivity must be HIGH or LOW")
-        if patch.get("voice_engine") is not None:
-            patch["voice_engine"] = str(patch["voice_engine"]).strip().lower()
-            if patch["voice_engine"] not in VOICE_ENGINES:
-                return _fail("voice_engine must be realtime or pipeline")
-        if patch.get("voice_model") is not None:
-            patch["voice_model"] = str(patch["voice_model"]).strip()
-            if patch["voice_model"] not in VOICE_MODEL_IDS:
-                return _fail(f"voice_model must be one of {', '.join(VOICE_MODEL_IDS)}")
-        state = await get_gates(db)
-        voices = catalog_voices(state["bangla_unlocked"])
-        if patch.get("voice") and not any(v["id"] == patch["voice"] for v in voices):
-            return _fail(f"Unknown voice {patch['voice']}")
-        if patch.get("market"):
-            patch["market"] = normalize_market(str(patch["market"]))
-            if not patch.get("timezone"):
-                patch["timezone"] = _default_timezone(patch["market"])
-        blocked = await bangla_blocked(
-            env, patch.get("language"), patch.get("market")
-        )
-        if blocked:
-            return _fail(blocked, 403)
-        settings = await update_settings(db, env, patch)
-        if "slot_value_usd" in body or slot_value is not None:
-            await set_slot_value_usd(db, slot_value)
-        return _json(
-            {
-                "settings": settings,
-                "voices": voices,
-                "voice_models": catalog_models(),
-                "slot_value_usd": await get_slot_value_usd(db),
-                "gates": await get_gates(db),
-            }
-        )
-
-    if path == "/api/sandbox/token" and method == "POST":
-        return await _handle_sandbox_token(request, env)
-
-    return None
+async def _livekit_configured_400(request: Request) -> None:
+    env = get_env(request)
+    lk_url, key, secret = lk_creds(env)
+    if not all(configured(v) for v in (lk_url, key, secret)):
+        _fail("LiveKit credentials not configured")
 
 
-def _owns(path: str, method: str) -> bool:
-    if path == "/api/call" and method == "POST":
-        return True
-    if path == "/api/call/drop" and method == "POST":
-        return True
-    if path == "/api/call-status" and method == "GET":
-        return True
-    if path == "/api/call-progress" and method == "GET":
-        return True
-    if path == "/api/call-tasks" and method in ("GET", "POST"):
-        return True
-    if path.startswith("/api/call-tasks/") and method == "POST" and path.endswith("/dial"):
-        return True
-    if path.startswith("/api/call-tasks/") and method == "POST" and path.endswith("/cancel"):
-        return True
-    if path.startswith("/api/call-tasks/") and method == "PATCH":
-        rest = path[len("/api/call-tasks/") :]
-        if rest and "/" not in rest:
-            return True
-    if path == "/api/calls" and method == "GET":
-        return True
-    if path == "/api/calls/live" and method == "GET":
-        return True
-    if path.startswith("/api/calls/") and method == "GET":
-        return True
-    if path == "/api/appointments" and method == "GET":
-        return True
-    if path == "/api/errors" and method == "GET":
-        return True
-    if path == "/api/texts" and method == "GET":
-        return True
-    if path in ("/api/recordings", "/api/recordings/file") and method == "GET":
-        return True
-    if path == "/api/settings" and method in ("GET", "POST"):
-        return True
-    if path == "/api/metrics/latency" and method == "GET":
-        return True
-    if path == "/api/shift" and method == "GET":
-        return True
-    if path == "/api/sandbox/token" and method == "POST":
-        return True
-    return False
+async def _livekit_configured_503(request: Request) -> None:
+    env = get_env(request)
+    lk_url, key, secret = lk_creds(env)
+    if not all(configured(v) for v in (lk_url, key, secret)):
+        _fail("LiveKit credentials not configured", 503)
 
 
-def _call_task_id_from_path(path: str) -> str:
-    return path[len("/api/call-tasks/") :].split("/")[0]
+async def _agent_registered(request: Request) -> None:
+    agent = await livekit_agent_ready(get_env(request))
+    if not agent["registered"]:
+        _fail("LiveKit agent is not registered yet", 503)
 
 
-async def _handle_patch_call_task(request: Any, db: D1, task_id: str) -> Response:
-    repo = CallTasksRepo(db)
-    task = await repo.get(task_id)
-    if not task:
-        return _fail("not found", 404)
-    if task["status"] not in _CALL_TASK_EDITABLE:
-        return _fail("only queued or failed tasks can be edited")
-    try:
-        body = await _read_json_body(request)
-    except (ValueError, TypeError):
-        return _fail("invalid json body")
-
-    patch: dict[str, Any] = {}
-    if "phone" in body:
-        phone_parsed = to_e164(str(body.get("phone") or ""))
-        if not phone_parsed["ok"]:
-            return _fail(phone_parsed["error"])
-        patch["phone"] = phone_parsed["phone"]
-        if patch["phone"] != task["phone"]:
-            # Consent was given for the old number; the dial gate then
-            # re-checks the new one on its own merits.
-            patch["consent_ref"] = str(body.get("consent_ref") or "").strip()
-    if "lead_name" in body:
-        patch["lead_name"] = str(body.get("lead_name") or "")
-    if "company_name" in body:
-        patch["company_name"] = str(body.get("company_name") or "")
-    if "company_profile_id" in body:
-        profile_id = str(body.get("company_profile_id") or "").strip()
-        if not profile_id:
-            return _fail("company_profile_id cannot be empty")
-        profile = await ProfilesRepo(db).get(profile_id)
-        if not profile:
-            return _fail("unknown company profile")
-        patch["company_profile_id"] = profile["id"]
-    if "call_opener" in body:
-        patch["call_opener"] = str(body.get("call_opener") or "")
-    if "messaging_angle" in body:
-        patch["messaging_angle"] = str(body.get("messaging_angle") or "")
-    if "pain_points" in body:
-        raw = body.get("pain_points")
-        patch["pain_points"] = raw if isinstance(raw, list) else []
-    if "qualification_questions" in body:
-        raw = body.get("qualification_questions")
-        patch["qualification_questions"] = raw if isinstance(raw, list) else []
-
-    updated = await repo.update(task_id, **patch)
-    return _json({"task": updated or task})
-
-
-async def _handle_cancel_call_task(db: D1, task_id: str) -> Response:
-    repo = CallTasksRepo(db)
-    task = await repo.get(task_id)
-    if not task:
-        return _fail("not found", 404)
-    if task["status"] not in _CALL_TASK_EDITABLE:
-        return _fail("only queued or failed tasks can be cancelled")
-    updated = await repo.update(task_id, status="cancelled")
-    return _json({"task": updated or task})
-
-
-async def _handle_create_call_task(request: Any, env: Any, db: D1) -> Response:
-    try:
-        body = await _read_json_body(request)
-    except (ValueError, TypeError):
-        return _fail("invalid json body")
-    phone_parsed = to_e164(str(body.get("phone") or ""))
-    if not phone_parsed["ok"]:
-        return _fail(phone_parsed["error"])
-    profile_id = str(body.get("company_profile_id") or "").strip()
-    if not profile_id:
-        return _fail("company_profile_id is required")
-    profile = await ProfilesRepo(db).get(profile_id)
-    if not profile:
-        return _fail("unknown company profile")
-
-    consent_ref = str(body.get("consent_ref") or "").strip()
-    decision = await can_ai_call(
-        db,
-        phone=phone_parsed["phone"],
-        business_id=str(body.get("business_id") or ""),
-        consent_ref=consent_ref,
-    )
-    if not decision.allowed:
-        return _fail(f"Call blocked ({decision.market}): {decision.reason}", 403)
-
-    task = await CallTasksRepo(db).create(
-        phone=phone_parsed["phone"],
-        consent_ref=consent_ref,
-        lead_name=str(body.get("lead_name") or ""),
-        company_name=str(body.get("company_name") or ""),
-        company_profile_id=profile["id"],
-        business_id=str(body.get("business_id") or ""),
-        call_opener=str(body.get("call_opener") or ""),
-        messaging_angle=str(body.get("messaging_angle") or ""),
-        pain_points=body.get("pain_points") or [],
-        qualification_questions=body.get("qualification_questions") or [],
-        scout_handoff_id=str(body.get("scout_handoff_id") or ""),
-        scout_callback_url=str(body.get("scout_callback_url") or ""),
-        scout_callback_secret=str(body.get("scout_callback_secret") or ""),
-    )
-
-    should_dial = body.get("auto_dial") is not False
-    if should_dial:
-        try:
-            dispatched = await dispatch_outbound_call(
-                env,
-                {
-                    "phone": task["phone"],
-                    "lead_name": task.get("lead_name") or body.get("company_name") or "there",
-                    "company_profile_id": task["company_profile_id"],
-                    "call_opener": task.get("call_opener") or "",
-                    "messaging_angle": task.get("messaging_angle") or "",
-                    "pain_points": task.get("pain_points") or [],
-                    "qualification_questions": task.get("qualification_questions") or [],
-                    "company_name": task.get("company_name") or "",
-                    "scout_handoff_id": task.get("scout_handoff_id") or "",
-                    "call_task_id": task["id"],
-                },
-            )
-            updated = await CallTasksRepo(db).update(
-                task["id"], status="dialing", room=dispatched["room"]
-            )
-            return _json(
-                {"id": task["id"], "task": updated or task, "dispatch": dispatched},
-                201,
-            )
-        except CallBlockedError as err:
-            await CallTasksRepo(db).update(task["id"], status="failed", error=str(err))
-            return _fail(str(err), 403)
-        except Exception as err:
-            msg = str(err)
-            await CallTasksRepo(db).update(task["id"], status="failed", error=msg)
-            return _fail(msg, 500)
-    return _json({"id": task["id"], "task": task}, 201)
-
-
-async def _handle_dial_call_task(env: Any, db: D1, task_id: str) -> Response:
+async def _editable_call_task(task_id: str, db: Any = Depends(get_db)) -> dict[str, Any]:
     task = await CallTasksRepo(db).get(task_id)
     if not task:
-        return _fail("not found", 404)
+        _fail("not found", 404)
+    if task["status"] not in _CALL_TASK_EDITABLE:
+        _fail("only queued or failed tasks can be edited")
+    return task
+
+
+async def _cancellable_call_task(task_id: str, db: Any = Depends(get_db)) -> dict[str, Any]:
+    task = await CallTasksRepo(db).get(task_id)
+    if not task:
+        _fail("not found", 404)
+    if task["status"] not in _CALL_TASK_EDITABLE:
+        _fail("only queued or failed tasks can be cancelled")
+    return task
+
+
+async def _dial_task(
+    env: Any, db: Any, task: dict[str, Any], *, lead_fallback: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    claimed = await CallTasksRepo(db).claim_for_dial(task["id"])
+    if claimed is None:
+        current = await CallTasksRepo(db).get(task["id"])
+        if current is None:
+            _fail("not found", 404)
+        _fail("task is not available to dial")
     try:
         dispatched = await dispatch_outbound_call(
             env,
             {
-                "phone": task["phone"],
-                "lead_name": task.get("lead_name") or "there",
-                "company_profile_id": task["company_profile_id"],
-                "call_opener": task.get("call_opener") or "",
-                "messaging_angle": task.get("messaging_angle") or "",
-                "pain_points": task.get("pain_points") or [],
-                "qualification_questions": task.get("qualification_questions") or [],
-                "company_name": task.get("company_name") or "",
-                "scout_handoff_id": task.get("scout_handoff_id") or "",
-                "call_task_id": task["id"],
+                "phone": claimed["phone"],
+                "lead_name": claimed.get("lead_name") or lead_fallback,
+                "company_profile_id": claimed["company_profile_id"],
+                "call_opener": claimed.get("call_opener") or "",
+                "messaging_angle": claimed.get("messaging_angle") or "",
+                "pain_points": claimed.get("pain_points") or [],
+                "qualification_questions": claimed.get("qualification_questions") or [],
+                "company_name": claimed.get("company_name") or "",
+                "scout_handoff_id": claimed.get("scout_handoff_id") or "",
+                "call_task_id": claimed["id"],
+                "consent_ref": claimed.get("consent_ref") or "",
+                "business_id": claimed.get("business_id") or "",
             },
         )
-        updated = await CallTasksRepo(db).update(
-            task["id"], status="dialing", room=dispatched["room"]
-        )
-        return _json({"task": updated or task, "dispatch": dispatched})
     except CallBlockedError as err:
-        await CallTasksRepo(db).update(task["id"], status="failed", error=str(err))
-        return _fail(str(err), 403)
+        msg = error_text(err)
+        await CallTasksRepo(db).update(claimed["id"], status="failed", error=msg)
+        _fail(msg, 403)
     except Exception as err:
-        msg = str(err)
-        await CallTasksRepo(db).update(task["id"], status="failed", error=msg)
-        return _fail(msg, 500)
-
-
-async def _handle_dispatch_call(request: Any, env: Any) -> Response:
-    lk_url, key, secret = lk_creds(env)
-    if not all(configured(v) for v in (lk_url, key, secret)):
-        return _fail("LiveKit credentials not configured")
+        msg = error_text(err)
+        await CallTasksRepo(db).update(claimed["id"], status="failed", error=msg)
+        raise
     try:
-        body = await _read_json_body(request)
-    except (ValueError, TypeError):
-        return _fail("invalid json body")
-    if not str(body.get("phone") or "").strip():
-        return _fail("Phone is required")
-    if not str(body.get("company_profile_id") or "").strip():
-        return _fail("company_profile_id is required")
-    parsed = to_e164(body.get("phone"))
-    if not parsed["ok"]:
-        return _fail(parsed["error"])
+        updated = await CallTasksRepo(db).update(
+            claimed["id"], status="dialing", room=dispatched["room"]
+        )
+        return updated or claimed, dispatched
+    except Exception as err:
+        # The call is already placed. Leave the task `dialing` so it cannot
+        # be claimed again; a failed room write must not make it redialable.
+        log_error("dial_room_write_failed", err, task_id=claimed["id"])
+        return claimed, dispatched
+
+
+@operator_router.get("/api/call-tasks")
+async def list_call_tasks(
+    query: CallTasksQuery = query_model(CallTasksQuery),
+    db: Any = Depends(get_db),
+) -> Response:
+    tasks = await CallTasksRepo(db).list(query.limit)
+    return json_response({"tasks": tasks})
+
+
+@machine_router.post("/api/call-tasks")
+async def create_call_task(
+    request: Request,
+    body: CreateCallTaskBody = json_body(CreateCallTaskBody),
+    db: Any = Depends(get_db),
+) -> Response:
+    env = get_env(request)
+    phone_parsed = to_e164(body.phone)
+    profile = await ProfilesRepo(db).get(body.company_profile_id)
+    if not profile:
+        _fail("unknown company profile")
+
+    consent_ref = body.consent_ref
+    decision = await can_ai_call(
+        db,
+        phone=phone_parsed["phone"],
+        business_id=body.business_id,
+        consent_ref=consent_ref,
+    )
+    if not decision.allowed:
+        _fail(f"Call blocked ({decision.market}): {decision.reason}", 403)
+
+    task = await CallTasksRepo(db).create(
+        phone=phone_parsed["phone"],
+        consent_ref=consent_ref,
+        lead_name=body.lead_name,
+        company_name=body.company_name,
+        company_profile_id=profile["id"],
+        business_id=body.business_id,
+        call_opener=body.call_opener,
+        messaging_angle=body.messaging_angle,
+        pain_points=body.pain_points,
+        qualification_questions=body.qualification_questions,
+        scout_handoff_id=body.scout_handoff_id,
+        scout_callback_url=body.scout_callback_url,
+        scout_callback_secret=body.scout_callback_secret,
+    )
+
+    should_dial = body.auto_dial is not False
+    if should_dial:
+        try:
+            updated, dispatched = await _dial_task(
+                env,
+                db,
+                task,
+                lead_fallback=body.company_name or "there",
+            )
+            return json_response(
+                {"id": task["id"], "task": updated or task, "dispatch": dispatched},
+                201,
+            )
+        except ApiError:
+            raise
+        except Exception as err:
+            _fail(error_text(err), 500)
+    return json_response({"id": task["id"], "task": task}, 201)
+
+
+@operator_router.post("/api/call-tasks/{task_id}/dial")
+async def dial_call_task(
+    task_id: str,
+    request: Request,
+    db: Any = Depends(get_db),
+) -> Response:
+    task = await CallTasksRepo(db).get(task_id)
+    if not task:
+        _fail("not found", 404)
+    try:
+        updated, dispatched = await _dial_task(env=get_env(request), db=db, task=task, lead_fallback="there")
+        return json_response({"task": updated or task, "dispatch": dispatched})
+    except ApiError:
+        raise
+    except Exception as err:
+        _fail(error_text(err), 500)
+
+
+@operator_router.patch("/api/call-tasks/{task_id}")
+async def patch_call_task(
+    task_id: str,
+    task: dict[str, Any] = Depends(_editable_call_task),
+    body: PatchCallTaskBody = json_body(PatchCallTaskBody),
+    db: Any = Depends(get_db),
+) -> Response:
+    fields = body.model_fields_set
+    patch: dict[str, Any] = {}
+    if "phone" in fields:
+        phone_parsed = to_e164(str(body.phone or ""))
+        if not phone_parsed["ok"]:
+            _fail(phone_parsed["error"])
+        patch["phone"] = phone_parsed["phone"]
+        # Consent is for one number. A new phone keeps consent only when the
+        # client sends a fresh consent_ref for that number.
+        if patch["phone"] != task["phone"]:
+            patch["consent_ref"] = str(body.consent_ref or "").strip()
+    if "lead_name" in fields:
+        patch["lead_name"] = str(body.lead_name or "")
+    if "company_name" in fields:
+        patch["company_name"] = str(body.company_name or "")
+    if "company_profile_id" in fields:
+        profile_id = str(body.company_profile_id or "").strip()
+        if not profile_id:
+            _fail("company_profile_id cannot be empty")
+        profile = await ProfilesRepo(db).get(profile_id)
+        if not profile:
+            _fail("unknown company profile")
+        patch["company_profile_id"] = profile["id"]
+    if "call_opener" in fields:
+        patch["call_opener"] = str(body.call_opener or "")
+    if "messaging_angle" in fields:
+        patch["messaging_angle"] = str(body.messaging_angle or "")
+    if "pain_points" in fields:
+        pain = body.pain_points
+        patch["pain_points"] = pain if isinstance(pain, list) else []
+    if "qualification_questions" in fields:
+        questions = body.qualification_questions
+        patch["qualification_questions"] = questions if isinstance(questions, list) else []
+
+    updated = await CallTasksRepo(db).update_if_editable(task_id, **patch)
+    if updated is None:
+        current = await CallTasksRepo(db).get(task_id)
+        if current is None:
+            _fail("not found", 404)
+        _fail("only queued or failed tasks can be edited")
+    return json_response({"task": updated})
+
+
+@operator_router.post("/api/call-tasks/{task_id}/cancel")
+async def cancel_call_task(
+    task: dict[str, Any] = Depends(_cancellable_call_task),
+    db: Any = Depends(get_db),
+) -> Response:
+    updated = await CallTasksRepo(db).update_if_editable(task["id"], status="cancelled")
+    if updated is None:
+        current = await CallTasksRepo(db).get(task["id"])
+        if current is None:
+            _fail("not found", 404)
+        _fail("only queued or failed tasks can be cancelled")
+    return json_response({"task": updated})
+
+
+@operator_router.post("/api/call")
+async def dispatch_call(
+    request: Request,
+    _: None = Depends(_livekit_configured_400),
+    body: DispatchCallBody = json_body(DispatchCallBody),
+) -> Response:
+    env = get_env(request)
+    raw = body.model_dump()
+    parsed = to_e164(body.phone)
     agent = await livekit_agent_ready(env)
     if not agent["registered"]:
-        return _fail("LiveKit agent is not registered yet", 503)
-    blocked = await bangla_blocked(env, body.get("language"), body.get("market"))
+        _fail("LiveKit agent is not registered yet", 503)
+    blocked = await bangla_blocked(env, body.language, body.market)
     if blocked:
-        return _fail(blocked, 403)
+        _fail(blocked, 403)
     try:
-        await resolve_dispatch_profile(env, body)
+        await resolve_dispatch_profile(env, raw)
     except ValueError as err:
-        return _fail(str(err))
+        _fail(error_text(err))
     try:
-        return _json(
+        return json_response(
             await dispatch_outbound_call(
-                env, {**body, "phone": parsed["phone"], "attempt": body.get("attempt") or 1}
+                env, {**raw, "phone": parsed["phone"], "attempt": body.attempt or 1}
             )
         )
     except CallBlockedError as err:
-        return _fail(str(err), 403)
+        _fail(error_text(err), 403)
     except Exception as err:
-        msg = str(err)
+        msg = error_text(err)
         if "company profile" in msg or "company_profile_id" in msg:
-            return _fail(msg)
-        return _fail(f"Dispatch failed: {msg}", 500)
+            _fail(msg)
+        _fail(f"Dispatch failed: {msg}", 500)
 
 
-async def _handle_drop_call(request: Any, env: Any) -> Response:
-    lk_url, key, secret = lk_creds(env)
-    if not all(configured(v) for v in (lk_url, key, secret)):
-        return _fail("LiveKit credentials not configured", 503)
-    try:
-        raw = await _read_json_body(request)
-    except (ValueError, TypeError):
-        raw = {}
-    room = str(raw.get("room") or "").strip()
+@drop_router.post("/api/call/drop")
+async def drop_call(
+    request: Request,
+    _: None = Depends(_livekit_configured_503),
+    body: DropCallBody = json_body(DropCallBody, style=_DROP_BODY),
+) -> Response:
+    room = body.room.strip()
     if room and not _LIVE_ROOM.match(room):
-        return _fail("room must start with call- or sandbox-")
+        _fail("room must start with call- or sandbox-")
     try:
-        result = await drop_live_rooms(env, room or None)
-        return _json({"ok": True, "dropped": result["dropped"]})
+        result = await drop_live_rooms(get_env(request), room or None)
+        return json_response({"ok": True, "dropped": result["dropped"]})
     except Exception as err:
-        return _fail(f"Drop failed: {err}", 500)
+        _fail(f"Drop failed: {error_text(err)}", 500)
 
 
-async def _handle_sandbox_token(request: Any, env: Any) -> Response:
-    lk_url, key, secret = lk_creds(env)
-    if not all(configured(v) for v in (lk_url, key, secret)):
-        return _fail("LiveKit credentials not configured")
-    agent = await livekit_agent_ready(env)
-    if not agent["registered"]:
-        return _fail("LiveKit agent is not registered yet", 503)
-    try:
-        body = await _read_json_body(request)
-    except (ValueError, TypeError):
-        return _fail("invalid json body")
-    if not str(body.get("company_profile_id") or "").strip():
-        return _fail("company_profile_id is required")
-    blocked = await bangla_blocked(env, body.get("language"), body.get("market"))
+@operator_router.get("/api/call-status")
+async def call_status(
+    request: Request,
+    _: None = Depends(_livekit_configured_503),
+    query: CallStatusQuery = query_model(CallStatusQuery),
+) -> Response:
+    room_name = query.room.strip()
+    if not room_name:
+        _fail("room required")
+    return json_response(await inspect_room(get_env(request), room_name))
+
+
+@operator_router.get("/api/call-progress")
+async def get_call_progress(
+    request: Request,
+    query: CallProgressQuery = query_model(CallProgressQuery),
+) -> Response:
+    parsed = to_e164(query.phone)
+    if not parsed["ok"]:
+        _fail(parsed["error"])
+    return json_response(
+        await call_progress(get_env(request), parsed["phone"], query.room or "")
+    )
+
+
+@operator_router.get("/api/recordings")
+async def list_recordings(
+    request: Request,
+    query: RecordingsQuery = query_model(RecordingsQuery),
+    db: Any = Depends(get_db),
+) -> Response:
+    env = get_env(request)
+    room = query.room.strip()
+    raw_phone = query.phone
+    parsed_phone = to_e164(raw_phone) if raw_phone.strip() else {"ok": False}
+    phone = parsed_phone["phone"] if parsed_phone.get("ok") else raw_phone.strip()
+    items_raw = await RecordingsRepo(db).list(room=room, phone=phone, limit=50)
+    items = [
+        {
+            "kind": classify_recording_key(str(r.get("r2_key") or "")),
+            "key": r.get("r2_key"),
+            "url": f"/api/recordings/file?key={r.get('r2_key')}",
+            "room": r.get("room"),
+        }
+        for r in items_raw
+    ]
+    rooms = [room] if room else ([r.get("room") for r in items_raw if r.get("room")])
+    return json_response(
+        {
+            "items": items,
+            "rooms": list(dict.fromkeys(rooms)),
+            "r2": bool(getattr(env, "RECORDINGS", None)),
+            "egress": bool(
+                getattr(env, "R2_ACCESS_KEY_ID", None)
+                and getattr(env, "R2_SECRET_ACCESS_KEY", None)
+            ),
+        }
+    )
+
+
+@operator_router.get("/api/recordings/file")
+async def recording_file(
+    request: Request,
+    query: RecordingFileQuery = query_model(RecordingFileQuery),
+) -> Response:
+    key = safe_recording_key(query.key or "")
+    if not key:
+        _fail("invalid key")
+    env = get_env(request)
+    bucket = getattr(env, "RECORDINGS", None)
+    if not bucket:
+        _fail("R2 recordings bucket is not bound", 503)
+    obj = await bucket.get(key)
+    if not obj:
+        _fail("recording not found — file was never uploaded", 404)
+    content_type = "audio/ogg"
+    meta = getattr(obj, "httpMetadata", None)
+    if meta and getattr(meta, "contentType", None):
+        content_type = meta.contentType
+    body = getattr(obj, "body", obj)
+    headers = {
+        "content-type": content_type,
+        "cache-control": "private, max-age=3600",
+    }
+    if isinstance(body, (bytes, bytearray)):
+        return Response(content=bytes(body), headers=headers)
+    if isinstance(body, str):
+        return Response(content=body.encode("utf-8"), headers=headers)
+    return stream_response(body, headers=headers)
+
+
+@operator_router.get("/api/calls/live")
+async def live_calls(
+    request: Request,
+    db: Any = Depends(get_db),
+) -> Response:
+    live = await list_live_call_rooms(get_env(request))
+    logs = CallLogsRepo(db)
+    by_room = await logs.list_by_rooms([str(item.get("room") or "") for item in live])
+    for item in live:
+        row = by_room.get(str(item.get("room") or ""))
+        if not row:
+            continue
+        if not item.get("phone"):
+            item["phone"] = row.get("phone_number") or ""
+        if not item.get("lead_name"):
+            item["lead_name"] = row.get("lead_name") or ""
+        item["call_log_id"] = row.get("id")
+        item["outcome"] = row.get("outcome") or ""
+        item["reason"] = row.get("reason") or ""
+    return json_response({"active_calls": len(live), "rooms": live})
+
+
+@operator_router.get("/api/calls/{call_id}")
+async def get_call(call_id: str, db: Any = Depends(get_db)) -> Response:
+    if not call_id or "/" in call_id or call_id == "live":
+        _fail("not found", 404)
+    call = await CallLogsRepo(db).get(call_id)
+    if not call:
+        _fail("not found", 404)
+    return json_response(call)
+
+
+@operator_router.get("/api/calls")
+async def list_calls(
+    query: PageQuery = query_model(PageQuery),
+    db: Any = Depends(get_db),
+) -> Response:
+    return json_response(await CallLogsRepo(db).list(page=query.page, limit=query.limit))
+
+
+@operator_router.get("/api/appointments")
+async def list_appointments(
+    query: PageQuery = query_model(PageQuery),
+    db: Any = Depends(get_db),
+) -> Response:
+    return json_response(
+        await AppointmentsRepo(db).list_with_call(page=query.page, limit=query.limit)
+    )
+
+
+@operator_router.get("/api/errors")
+async def list_errors(
+    query: PageQuery = query_model(PageQuery),
+    db: Any = Depends(get_db),
+) -> Response:
+    return json_response(
+        await ErrorLogsRepo(db).list(page=query.page, limit=query.limit)
+    )
+
+
+@operator_router.get("/api/texts")
+async def list_texts(
+    query: TextsQuery = query_model(TextsQuery),
+    db: Any = Depends(get_db),
+) -> Response:
+    raw_phone = query.phone
+    phone = ""
+    if raw_phone.strip():
+        parsed = to_e164_loose(raw_phone)
+        if not parsed["ok"]:
+            _fail(parsed["error"])
+        phone = parsed["phone"]
+    return json_response(
+        await InboundTextsRepo(db).list(
+            phone=phone, page=query.page, limit=query.limit
+        )
+    )
+
+
+@operator_router.get("/api/metrics/latency")
+async def latency_metrics(db: Any = Depends(get_db)) -> Response:
+    return json_response(await LatencyMetricsRepo(db).get_latency())
+
+
+@operator_router.get("/api/shift")
+async def shift_summary(
+    query: ShiftQuery = query_model(ShiftQuery),
+    db: Any = Depends(get_db),
+) -> Response:
+    range_name = query.range or "today"
+    calls = await CallLogsRepo(db).list(page=1, limit=200)
+    booked = sum(1 for c in calls if c.get("outcome") == "booked")
+    talk_minutes = round(
+        sum(int(c.get("duration_seconds") or 0) for c in calls) / 60, 2
+    )
+    return json_response(
+        {
+            "range": range_name,
+            "kpis": {
+                "calls": len(calls),
+                "booked": booked,
+                "talk_minutes": talk_minutes,
+            },
+            "series": [],
+            "outcomes": {},
+            "latency": await LatencyMetricsRepo(db).get_latency(),
+            "cost": {
+                "pstn_est_usd": round(talk_minutes * 0.012, 4),
+                "zadarma_billed_usd": None,
+                "note": "stub — full shift summary not ported",
+            },
+        }
+    )
+
+
+@operator_router.get("/api/settings")
+async def get_voice_settings(
+    request: Request, db: Any = Depends(get_db)
+) -> Response:
+    env = get_env(request)
+    state = await get_gates(db)
+    return json_response(
+        {
+            "settings": await get_settings(db, env),
+            "voices": catalog_voices(state["bangla_unlocked"]),
+            "voice_models": catalog_models(),
+            "slot_value_usd": await get_slot_value_usd(db),
+            "gates": state,
+        }
+    )
+
+
+@operator_router.post("/api/settings")
+async def post_voice_settings(
+    request: Request,
+    body: SettingsPatchBody = json_body(SettingsPatchBody),
+    db: Any = Depends(get_db),
+) -> Response:
+    env = get_env(request)
+    raw = body.model_dump(exclude_unset=True)
+    slot_value = raw.pop("slot_value_usd", None) if "slot_value_usd" in raw else None
+    patch = {k: raw[k] for k in SETTING_KEYS if k in raw}
+    if patch.get("vad_end_sensitivity"):
+        patch["vad_end_sensitivity"] = str(patch["vad_end_sensitivity"]).upper()
+    if patch.get("voice_engine") is not None:
+        patch["voice_engine"] = str(patch["voice_engine"]).strip().lower()
+    if patch.get("voice_model") is not None:
+        patch["voice_model"] = str(patch["voice_model"]).strip()
+    state = await get_gates(db)
+    voices = catalog_voices(state["bangla_unlocked"])
+    if patch.get("voice") and not any(v["id"] == patch["voice"] for v in voices):
+        _fail(f"Unknown voice {patch['voice']}")
+    if patch.get("market"):
+        patch["market"] = normalize_market(str(patch["market"]))
+        if not patch.get("timezone"):
+            patch["timezone"] = _default_timezone(patch["market"])
+    blocked = await bangla_blocked(env, patch.get("language"), patch.get("market"))
     if blocked:
-        return _fail(blocked, 403)
+        _fail(blocked, 403)
+    settings = await update_settings(db, env, patch)
+    if "slot_value_usd" in raw or slot_value is not None:
+        await set_slot_value_usd(db, slot_value)
+    return json_response(
+        {
+            "settings": settings,
+            "voices": voices,
+            "voice_models": catalog_models(),
+            "slot_value_usd": await get_slot_value_usd(db),
+            "gates": await get_gates(db),
+        }
+    )
+
+
+@operator_router.post("/api/sandbox/token")
+async def sandbox_token(
+    request: Request,
+    _: None = Depends(_livekit_configured_400),
+    __: None = Depends(_agent_registered),
+    body: SandboxTokenBody = json_body(SandboxTokenBody),
+) -> Response:
+    env = get_env(request)
+    raw = body.model_dump()
+    blocked = await bangla_blocked(env, body.language, body.market)
+    if blocked:
+        _fail(blocked, 403)
     try:
-        resolved = await resolve_dispatch_profile(env, body)
+        resolved = await resolve_dispatch_profile(env, raw)
     except ValueError as err:
-        return _fail(str(err))
+        _fail(error_text(err))
+    lk_url, key, secret = lk_creds(env)
     room_name = f"sandbox-{random.randint(1000, 9999)}"
     identity = f"browser-{random.randint(1000, 9999)}"
     try:
@@ -1156,17 +1164,22 @@ async def _handle_sandbox_token(request: Any, env: Any) -> Response:
             room_name,
             json.dumps(
                 {
-                    "lead_name": body.get("lead_name") or "there",
+                    "lead_name": body.lead_name or "there",
                     "company_profile_id": resolved["profile"]["id"],
                     "requested_service": resolved["requested_service"],
-                    "hello_test": bool(body.get("hello_test")),
-                    "language": body.get("language") or "",
-                    "market": body.get("market") or "",
+                    "hello_test": bool(body.hello_test),
+                    "language": body.language or "",
+                    "market": body.market or "",
                 }
             ),
         )
-        return _json(
+        return json_response(
             {"url": lk_url, "token": token, "room": room_name, "identity": identity}
         )
     except Exception as err:
-        return _fail(f"Sandbox session failed: {err}", 500)
+        _fail(f"Sandbox session failed: {error_text(err)}", 500)
+
+
+router.include_router(machine_router)
+router.include_router(drop_router)
+router.include_router(operator_router)

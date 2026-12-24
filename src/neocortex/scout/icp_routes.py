@@ -1,70 +1,41 @@
 """HTTP route for creating a Scout campaign from a local Atlas ICP.
 
-Deliberately a NEW file, separate from `neocortex.scout.routes` — that
-module owns campaigns/businesses dispatch and may be edited by a parallel
-agent. Mirrors `neocortex.scout.insights_routes` conventions:
-`handle(request, env, path, method) -> Response | None`.
-
 Replaces lead-gen `POST /atlas/icps/import` (HTTP Atlas client) with
 `POST /api/campaigns/from-icp` against the same-Worker D1 `icps` table.
+Registered before scout.routes so this path wins over `/api/campaigns/{id}`.
 """
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
-from workers import Response
+from fastapi import Depends, Request
+from starlette.responses import Response
 
-from neocortex.auth.middleware import require_session_user
+from neocortex.api.deps import get_db, get_env, json_body, require_operator, session_user
+from neocortex.api.errors import ErrorStyle, domain_router
+from neocortex.api.responses import json_response
 from neocortex.auth.roles import DEMO_CAMPAIGN_DAILY_LIMIT
-from neocortex.db.d1 import D1
 from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.scout.icp_import import create_campaign_from_icp
+from neocortex.scout.schemas import IcpImportBody
+
+router = domain_router(
+    errors=ErrorStyle(shape="ok_error"),
+    auth=require_operator,
+)
 
 
-def _json_response(body: dict[str, Any], status: int = 200) -> Response:
-    return Response(
-        json.dumps(body), status=status, headers={"content-type": "application/json"}
-    )
-
-
-async def _read_json_body(request: Any) -> dict[str, Any]:
-    json_method = getattr(request, "json", None)
-    if callable(json_method):
-        return await json_method()
-    return json.loads(await request.text())
-
-
-async def handle(request: Any, env: Any, path: str, method: str) -> Response | None:
-    """Dispatch `POST /api/campaigns/from-icp`, or return None for the next module."""
-    if path != "/api/campaigns/from-icp" or method != "POST":
-        return None
-
-    user, session_err = await require_session_user(request, env)
-    if session_err is not None:
-        return session_err
-
-    try:
-        body = await _read_json_body(request)
-    except (ValueError, TypeError):
-        return _json_response({"ok": False, "error": "invalid json body"}, status=400)
-
-    body = body or {}
-    icp_id = body.get("icp_id")
-    if not icp_id or not isinstance(icp_id, str):
-        return _json_response({"ok": False, "error": "icp_id required"}, status=400)
-
-    name = body.get("name")
-    if name is not None and (not isinstance(name, str) or not name.strip() or len(name) > 200):
-        return _json_response(
-            {"ok": False, "error": "name must be a non-empty string (1-200 chars)"},
-            status=400,
-        )
-
-    campaigns = CampaignsRepo(D1(env.DB))
+@router.post("/api/campaigns/from-icp")
+async def create_from_icp(
+    request: Request,
+    db: Any = Depends(get_db),
+    user: dict | None = Depends(session_user),
+    body: IcpImportBody = json_body(IcpImportBody),
+) -> Response:
+    campaigns = CampaignsRepo(db)
     if await campaigns.demo_daily_limit_reached(user):
-        return _json_response(
+        return json_response(
             {
                 "ok": False,
                 "error": "demo_campaign_limit",
@@ -74,23 +45,23 @@ async def handle(request: Any, env: Any, path: str, method: str) -> Response | N
         )
 
     overrides: dict[str, Any] = {
-        "allow_draft": bool(body.get("allow_draft", False)),
+        "allow_draft": bool(body.allow_draft),
         "created_by_user_id": user["id"] if user else "",
     }
-    if name is not None:
-        overrides["name"] = name.strip()
-    industry = body.get("industry")
+    if body.name is not None:
+        overrides["name"] = body.name.strip()
+    industry = body.industry
     if industry is not None:
         if not isinstance(industry, str) or not 1 <= len(industry.strip()) <= 120:
-            return _json_response(
+            return json_response(
                 {"ok": False, "error": "industry must be a non-empty string (1-120 chars)"},
                 status=400,
             )
         overrides["industry"] = industry.strip()
 
     try:
-        campaign = await create_campaign_from_icp(env, icp_id, **overrides)
+        campaign = await create_campaign_from_icp(get_env(request), body.icp_id, **overrides)
     except ValueError as exc:
-        return _json_response({"ok": False, "error": str(exc)}, status=400)
+        return json_response({"ok": False, "error": str(exc)}, status=400)
 
-    return _json_response({"ok": True, "campaign": campaign}, status=201)
+    return json_response({"ok": True, "campaign": campaign}, status=201)

@@ -19,6 +19,7 @@ from neocortex.scout.enrichment.types import (
     error_detail,
     normalize_email,
 )
+from neocortex.scout.enrichment.schemas import HUNTER_ENVELOPE, HUNTER_ROW, hunter_data
 from neocortex.scout.free_tier import secret, spend
 
 _SEARCH_LIMIT = 5
@@ -97,18 +98,19 @@ def build_hunter_domain_search_url(api_key: str, input: dict[str, Any]) -> str:
 
 
 def _map_hunter_row(row: dict[str, Any], source_provider: str) -> dict[str, Any]:
-    first = text(row.get("first_name"))
-    last = text(row.get("last_name"))
+    parsed = HUNTER_ROW.validate_python(row)
+    first = text(parsed.first_name)
+    last = text(parsed.last_name)
     return enrich_person(
         source_provider=source_provider,
         first_name=first,
         last_name=last,
         full_name=" ".join(p for p in (first, last) if p),
-        title=text(row.get("position")),
-        email=normalize_email(text(row.get("value"))),
-        phone=text(row.get("phone_number")),
-        linkedin_url=text(row.get("linkedin")),
-        confidence=percent(row.get("confidence")),
+        title=text(parsed.position),
+        email=normalize_email(text(parsed.value)),
+        phone=text(parsed.phone_number),
+        linkedin_url=text(parsed.linkedin),
+        confidence=percent(parsed.confidence),
     )
 
 
@@ -137,7 +139,7 @@ class HunterProvider:
         # 1 credit per 10 emails returned.
         await spend(self._env, "hunter", 1)
         data = await self._get(build_hunter_domain_search_url("", input))
-        emails = data.get("emails")
+        emails = data.emails
         return [
             _map_hunter_row(row, self.name)
             for row in (emails if isinstance(emails, list) else [])
@@ -156,30 +158,30 @@ class HunterProvider:
         data = await self._get(
             f"https://api.hunter.io/v2/email-finder?{urlencode(params)}"
         )
-        email = normalize_email(text(data.get("email")))
+        email = normalize_email(text(data.email))
         if not email:
             return None
         return with_email(
             person,
             self.name,
             email,
-            percent(data.get("score")),
-            title=text(data.get("position")),
-            linkedin_url=text(data.get("linkedin_url")),
+            percent(data.score),
+            title=text(data.position),
+            linkedin_url=text(data.linkedin_url),
         )
 
-    async def _get(self, url: str) -> dict[str, Any]:
-        """The `data` object of a response; `{}` when there is none."""
+    async def _get(self, url: str):
+        """The `data` object of a response; empty model when there is none."""
         api_key = secret(self._env, "HUNTER_API_KEY")
         res = await fetch(url, method="GET", headers={"X-API-KEY": api_key})
         # 451: this person asked Hunter not to share their data.
         if res.status == 451:
-            return {}
+            return hunter_data({})
         if not (200 <= res.status < 300):
             raise ProviderRotateError(
                 f"Hunter HTTP {res.status}{await error_detail(res, api_key)}",
                 res.status,
             )
         body = await res.json()
-        data = body.get("data") if isinstance(body, dict) else None
-        return data if isinstance(data, dict) else {}
+        parsed = HUNTER_ENVELOPE.validate_python(body) if isinstance(body, dict) else HUNTER_ENVELOPE.validate_python({})
+        return hunter_data(parsed.data)

@@ -38,6 +38,7 @@ async def test_get_returns_none_for_unknown_business():
 async def test_update_gbp_claim_sets_status_and_checked_at():
     repo = BusinessesRepo(FakeD1())
     created = await repo.create(name="Acme")
+    other = await repo.create(name="Other")
 
     await repo.update_gbp_claim(
         created["id"],
@@ -48,6 +49,7 @@ async def test_update_gbp_claim_sets_status_and_checked_at():
         photo_count=3,
     )
 
+
     refreshed = await repo.get(created["id"])
     assert refreshed["gbp_claim_status"] == "claimed"
     assert refreshed["gbp_claim_raw_snippet"] == "verified_business"
@@ -55,17 +57,103 @@ async def test_update_gbp_claim_sets_status_and_checked_at():
     assert refreshed["rating"] == 4.8
     assert refreshed["review_count"] == 12
     assert refreshed["photo_count"] == 3
+    untouched = await repo.get(other["id"])
+    assert untouched["gbp_claim_status"] == ""
+    assert untouched["name"] == "Other"
+
+
+@pytest.mark.asyncio
+async def test_update_gbp_claim_leaves_an_unrelated_business_untouched():
+    repo = BusinessesRepo(FakeD1())
+    created = await repo.create(name="Acme")
+    other = await repo.create(name="Other")
+    await repo.update_gbp_claim(
+        other["id"],
+        claim_status="claimed",
+        snippet="keep",
+        rating=3.2,
+        review_count=4,
+        photo_count=1,
+    )
+
+    await repo.update_gbp_claim(
+        created["id"],
+        claim_status="unclaimed",
+        snippet="changed",
+        rating=4.8,
+        review_count=12,
+        photo_count=3,
+    )
+
+    untouched = await repo.get(other["id"])
+    assert untouched["name"] == "Other"
+    assert untouched["gbp_claim_status"] == "claimed"
+    assert untouched["gbp_claim_raw_snippet"] == "keep"
+    assert untouched["rating"] == 3.2
+    assert untouched["review_count"] == 4
+    assert untouched["photo_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_update_gbp_claim_leaves_an_unrelated_business_untouched():
+    repo = BusinessesRepo(FakeD1())
+    target = await repo.create(name="Acme")
+    other = await repo.create(name="Other Co", rating=3.1)
+
+    await repo.update_gbp_claim(
+        target["id"],
+        claim_status="claimed",
+        snippet="verified_business",
+        rating=4.8,
+        review_count=12,
+        photo_count=3,
+    )
+
+    untouched = await repo.get(other["id"])
+    assert untouched["name"] == "Other Co"
+    assert untouched["gbp_claim_status"] == ""
+    assert untouched["rating"] == 3.1
 
 
 @pytest.mark.asyncio
 async def test_set_lifecycle_status_persists():
     repo = BusinessesRepo(FakeD1())
     created = await repo.create(name="Acme")
+    other = await repo.create(name="Other")
 
     await repo.set_lifecycle_status(created["id"], "researching")
 
+
     refreshed = await repo.get(created["id"])
     assert refreshed["lifecycle_status"] == "researching"
+    untouched = await repo.get(other["id"])
+    assert untouched["lifecycle_status"] == "discovered"
+    assert untouched["name"] == "Other"
+
+
+@pytest.mark.asyncio
+async def test_set_lifecycle_status_leaves_an_unrelated_business_untouched():
+    repo = BusinessesRepo(FakeD1())
+    created = await repo.create(name="Acme")
+    other = await repo.create(name="Other")
+    await repo.set_lifecycle_status(other["id"], "qualified")
+
+    await repo.set_lifecycle_status(created["id"], "researching")
+
+    untouched = await repo.get(other["id"])
+    assert untouched["name"] == "Other"
+    assert untouched["lifecycle_status"] == "qualified"
+
+
+@pytest.mark.asyncio
+async def test_set_lifecycle_status_leaves_an_unrelated_business_untouched():
+    repo = BusinessesRepo(FakeD1())
+    target = await repo.create(name="Acme")
+    other = await repo.create(name="Other Co")
+
+    await repo.set_lifecycle_status(target["id"], "researching")
+
+    assert (await repo.get(other["id"]))["lifecycle_status"] == "discovered"
 
 
 @pytest.mark.asyncio
@@ -145,6 +233,7 @@ async def test_full_round_trip_create_get_update_gbp_claim_set_lifecycle():
     repo = BusinessesRepo(FakeD1())
 
     created = await repo.create(name="Acme", website_url="https://acme.example.com")
+    other = await repo.create(name="Other", website_url="https://other.example.com")
     fetched = await repo.get(created["id"])
     assert fetched == created
 
@@ -154,3 +243,7 @@ async def test_full_round_trip_create_get_update_gbp_claim_set_lifecycle():
     refreshed = await repo.get(created["id"])
     assert refreshed["gbp_claim_status"] == "unknown"
     assert refreshed["lifecycle_status"] == "discovered"
+    untouched = await repo.get(other["id"])
+    assert untouched["gbp_claim_status"] == ""
+    assert untouched["lifecycle_status"] == "discovered"
+    assert untouched["name"] == "Other"

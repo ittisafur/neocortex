@@ -13,7 +13,10 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import select
+
+from neocortex.db.models import LatencyMetric
+from neocortex.db.session import Database, row_to_dict
 
 
 def _avg(values: list[float]) -> float | None:
@@ -23,8 +26,8 @@ def _avg(values: list[float]) -> float | None:
 
 
 class LatencyMetricsRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def create(
         self,
@@ -38,35 +41,33 @@ class LatencyMetricsRepo:
         """Insert one metric row (`POST /internal/metrics`)."""
         metric_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
-        await self._db.run(
-            """
-            INSERT INTO latency_metrics (
-                id, type, reply_gap_ms, speech_ms,
-                completion_tokens, prompt_tokens, recorded_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            metric_id,
-            type,
-            reply_gap_ms,
-            speech_ms,
-            completion_tokens,
-            prompt_tokens,
-            now,
-        )
-        row = await self._db.first(
-            "SELECT * FROM latency_metrics WHERE id = ?", metric_id
-        )
-        assert row is not None
-        return row
+        with self._db.session() as session:
+            session.add(
+                LatencyMetric(
+                    id=metric_id,
+                    type=type,
+                    reply_gap_ms=reply_gap_ms,
+                    speech_ms=speech_ms,
+                    completion_tokens=completion_tokens,
+                    prompt_tokens=prompt_tokens,
+                    recorded_at=now,
+                )
+            )
+        with self._db.session() as session:
+            row = session.scalars(
+                select(LatencyMetric).where(LatencyMetric.id == metric_id)
+            ).first()
+            assert row is not None
+            return row_to_dict(row)
 
     async def list_recent(self, limit: int = 50) -> list[dict[str, Any]]:
-        return await self._db.all(
-            """
-            SELECT * FROM latency_metrics
-            ORDER BY recorded_at DESC LIMIT ?
-            """,
-            limit,
-        )
+        with self._db.session() as session:
+            rows = session.scalars(
+                select(LatencyMetric)
+                .order_by(LatencyMetric.recorded_at.desc())
+                .limit(limit)
+            ).all()
+            return [row_to_dict(row) for row in rows]
 
     async def get_latency(self) -> dict[str, Any]:
         """Summary shape returned by sales-agent's `getLatency` (and the

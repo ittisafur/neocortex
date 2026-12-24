@@ -15,7 +15,7 @@ import neocortex.scout.enrichment.tomba as tomba
 import neocortex.scout.enrichment.treg as treg
 import neocortex.scout.enrichment.verifalia as verifalia
 import neocortex.scout.enrichment.zerobounce as zerobounce
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.scout.enrichment.types import ProviderRotateError
 from neocortex.scout.free_tier import FreeTierExhausted
 from scout_fakes import FakeRawD1Binding
@@ -111,11 +111,14 @@ async def _use(provider):
 
 
 async def _booked(env, provider):
-    rows = await D1(env.DB).all(
-        "SELECT credits_used FROM provider_usage "
-        "WHERE provider = ? AND operation = 'free_tier' ORDER BY rowid",
-        provider,
-    )
+    rows = [
+        dict(r)
+        for r in env.DB._conn.execute(
+            "SELECT credits_used FROM provider_usage "
+            "WHERE provider = ? AND operation = 'free_tier' ORDER BY rowid",
+            (provider,),
+        ).fetchall()
+    ]
     return [r["credits_used"] for r in rows]
 
 

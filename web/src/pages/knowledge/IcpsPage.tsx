@@ -9,7 +9,9 @@ import { PanelSkeleton } from "@/components/ui/skeleton";
 import { errMessage } from "@/features/voice/err";
 import { PageHeader } from "@/features/knowledge/PageHeader";
 import { ProfileSelect } from "@/features/knowledge/ProfileSelect";
+import { DemoUnavailable } from "@/components/DemoUnavailable";
 import { api } from "@/lib/api";
+import { useIsDemo } from "@/lib/useCurrentUser";
 import type { Campaign, Icp, Job } from "@/lib/types";
 
 type IcpRow = Icp & {
@@ -24,6 +26,7 @@ type IcpRow = Icp & {
 function FindLeads({ icp, industries }: { icp: IcpRow; industries: string[] }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
+  const isDemo = useIsDemo();
   const [industry, setIndustry] = useState(industries[0] ?? "");
 
   const create = useMutation({
@@ -49,6 +52,10 @@ function FindLeads({ icp, industries }: { icp: IcpRow; industries: string[] }) {
       navigate(`/leads/campaigns/${campaign.id}`, { state });
     },
   });
+
+  if (isDemo) {
+    return <DemoUnavailable className="text-xs text-ink/55" />;
+  }
 
   return (
     <div className="flex flex-col items-end gap-1.5">
@@ -86,6 +93,7 @@ function FindLeads({ icp, industries }: { icp: IcpRow; industries: string[] }) {
 
 export function IcpsPage() {
   const qc = useQueryClient();
+  const isDemo = useIsDemo();
   const [profileId, setProfileId] = useState("");
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
@@ -121,7 +129,7 @@ export function IcpsPage() {
 
   function handleGenerate(event: React.FormEvent) {
     event.preventDefault();
-    if (!profileId || !prompt.trim()) return;
+    if (isDemo || !profileId || !prompt.trim()) return;
     generate.mutate({
       profile_id: profileId,
       prompt: prompt.trim(),
@@ -142,6 +150,11 @@ export function IcpsPage() {
         subtitle="Generate Ideal Customer Profiles from company knowledge, then approve for Scout."
       />
 
+      {isDemo ? (
+        <div className="reveal reveal-delay-1 border border-line bg-panel p-5">
+          <DemoUnavailable />
+        </div>
+      ) : (
       <form
         onSubmit={handleGenerate}
         className="reveal reveal-delay-1 grid gap-4 border border-line bg-panel p-5 md:grid-cols-2"
@@ -181,6 +194,7 @@ export function IcpsPage() {
           <p className="text-sm text-danger md:col-span-2">{mutationError}</p>
         ) : null}
       </form>
+      )}
 
       {icpsQuery.isError ? (
         <p className="text-sm text-danger">{errMessage(icpsQuery.error)}</p>
@@ -229,6 +243,9 @@ export function IcpsPage() {
                     </div>
                     <div className="flex flex-wrap gap-2">
                       {icp.status !== "approved" ? (
+                        isDemo ? (
+                          <DemoUnavailable className="text-xs text-ink/55" />
+                        ) : (
                         <Button
                           type="button"
                           size="sm"
@@ -239,6 +256,7 @@ export function IcpsPage() {
                             ? "Approving…"
                             : "Approve"}
                         </Button>
+                        )
                       ) : (
                         <FindLeads
                           icp={icp}

@@ -17,6 +17,7 @@ from workers import fetch
 
 from neocortex.scout.enrichment.types import ProviderRotateError, error_detail
 from neocortex.scout.free_tier import spend
+from neocortex.scout.enrichment.schemas import APIFY_PLACE, parse_apify_items
 from neocortex.scout.providers.geoapify import BackupSource, business, number, obj, rows, text
 
 RUN_URL = (
@@ -33,35 +34,36 @@ RUN_TIMEOUT_SECONDS = 150
 
 
 def _map_place(place: dict, industry: str) -> dict:
+    parsed = APIFY_PLACE.validate_python(place)
     # Dropped here because the actor's own `skipClosedPlaces` costs extra.
-    if place.get("permanentlyClosed") is True:
+    if parsed.permanentlyClosed is True:
         return {}
-    location = obj(place.get("location"))
-    categories = place.get("categories")
+    location = obj(parsed.location)
+    categories = parsed.categories
     return business(
         "apify",
-        place.get("placeId"),
-        place.get("title"),
-        place.get("website"),
-        address=text(place.get("address")),
-        city=text(place.get("city")),
-        state=text(place.get("state")),
-        country=text(place.get("countryCode")).upper(),
-        postal_code=text(place.get("postalCode")),
+        parsed.placeId,
+        parsed.title,
+        parsed.website,
+        address=text(parsed.address),
+        city=text(parsed.city),
+        state=text(parsed.state),
+        country=text(parsed.countryCode).upper(),
+        postal_code=text(parsed.postalCode),
         latitude=number(location.get("lat")),
         longitude=number(location.get("lng")),
-        phone=text(place.get("phone")) or text(place.get("phoneUnformatted")),
+        phone=text(parsed.phone) or text(parsed.phoneUnformatted),
         industry=industry,
         types=[c for c in categories if isinstance(c, str)]
         if isinstance(categories, list)
         else [],
         business_status="CLOSED_TEMPORARILY"
-        if place.get("temporarilyClosed") is True
+        if parsed.temporarilyClosed is True
         else "OPERATIONAL",
-        google_maps_uri=text(place.get("url")),
-        rating=number(place.get("totalScore")),
-        review_count=int(number(place.get("reviewsCount"))),
-        photo_count=int(number(place.get("imagesCount"))),
+        google_maps_uri=text(parsed.url),
+        rating=number(parsed.totalScore),
+        review_count=int(number(parsed.reviewsCount)),
+        photo_count=int(number(parsed.imagesCount)),
     )
 
 
@@ -105,4 +107,5 @@ class ApifyPlacesProvider(BackupSource):
             raise ProviderRotateError(
                 f"Apify HTTP {res.status}{await error_detail(res, api_key)}", res.status
             )
-        return [_map_place(place, industry) for place in rows(await res.json())]
+        payload = parse_apify_items(await res.json())
+        return [_map_place(place, industry) for place in rows(payload)]

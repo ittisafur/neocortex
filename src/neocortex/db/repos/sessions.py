@@ -9,12 +9,12 @@ from typing import Any
 from sqlalchemy import delete, select
 
 from neocortex.db.models import Session as SessionRow
-from neocortex.db.session import as_database, row_to_dict
+from neocortex.db.session import Database, row_to_dict
 
 
 class SessionsRepo:
     def __init__(self, db: Any) -> None:
-        self._db = as_database(db)
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def create(
         self,

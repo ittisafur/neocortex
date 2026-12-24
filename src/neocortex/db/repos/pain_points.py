@@ -11,21 +11,37 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import delete, insert, select
+
+from neocortex.db.models import PainPoint
+from neocortex.db.session import Database, row_to_dict
+
+# 9 bound columns per row; stay under D1's 100-parameter cap.
+_INSERT_CHUNK = 10
+
+
+def chunk_rows(items: list[Any], size: int) -> list[list[Any]]:
+    return [items[i : i + size] for i in range(0, len(items), size)]
 
 
 class PainPointsRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def list_for_business(self, business_id: str) -> list[dict[str, Any]]:
-        return await self._db.all(
-            "SELECT * FROM pain_points WHERE business_id = ? ORDER BY created_at DESC",
-            business_id,
-        )
+        with self._db.session() as session:
+            rows = session.scalars(
+                select(PainPoint)
+                .where(PainPoint.business_id == business_id)
+                .order_by(PainPoint.created_at.desc())
+            ).all()
+            return [row_to_dict(row) for row in rows]
 
     async def delete_for_business(self, business_id: str) -> None:
-        await self._db.run("DELETE FROM pain_points WHERE business_id = ?", business_id)
+        with self._db.session() as session:
+            session.execute(
+                delete(PainPoint).where(PainPoint.business_id == business_id)
+            )
 
     async def insert_many(
         self,
@@ -34,29 +50,13 @@ class PainPointsRepo:
         *,
         source: str = "ai",
     ) -> list[dict[str, Any]]:
-        """Replace is caller's job (`delete_for_business` first). Inserts one
-        row per item; every column is never-None (`""` / `0`)."""
+        """Replace is caller's job (`delete_for_business` first). Inserts
+        rows in chunks under D1's bound-parameter cap; every column is
+        never-None (`""` / `0`)."""
         now = datetime.now(timezone.utc).isoformat()
         created: list[dict[str, Any]] = []
         for item in items:
             row_id = "pain_" + uuid.uuid4().hex
-            await self._db.run(
-                """
-                INSERT INTO pain_points (
-                    id, business_id, category, title, description, evidence,
-                    confidence, source, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                row_id,
-                business_id,
-                str(item.get("category") or ""),
-                str(item.get("title") or ""),
-                str(item.get("description") or ""),
-                str(item.get("evidence") or ""),
-                float(item.get("confidence") or 0),
-                source,
-                now,
-            )
             created.append(
                 {
                     "id": row_id,
@@ -70,4 +70,7 @@ class PainPointsRepo:
                     "created_at": now,
                 }
             )
+        for chunk in chunk_rows(created, _INSERT_CHUNK):
+            with self._db.session() as session:
+                session.execute(insert(PainPoint).values(chunk))
         return created

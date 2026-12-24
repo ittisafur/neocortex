@@ -1,21 +1,26 @@
-"""Admin user management + demo expiry login via `neocortex.auth.routes`."""
+"""Admin user management + demo expiry login via FastAPI `call(...)`."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
 import sqlite3
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+_API_TESTS = Path(__file__).resolve().parents[1] / "api"
+if str(_API_TESTS) not in sys.path:
+    sys.path.insert(0, str(_API_TESTS))
+
+from support import call as handle
 from neocortex.auth.password import hash_password
 from neocortex.auth.roles import SUPERADMIN_EMAIL
-from neocortex.auth.routes import handle
 from neocortex.auth.sessions import new_expiry
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.sessions import SessionsRepo
 from neocortex.db.repos.users import UsersRepo
 
@@ -85,7 +90,7 @@ class FakeRequest:
         self,
         *,
         headers: dict | None = None,
-        body: dict | None = None,
+        body: Any = None,
     ) -> None:
         self.headers = headers or {}
         self._body = body
@@ -110,7 +115,7 @@ async def _seed_admin(
     role: str = "admin",
     user_id: str = "admin1",
 ) -> str:
-    users = UsersRepo(D1(env.DB))
+    users = UsersRepo(Database(env.DB))
     await users.create(
         id=user_id,
         email=email,
@@ -119,7 +124,7 @@ async def _seed_admin(
         role=role,
     )
     token = "sess-admin-token"
-    await SessionsRepo(D1(env.DB)).create(
+    await SessionsRepo(Database(env.DB)).create(
         user_id=user_id,
         token=token,
         expires_at=new_expiry(),
@@ -186,7 +191,9 @@ async def test_list_and_create_and_delete_users():
     )
     assert delete_resp.status == 200
     assert json.loads(delete_resp.body) == {"ok": True}
-    assert await UsersRepo(D1(env.DB)).get_by_id(demo_id) is None
+    assert await UsersRepo(Database(env.DB)).get_by_id(demo_id) is None
+    admin_id = listed["users"][0]["id"]
+    assert await UsersRepo(Database(env.DB)).get_by_id(admin_id) is not None
 
 
 @pytest.mark.asyncio
@@ -214,7 +221,7 @@ async def test_admin_cannot_create_superadmin():
 async def test_admin_cannot_delete_superadmin():
     env = FakeEnv()
     token = await _seed_admin(env, role="admin", user_id="admin1")
-    await UsersRepo(D1(env.DB)).create(
+    await UsersRepo(Database(env.DB)).create(
         id="sa1",
         email="sa@example.com",
         name="SA",
@@ -248,7 +255,7 @@ async def test_cannot_delete_self():
 async def test_login_rejects_expired_demo_and_deletes_user():
     env = FakeEnv()
     past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
-    await UsersRepo(D1(env.DB)).create(
+    await UsersRepo(Database(env.DB)).create(
         id="demo1",
         email="demo@example.com",
         name="Demo",
@@ -265,7 +272,7 @@ async def test_login_rejects_expired_demo_and_deletes_user():
     assert resp.status == 403
     body = json.loads(resp.body)
     assert body["error"] == "demo_expired"
-    assert await UsersRepo(D1(env.DB)).get_by_id("demo1") is None
+    assert await UsersRepo(Database(env.DB)).get_by_id("demo1") is None
 
 
 @pytest.mark.asyncio
@@ -318,8 +325,8 @@ async def test_admin_cannot_claim_reserved_superadmin_email(email, role):
         env, token, {"email": email, "name": "x", "password": "pw", "role": role}
     )
     assert resp.status == 403
-    assert await UsersRepo(D1(env.DB)).get_by_email(SUPERADMIN_EMAIL) is None
-    assert await UsersRepo(D1(env.DB)).count() == 1
+    assert await UsersRepo(Database(env.DB)).get_by_email(SUPERADMIN_EMAIL) is None
+    assert await UsersRepo(Database(env.DB)).count() == 1
 
 
 @pytest.mark.asyncio
@@ -381,6 +388,72 @@ async def test_create_user_rejects_blank_email():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/api/auth/users", "/api/auth/demo-users"])
+@pytest.mark.parametrize("body", [[1], 1, '"x"', True])
+async def test_create_user_non_object_body_is_400(path, body):
+    env = FakeEnv()
+    token = await _seed_admin(env)
+    resp = await handle(
+        FakeRequest(headers=_session_headers(token), body=body),
+        env,
+        path,
+        "POST",
+    )
+    assert resp.status == 400
+    payload = json.loads(resp.body)
+    assert payload["ok"] is False
+    assert payload["error"] == "email required"
+
+
+@pytest.mark.asyncio
+async def test_login_json_array_body_is_400():
+    env = FakeEnv()
+    resp = await handle(
+        FakeRequest(body=["not", "an", "object"]),
+        env,
+        "/api/auth/login",
+        "POST",
+    )
+    assert resp.status == 400
+    body = json.loads(resp.body)
+    assert body["ok"] is False
+    assert body["error"] == "email and password required"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("password", [12345, True, ["x"]])
+async def test_login_non_string_password_is_400(password):
+    env = FakeEnv()
+    await _seed_admin(env, email="known@example.com", password="admin-pass")
+    resp = await handle(
+        FakeRequest(body={"email": "known@example.com", "password": password}),
+        env,
+        "/api/auth/login",
+        "POST",
+    )
+    assert resp.status == 400
+    body = json.loads(resp.body)
+    assert body["ok"] is False
+    assert body["error"] == "email and password required"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("email", [1, True, ["a@b.c"]])
+async def test_login_non_string_email_is_400(email):
+    env = FakeEnv()
+    resp = await handle(
+        FakeRequest(body={"email": email, "password": "admin-pass"}),
+        env,
+        "/api/auth/login",
+        "POST",
+    )
+    assert resp.status == 400
+    body = json.loads(resp.body)
+    assert body["ok"] is False
+    assert body["error"] == "email and password required"
+
+
+@pytest.mark.asyncio
 async def test_login_is_case_insensitive_on_email():
     env = FakeEnv()
     await _seed_admin(env, email="admin@example.com", password="admin-pass")
@@ -391,7 +464,12 @@ async def test_login_is_case_insensitive_on_email():
         "POST",
     )
     assert resp.status == 200
-    assert json.loads(resp.body)["user"]["email"] == "admin@example.com"
+    body = json.loads(resp.body)
+    assert body["user"]["email"] == "admin@example.com"
+    assert "password_hash" not in body["user"]
+    cookie = resp.headers.get("set-cookie") or resp.headers.get("Set-Cookie")
+    assert cookie
+    assert "session=" in cookie
 
 
 @pytest.mark.asyncio
@@ -403,7 +481,7 @@ async def test_get_by_email_matches_legacy_mixed_case_rows():
         "VALUES ('legacy', 'Legacy@Example.com', '', 'x:y', 'operator', '', '')"
     )
     conn.commit()
-    row = await UsersRepo(D1(env.DB)).get_by_email("legacy@example.COM")
+    row = await UsersRepo(Database(env.DB)).get_by_email("legacy@example.COM")
     assert row is not None and row["id"] == "legacy"
 
 
@@ -451,7 +529,7 @@ async def test_get_by_email_prefers_exact_normalized_match_over_older_lookalike(
     _raw_user(conn, "lookalike", "Dup@Example.com", "2026-01-01T00:00:00+00:00")
     _raw_user(conn, "exact", "dup@example.com", "2026-06-01T00:00:00+00:00")
     for query in ("dup@example.com", "DUP@EXAMPLE.COM", " Dup@example.com "):
-        row = await UsersRepo(D1(env.DB)).get_by_email(query)
+        row = await UsersRepo(Database(env.DB)).get_by_email(query)
         assert row is not None and row["id"] == "exact"
 
 
@@ -461,14 +539,14 @@ async def test_get_by_email_falls_back_to_oldest_lookalike():
     conn = env.DB._conn
     _raw_user(conn, "newer", "DUP@example.com", "2026-06-01T00:00:00+00:00")
     _raw_user(conn, "older", "Dup@example.com", "2026-01-01T00:00:00+00:00")
-    row = await UsersRepo(D1(env.DB)).get_by_email("dup@example.com")
+    row = await UsersRepo(Database(env.DB)).get_by_email("dup@example.com")
     assert row is not None and row["id"] == "older"
 
 
 async def _session_count(env: FakeEnv, user_id: str) -> int:
-    row = await D1(env.DB).first(
-        "SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?", user_id
-    )
+    row = env.DB._conn.execute(
+        "SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?", (user_id,)
+    ).fetchone()
     return int(row["n"])
 
 
@@ -476,18 +554,18 @@ async def _session_count(env: FakeEnv, user_id: str) -> int:
 async def test_set_role_revokes_all_sessions_of_that_user_only():
     env = FakeEnv()
     await _seed_admin(env, user_id="admin1")
-    await SessionsRepo(D1(env.DB)).create(
+    await SessionsRepo(Database(env.DB)).create(
         user_id="admin1", token="second-device", expires_at=new_expiry()
     )
-    await UsersRepo(D1(env.DB)).create(
+    await UsersRepo(Database(env.DB)).create(
         id="other", email="other@example.com", password_hash="x:y"
     )
-    await SessionsRepo(D1(env.DB)).create(
+    await SessionsRepo(Database(env.DB)).create(
         user_id="other", token="other-tok", expires_at=new_expiry()
     )
     assert await _session_count(env, "admin1") == 2
 
-    await UsersRepo(D1(env.DB)).set_role("admin1", "operator")
+    await UsersRepo(Database(env.DB)).set_role("admin1", "operator")
 
     assert await _session_count(env, "admin1") == 0
     assert await _session_count(env, "other") == 1
@@ -501,10 +579,86 @@ async def test_set_role_revokes_all_sessions_of_that_user_only():
 
 
 @pytest.mark.asyncio
+async def test_me_rejects_expired_session():
+    env = FakeEnv()
+    await _seed_admin(env, user_id="admin1")
+    past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    await SessionsRepo(Database(env.DB)).create(
+        user_id="admin1", token="expired-tok", expires_at=past
+    )
+    resp = await handle(
+        FakeRequest(headers=_session_headers("expired-tok")),
+        env,
+        "/api/auth/me",
+        "GET",
+    )
+    assert resp.status == 401
+    assert json.loads(resp.body)["error"] == "not authenticated"
+
+
+@pytest.mark.asyncio
+async def test_me_deletes_expired_demo_user():
+    env = FakeEnv()
+    past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    await UsersRepo(Database(env.DB)).create(
+        id="demo1",
+        email="demo@example.com",
+        name="Demo",
+        password_hash=await hash_password("demo-pass"),
+        role="demo",
+        expires_at=past,
+    )
+    await SessionsRepo(Database(env.DB)).create(
+        user_id="demo1", token="demo-tok", expires_at=new_expiry()
+    )
+    resp = await handle(
+        FakeRequest(headers=_session_headers("demo-tok")),
+        env,
+        "/api/auth/me",
+        "GET",
+    )
+    assert resp.status == 403
+    assert json.loads(resp.body)["error"] == "demo_expired"
+    assert await UsersRepo(Database(env.DB)).get_by_id("demo1") is None
+
+
+@pytest.mark.asyncio
+async def test_logout_deletes_the_session_row():
+    env = FakeEnv()
+    token = await _seed_admin(env, user_id="admin1")
+    resp = await handle(
+        FakeRequest(headers=_session_headers(token)),
+        env,
+        "/api/auth/logout",
+        "POST",
+    )
+    assert resp.status == 200
+    assert await SessionsRepo(Database(env.DB)).get_by_token(token) is None
+    me = await handle(
+        FakeRequest(headers=_session_headers(token)),
+        env,
+        "/api/auth/me",
+        "GET",
+    )
+    assert me.status == 401
+
+
+@pytest.mark.asyncio
+async def test_get_by_id_does_not_treat_a_list_as_an_id():
+    env = FakeEnv()
+    await _seed_admin(env, user_id="admin1")
+    try:
+        row = await UsersRepo(Database(env.DB)).get_by_id(["admin1"])  # type: ignore[arg-type]
+    except Exception:
+        return
+    assert row is None or row.get("id") != "admin1"
+
+
+@pytest.mark.asyncio
 async def test_set_password_hash_revokes_all_sessions():
     env = FakeEnv()
     await _seed_admin(env, user_id="admin1")
-    await UsersRepo(D1(env.DB)).set_password_hash("admin1", await hash_password("new"))
+    await UsersRepo(Database(env.DB)).set_password_hash("admin1", await hash_password("new"))
     assert await _session_count(env, "admin1") == 0
 
 
@@ -549,3 +703,38 @@ def test_migration_0009_fails_loudly_on_duplicates_without_deleting():
         conn.executescript(_MIGRATION_0009)
     conn.rollback()
     assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 2
+
+
+@pytest.mark.asyncio
+async def test_login_unknown_email_and_wrong_password_share_401_and_hash(monkeypatch):
+    from neocortex.auth.password import DUMMY_PASSWORD_HASH, verify_password
+
+    env = FakeEnv()
+    await _seed_admin(env, email="admin@example.com", password="admin-pass")
+    seen: list[str] = []
+    real = verify_password
+
+    async def spy(password: str, stored: str) -> bool:
+        seen.append(stored)
+        return await real(password, stored)
+
+    monkeypatch.setattr("neocortex.auth.routes.verify_password", spy)
+
+    unknown = await handle(
+        FakeRequest(body={"email": "nobody@example.com", "password": "admin-pass"}),
+        env,
+        "/api/auth/login",
+        "POST",
+    )
+    wrong = await handle(
+        FakeRequest(body={"email": "admin@example.com", "password": "wrong-pass"}),
+        env,
+        "/api/auth/login",
+        "POST",
+    )
+    assert unknown.status == 401
+    assert wrong.status == 401
+    assert json.loads(unknown.body) == {"ok": False, "error": "invalid credentials"}
+    assert json.loads(wrong.body) == json.loads(unknown.body)
+    assert seen[0] == DUMMY_PASSWORD_HASH
+    assert seen[1] != DUMMY_PASSWORD_HASH

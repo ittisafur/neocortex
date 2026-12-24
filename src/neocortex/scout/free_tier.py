@@ -18,7 +18,10 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, NamedTuple
 
-from neocortex.db.d1 import D1
+from sqlalchemy import delete, func, insert, literal, select
+
+from neocortex.db.models import ProviderUsage
+from neocortex.db.session import Database
 from neocortex.scout.enrichment.types import ProviderRotateError
 
 LEDGER_OPERATION = "free_tier"
@@ -100,32 +103,44 @@ async def spend(env: Any, provider: str, credits: float = 1) -> None:
     """Book `credits`, or raise `FreeTierExhausted` without booking anything."""
     cap = cap_for(env, provider)
     booking = "usage_" + uuid.uuid4().hex
+    credits_f = float(credits)
+    created_at = datetime.now(timezone.utc).isoformat()
+    used = (
+        select(func.coalesce(func.sum(ProviderUsage.credits_used), 0))
+        .where(
+            ProviderUsage.provider == provider,
+            ProviderUsage.operation == LEDGER_OPERATION,
+            ProviderUsage.created_at >= period_start(provider),
+        )
+        .scalar_subquery()
+    )
     # One statement, so parallel workflows cannot both take the last credit.
     # The tolerance absorbs float rounding on the dollar-based caps.
-    result = await D1(env.DB).run(
-        """
-        INSERT INTO provider_usage
-            (id, provider, operation, credits_used, estimated_cost_usd,
-             meta_json, created_at)
-        SELECT ?, ?, ?, ?, 0, ?, ?
-        WHERE (
-            SELECT COALESCE(SUM(credits_used), 0) FROM provider_usage
-            WHERE provider = ? AND operation = ? AND created_at >= ?
-        ) + ? <= ? + 0.000001
-        """,
-        booking,
-        provider,
-        LEDGER_OPERATION,
-        float(credits),
-        json.dumps({}),
-        datetime.now(timezone.utc).isoformat(),
-        provider,
-        LEDGER_OPERATION,
-        period_start(provider),
-        float(credits),
-        cap,
+    stmt = insert(ProviderUsage).from_select(
+        [
+            "id",
+            "provider",
+            "operation",
+            "credits_used",
+            "estimated_cost_usd",
+            "meta_json",
+            "created_at",
+        ],
+        select(
+            literal(booking),
+            literal(provider),
+            literal(LEDGER_OPERATION),
+            literal(credits_f),
+            literal(0),
+            literal(json.dumps({})),
+            literal(created_at),
+        ).where(used + credits_f <= cap + 0.000001),
     )
-    if not result.get("changes"):
+    db = Database(env.DB)
+    with db.session() as session:
+        result = session.execute(stmt)
+        changes = result.rowcount
+    if not changes:
         period = FREE_TIERS[provider].period
         when = "one-time" if period == "once" else f"this {period}'s"
         raise FreeTierExhausted(f"{provider}: {when} free allowance is used up")
@@ -138,5 +153,7 @@ async def void_rejected(env: Any, provider: str) -> None:
     before a working key is added."""
     booking = _latest_booking.get().get(provider)
     if booking:
-        await D1(env.DB).run("DELETE FROM provider_usage WHERE id = ?", booking)
+        db = Database(env.DB)
+        with db.session() as session:
+            session.execute(delete(ProviderUsage).where(ProviderUsage.id == booking))
         _latest_booking.set({**_latest_booking.get(), provider: ""})

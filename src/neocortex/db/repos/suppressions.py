@@ -8,14 +8,17 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from neocortex.db.d1 import D1
+from sqlalchemy import insert, select
+
+from neocortex.db.models import Suppression
+from neocortex.db.session import Database, row_to_dict
 
 KINDS = frozenset({"phone", "email", "domain"})
 
 
 class SuppressionsRepo:
-    def __init__(self, db: D1) -> None:
-        self._db = db
+    def __init__(self, db: Any) -> None:
+        self._db = db if isinstance(db, Database) else Database(db)
 
     async def add(
         self, kind: str, value: str, *, reason: str = "", source: str = ""
@@ -26,31 +29,35 @@ class SuppressionsRepo:
         value = value.strip().lower() if kind != "phone" else value.strip()
         if not value:
             raise ValueError("suppression value is required")
-        await self._db.run(
-            """
-            INSERT OR IGNORE INTO suppressions (id, kind, value, reason, source, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            "sup_" + uuid.uuid4().hex,
-            kind,
-            value,
-            reason,
-            source,
-            datetime.now(timezone.utc).isoformat(),
-        )
-        row = await self._db.first(
-            "SELECT * FROM suppressions WHERE kind = ? AND value = ?", kind, value
-        )
-        assert row is not None
-        return row
+        with self._db.session() as session:
+            session.execute(
+                insert(Suppression)
+                .prefix_with("OR IGNORE")
+                .values(
+                    id="sup_" + uuid.uuid4().hex,
+                    kind=kind,
+                    value=value,
+                    reason=reason,
+                    source=source,
+                    created_at=datetime.now(timezone.utc).isoformat(),
+                )
+            )
+            row = session.scalars(
+                select(Suppression).where(
+                    Suppression.kind == kind, Suppression.value == value
+                )
+            ).first()
+            assert row is not None
+            return row_to_dict(row)
 
     async def is_suppressed(self, kind: str, value: str) -> bool:
         value = value.strip().lower() if kind != "phone" else value.strip()
         if not value:
             return False
-        row = await self._db.first(
-            "SELECT 1 AS hit FROM suppressions WHERE kind = ? AND value = ?",
-            kind,
-            value,
-        )
-        return row is not None
+        with self._db.session() as session:
+            hit = session.scalars(
+                select(Suppression.id).where(
+                    Suppression.kind == kind, Suppression.value == value
+                )
+            ).first()
+            return hit is not None

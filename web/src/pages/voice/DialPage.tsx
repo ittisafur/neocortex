@@ -2,8 +2,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { DemoUnavailable } from "@/components/DemoUnavailable";
 import { PageHeader } from "@/features/voice/PageHeader";
 import { errMessage } from "@/features/voice/err";
+import { useIsDemo } from "@/lib/useCurrentUser";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -62,6 +64,7 @@ const selectClass =
 
 export function DialPage() {
   const qc = useQueryClient();
+  const isDemo = useIsDemo();
   const [formError, setFormError] = useState("");
   const [focusRoom, setFocusRoom] = useState<string | null>(null);
   const [pendingDropRoom, setPendingDropRoom] = useState<string | null>(null);
@@ -130,6 +133,7 @@ export function DialPage() {
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (isDemo) return;
     setFormError("");
     const form = event.currentTarget;
     const phone = (form.elements.namedItem("phone") as HTMLInputElement).value.trim();
@@ -171,9 +175,17 @@ export function DialPage() {
           </CardHeader>
           <CardContent>
             <form className="space-y-4" onSubmit={onSubmit}>
+              {isDemo ? <DemoUnavailable /> : null}
               <div className="space-y-1.5">
                 <Label htmlFor="phone">Phone</Label>
-                <Input id="phone" name="phone" placeholder="+15551234567" autoComplete="tel" required />
+                <Input
+                  id="phone"
+                  name="phone"
+                  placeholder="+15551234567"
+                  autoComplete="tel"
+                  required
+                  disabled={isDemo}
+                />
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="company_profile_id">Company profile</Label>
@@ -186,6 +198,7 @@ export function DialPage() {
                     className={selectClass}
                     defaultValue=""
                     required
+                    disabled={isDemo}
                   >
                     <option value="" disabled>
                       Select profile
@@ -207,23 +220,23 @@ export function DialPage() {
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label htmlFor="lead_name">Lead name</Label>
-                  <Input id="lead_name" name="lead_name" placeholder="optional" />
+                  <Input id="lead_name" name="lead_name" placeholder="optional" disabled={isDemo} />
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="company_name">Company name</Label>
-                  <Input id="company_name" name="company_name" placeholder="optional" />
+                  <Input id="company_name" name="company_name" placeholder="optional" disabled={isDemo} />
                 </div>
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="messaging_angle">Messaging angle</Label>
-                <Input id="messaging_angle" name="messaging_angle" placeholder="optional" />
+                <Input id="messaging_angle" name="messaging_angle" placeholder="optional" disabled={isDemo} />
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="call_opener">Call opener</Label>
-                <Input id="call_opener" name="call_opener" placeholder="optional" />
+                <Input id="call_opener" name="call_opener" placeholder="optional" disabled={isDemo} />
               </div>
               {formError ? <p className="text-sm text-danger">{formError}</p> : null}
-              <Button type="submit" variant="accent" disabled={dial.isPending}>
+              <Button type="submit" variant="accent" disabled={isDemo || dial.isPending}>
                 {dial.isPending ? "Dispatching…" : "Call now"}
               </Button>
             </form>
@@ -263,14 +276,18 @@ export function DialPage() {
                   attempt {st?.attempt ?? focused.attempt}/{st?.max_attempts ?? 3} · participants{" "}
                   {st?.participants ?? focused.participants}
                 </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={drop.isPending || focused.operator_drop}
-                  onClick={() => setPendingDropRoom(focused.room)}
-                >
-                  {drop.isPending && drop.variables === focused.room ? "Cancelling…" : "Cancel call"}
-                </Button>
+                {isDemo ? (
+                  <DemoUnavailable />
+                ) : (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={drop.isPending || focused.operator_drop}
+                    onClick={() => setPendingDropRoom(focused.room)}
+                  >
+                    {drop.isPending && drop.variables === focused.room ? "Cancelling…" : "Cancel call"}
+                  </Button>
+                )}
               </>
             ) : (
               <p className="text-sm text-ink/50">
@@ -326,15 +343,17 @@ export function DialPage() {
                       {row.participants === 1 ? "" : "s"}
                     </p>
                   </button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={drop.isPending || row.operator_drop}
-                    onClick={() => setPendingDropRoom(row.room)}
-                  >
-                    {drop.isPending && drop.variables === row.room ? "…" : "Cancel"}
-                  </Button>
+                  {isDemo ? null : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={drop.isPending || row.operator_drop}
+                      onClick={() => setPendingDropRoom(row.room)}
+                    >
+                      {drop.isPending && drop.variables === row.room ? "…" : "Cancel"}
+                    </Button>
+                  )}
                 </li>
               );
             })}

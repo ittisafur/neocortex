@@ -15,17 +15,21 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy import func, select
+
 from neocortex.auth.middleware import purge_expired_demo_users
-from neocortex.db.d1 import D1
+from neocortex.db.models import Business, CampaignLead, LeadScore
 from neocortex.db.repos.campaigns import CampaignsRepo
 from neocortex.db.repos.jobs import JobsRepo
+from neocortex.db.session import Database
+from neocortex.obs import error_text
 
 _ENRICHABLE_LIFECYCLES = frozenset({"qualified", "contact_found", "analyzing"})
 
 
 async def run_autopilot(env: Any) -> dict[str, Any]:
     """Run one autopilot tick. Returns an `AutopilotReport` dict (snake_case)."""
-    db = D1(env.DB)
+    db = Database(env.DB)
     await purge_expired_demo_users(db)
     try:
         from neocortex.scout.enrichment_service import recheck_unknown_emails
@@ -44,11 +48,15 @@ async def run_autopilot(env: Any) -> dict[str, Any]:
 
     for campaign in campaigns:
         campaign_id = campaign["id"]
-        lead_count_row = await db.first(
-            "SELECT COUNT(*) AS c FROM campaign_leads WHERE campaign_id = ?",
-            campaign_id,
-        )
-        lead_count = int(lead_count_row["c"]) if lead_count_row else 0
+        with db.session() as session:
+            lead_count = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(CampaignLead)
+                    .where(CampaignLead.campaign_id == campaign_id)
+                )
+                or 0
+            )
         target = int(campaign.get("autopilot_target_leads") or 40)
         discovery_enqueued = False
 
@@ -68,22 +76,32 @@ async def run_autopilot(env: Any) -> dict[str, Any]:
         if min_score <= 1:  # stored as a fraction; lead scores are 0-100
             min_score *= 100
         try:
-            scored = await db.all(
-                """
-                SELECT b.id AS business_id,
-                       ls.overall_score AS score,
-                       b.lifecycle_status AS lifecycle
-                FROM campaign_leads cl
-                INNER JOIN businesses b ON b.id = cl.business_id
-                INNER JOIN lead_scores ls ON ls.business_id = b.id
-                WHERE cl.campaign_id = ?
-                  AND ls.overall_score >= ?
-                  AND b.lifecycle_status IN ('qualified', 'contact_found', 'analyzing')
-                LIMIT 20
-                """,
-                campaign_id,
-                min_score,
-            )
+            with db.session() as session:
+                fetched = session.execute(
+                    select(
+                        Business.id,
+                        LeadScore.overall_score,
+                        Business.lifecycle_status,
+                    )
+                    .join(CampaignLead, CampaignLead.business_id == Business.id)
+                    .join(LeadScore, LeadScore.business_id == Business.id)
+                    .where(
+                        CampaignLead.campaign_id == campaign_id,
+                        LeadScore.overall_score >= min_score,
+                        Business.lifecycle_status.in_(
+                            ("qualified", "contact_found", "analyzing")
+                        ),
+                    )
+                    .limit(20)
+                ).all()
+            scored = [
+                {
+                    "business_id": business_id,
+                    "score": score,
+                    "lifecycle": lifecycle,
+                }
+                for business_id, score, lifecycle in fetched
+            ]
         except Exception:  # noqa: BLE001 — table may lag a migration; skip enrich loop
             scored = []
 
@@ -165,7 +183,7 @@ async def _maybe_run_discovery(
         await run_campaign_discovery(env, campaign_id, job_id, needed)
         status, error = "completed", ""
     except Exception as exc:  # noqa: BLE001 — best-effort; do not abort the tick
-        status, error = "failed", str(exc)[:500]
+        status, error = "failed", error_text(exc)[:500]
     # Close the row, or it would block this campaign's next discovery.
     try:
         await jobs_repo.update_status(job_id, status, error=error)

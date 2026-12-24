@@ -1,18 +1,24 @@
-"""Dispatch tests for `neocortex.voice.internal_routes.handle`."""
+"""Dispatch tests for `neocortex.voice.internal_routes`."""
 
 from __future__ import annotations
 
 import base64
 import json
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+_API_TESTS = Path(__file__).resolve().parents[1] / "api"
+if str(_API_TESTS) not in sys.path:
+    sys.path.insert(0, str(_API_TESTS))
+
+from support import call as handle
 from voice_fakes import FakeRawD1Binding, new_sqlite_conn
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.call_tasks import CallTasksRepo
 from neocortex.db.repos.profiles import ProfilesRepo
-from neocortex.voice.internal_routes import handle
 
 
 TOKEN = "test-agent-token"
@@ -73,7 +79,9 @@ def _body(resp: Any) -> dict:
 @pytest.mark.asyncio
 async def test_unrecognized_path_falls_through():
     env = FakeEnv()
-    assert await handle(FakeRequest(), env, "/api/other", "GET") is None
+    resp = await handle(FakeRequest(), env, "/api/other", "GET")
+    assert resp.status == 404
+    assert _body(resp) == {"error": "not found", "path": "/api/other"}
 
 
 @pytest.mark.asyncio
@@ -125,7 +133,7 @@ async def test_prompt_happy_path():
 @pytest.mark.asyncio
 async def test_profile_happy_path():
     env = FakeEnv(include_atlas=True)
-    created = await ProfilesRepo(D1(env.DB)).create(name="Acme Plumbing")
+    created = await ProfilesRepo(Database(env.DB)).create(name="Acme Plumbing")
     resp = await handle(
         FakeRequest(url=f"https://worker.example/internal/profile?id={created['id']}"),
         env,
@@ -241,11 +249,29 @@ async def test_appointments_check_and_book():
     assert nxt.status == 200
     assert "at" in _body(nxt)["next"]
 
+    late = await handle(
+        FakeRequest(
+            body={
+                "date": "2026-10-20",
+                "time": "22:00",
+                "market": "us",
+                "timezone": "America/Chicago",
+            }
+        ),
+        env,
+        "/internal/appointments/next",
+        "POST",
+    )
+    assert late.status == 200
+    nxt_late = _body(late)["next"]
+    assert nxt_late.startswith("2026-10-21")
+    assert "09:00" in nxt_late
+
 
 @pytest.mark.asyncio
 async def test_calls_updates_task_on_final_outcome():
     env = FakeEnv()
-    task = await CallTasksRepo(D1(env.DB)).create(
+    task = await CallTasksRepo(Database(env.DB)).create(
         phone="+15551234567",
         company_profile_id="prof_1",
         lead_name="Pat",
@@ -270,7 +296,7 @@ async def test_calls_updates_task_on_final_outcome():
     assert resp.status == 200
     assert _body(resp)["ok"] is True
 
-    refreshed = await CallTasksRepo(D1(env.DB)).get(task["id"])
+    refreshed = await CallTasksRepo(Database(env.DB)).get(task["id"])
     assert refreshed is not None
     assert refreshed["status"] == "done"
     assert refreshed["outcome"] == "booked"
@@ -279,7 +305,7 @@ async def test_calls_updates_task_on_final_outcome():
 @pytest.mark.asyncio
 async def test_calls_matches_task_by_call_task_id():
     env = FakeEnv()
-    repo = CallTasksRepo(D1(env.DB))
+    repo = CallTasksRepo(Database(env.DB))
     target = await repo.create(phone="+15551234567", company_profile_id="prof_1")
     newer = await repo.create(phone="+15551234567", company_profile_id="prof_1")
 
@@ -308,7 +334,7 @@ async def test_calls_matches_task_by_call_task_id():
 @pytest.mark.asyncio
 async def test_calls_unknown_call_task_id_falls_back_to_phone():
     env = FakeEnv()
-    repo = CallTasksRepo(D1(env.DB))
+    repo = CallTasksRepo(Database(env.DB))
     task = await repo.create(phone="+15551234567", company_profile_id="prof_1")
 
     resp = await handle(
@@ -362,6 +388,19 @@ async def test_recordings_without_binding_returns_503():
 
 
 @pytest.mark.asyncio
+async def test_recordings_missing_binding_beats_bad_body():
+    env = FakeEnv(recordings=None)
+    resp = await handle(
+        FakeRequest(body={"room": "bad", "kind": "mix"}),
+        env,
+        "/internal/recordings",
+        "POST",
+    )
+    assert resp.status == 503
+    assert "R2" in _body(resp)["detail"]
+
+
+@pytest.mark.asyncio
 async def test_recordings_happy_path():
     env = FakeEnv()
     payload = base64.b64encode(b"RIFFWAVDATA").decode()
@@ -392,7 +431,7 @@ async def test_redial_uses_dispatch_module():
     from unittest.mock import AsyncMock, patch
 
     env = FakeEnv(include_atlas=True)
-    profile = await ProfilesRepo(D1(env.DB)).create(name="Acme")
+    profile = await ProfilesRepo(Database(env.DB)).create(name="Acme")
 
     with patch(
         "neocortex.voice.dispatch.dispatch_outbound_call",
@@ -458,7 +497,7 @@ async def test_calls_removal_request_suppresses_number():
 
     # Plain "not interested" is not a do-not-call request.
     assert (await post("not_interested", "price too high", "call-1-1")).status == 200
-    repo = SuppressionsRepo(D1(env.DB))
+    repo = SuppressionsRepo(Database(env.DB))
     assert not await repo.is_suppressed("phone", "+15551234567")
 
     assert (await post("not_interested", "requested removal", "call-1-2")).status == 200

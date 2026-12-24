@@ -1,5 +1,6 @@
 """Round 2 review: adapter headers, conversion helpers, logging, entry import."""
 
+import importlib
 import importlib.util
 import json
 from pathlib import Path
@@ -12,12 +13,11 @@ from pydantic import BaseModel, StrictStr
 from neocortex.api.app import app
 from neocortex.api.deps import json_body, query_int, query_model, require_operator, session_user
 from neocortex.api.errors import ApiError, ErrorStyle, domain_router
-from neocortex.api.legacy import _legacy_handlers
 from neocortex.api.registry import ROUTE_MODULES
 from neocortex.api.responses import json_response, stream_response
 from neocortex.auth.password import hash_password
 from neocortex.auth.sessions import new_expiry
-from neocortex.db.d1 import D1
+from neocortex.db.session import Database
 from neocortex.db.repos.sessions import SessionsRepo
 from neocortex.db.repos.users import UsersRepo
 from support import call
@@ -147,9 +147,20 @@ def _ensure_round2_routes() -> None:
 
         return stream_response(chunks(), headers={"content-type": "audio/ogg"})
 
+    cleanup = domain_router()
+
+    @cleanup.get("/api/boom-once")
+    async def boom_once():
+        raise RuntimeError("kaboom")
+
+    @cleanup.get("/api/native-len")
+    async def native_len():
+        return json_response({"ok": True})
+
     app.include_router(router)
     app.include_router(session_router)
     app.include_router(stream_router)
+    app.include_router(cleanup)
     _remount_catch_all()
     app.state.round2_mounted = True
 
@@ -158,7 +169,7 @@ _ensure_round2_routes()
 
 
 async def _admin_cookie(env: FakeEnv) -> str:
-    db = D1(env.DB)
+    db = Database(env.DB)
     await UsersRepo(db).create(
         id="admin1",
         email="admin@example.com",
@@ -321,7 +332,7 @@ async def test_session_user_machine_token_is_none_session_is_user():
     assert machine.status == 200
     assert json.loads(machine.body) == {"user_id": None}
 
-    db = D1(env.DB)
+    db = Database(env.DB)
     await UsersRepo(db).create(
         id="op1",
         email="op@example.com",
@@ -349,16 +360,10 @@ def test_route_modules_register_routers_and_keep_icp_before_scout():
     assert ROUTE_MODULES.index("neocortex.scout.icp_routes") < ROUTE_MODULES.index(
         "neocortex.scout.routes"
     )
-    handler_modules = [
-        getattr(handle, "__module__", "") for handle in _legacy_handlers()
-    ]
-    assert "neocortex.llm.routes" not in handler_modules
-    assert "neocortex.jobs.routes" not in handler_modules
-    assert "neocortex.scout.insights_routes" not in handler_modules
-    assert "neocortex.auth.routes" in handler_modules
-    assert handler_modules.index("neocortex.scout.icp_routes") < handler_modules.index(
-        "neocortex.scout.routes"
-    )
+    for name in ROUTE_MODULES:
+        module = importlib.import_module(name)
+        assert getattr(module, "router", None) is not None, name
+        assert getattr(module, "handle", None) is None, name
 
 
 @pytest.mark.asyncio
@@ -400,13 +405,7 @@ async def test_request_logged_exactly_once(capsys):
 
 
 @pytest.mark.asyncio
-async def test_request_failed_logged_exactly_once(monkeypatch, capsys):
-    async def boom(request, env, path, method):
-        if path == "/api/boom-once":
-            raise RuntimeError("kaboom")
-        return None
-
-    monkeypatch.setattr("neocortex.api.legacy._legacy_handlers", lambda: (boom,))
+async def test_request_failed_logged_exactly_once(capsys):
     with pytest.raises(RuntimeError, match="kaboom"):
         await call(FakeRequest(), FakeEnv(), "/api/boom-once", "GET")
     events = []
@@ -466,21 +465,7 @@ async def test_write_error_after_response_start_is_not_request_failed(capsys):
 
 
 @pytest.mark.asyncio
-async def test_buffered_native_response_does_not_duplicate_content_length(monkeypatch):
-    class Native:
-        status = 200
-        headers = {
-            "content-type": "application/json",
-            "content-length": "12",
-        }
-        body = '{"ok": true}'
-
-    async def handle(request, env, path, method):
-        if path == "/api/native-len":
-            return Native()
-        return None
-
-    monkeypatch.setattr("neocortex.api.legacy._legacy_handlers", lambda: (handle,))
+async def test_buffered_native_response_does_not_duplicate_content_length():
     response = await call(FakeRequest(), FakeEnv(), "/api/native-len", "GET")
     lengths = [v for k, v in response.header_list if k == "content-length"]
     assert len(lengths) == 1

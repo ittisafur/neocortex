@@ -18,10 +18,10 @@ from neocortex.api.errors import (
     api_error_handler,
     domain_router,
     http_error_handler,
+    not_found_body,
     unhandled_error_handler,
     validation_error_handler,
 )
-from neocortex.api.legacy import dispatch_legacy
 from neocortex.api.registry import ROUTE_MODULES, iter_route_modules
 from neocortex.api.responses import ApiJSONResponse, json_response
 from neocortex.obs import log_event
@@ -86,6 +86,7 @@ class RequestLogMiddleware:
 
 def create_app() -> FastAPI:
     app = FastAPI(
+        title="Neocortex API",
         default_response_class=ApiJSONResponse,
         redirect_slashes=False,
         docs_url=None,
@@ -147,10 +148,15 @@ def create_app() -> FastAPI:
         if router is not None:
             app.include_router(router)
 
-    # Temporary: remaining handle() modules, last so converted routers win.
     @app.api_route("/{full_path:path}", methods=_CATCH_ALL_METHODS, include_in_schema=False)
-    async def legacy_catch_all(request: Request, full_path: str) -> Response:
-        return await dispatch_legacy(request)
+    async def unmatched(request: Request, full_path: str) -> Response:
+        path = request.url.path
+        request.scope["handler"] = "api_404"
+        headers: dict[str, str] = {}
+        if path.startswith("/webhooks/"):
+            headers["x-neocortex-unmatched"] = "1"
+            request.scope["skip_request_log"] = True
+        return json_response(not_found_body(path), status=404, headers=headers)
 
     return app
 
