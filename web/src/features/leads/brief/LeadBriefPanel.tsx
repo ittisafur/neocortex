@@ -243,6 +243,30 @@ export function LeadBriefPanel({
             )}
           </section>
 
+          {analysis?.first_job?.offer ? (
+            <section className="border border-line bg-panel p-4" aria-labelledby="first-job-heading">
+              <h3 id="first-job-heading" className="font-display text-lg font-semibold">
+                Start small
+              </h3>
+              <p className="mt-2 text-base text-ink">{analysis.first_job.offer}</p>
+              <dl className="mt-3 space-y-2 text-sm">
+                <div>
+                  <dt className="text-ink/45">Why this first</dt>
+                  <dd className="text-ink/85">{analysis.first_job.why}</dd>
+                  <dd>
+                    <Evidence ids={analysis.first_job.evidence} facts={facts} />
+                  </dd>
+                </div>
+                {analysis.first_job.then ? (
+                  <div>
+                    <dt className="text-ink/45">Can grow into</dt>
+                    <dd className="text-ink/85">{analysis.first_job.then}</dd>
+                  </div>
+                ) : null}
+              </dl>
+            </section>
+          ) : null}
+
           {brief.pitch ? (
             <PitchResult pitch={brief.pitch} angleTitle={pitchAngle?.title} />
           ) : null}

@@ -306,6 +306,7 @@ async def _biz(db, **kwargs):
         await BusinessesRepo(db).update_gbp_claim(
             created["id"],
             claim_status=claim,
+            business_status=str(created.get("business_status") or ""),
             snippet="",
             rating=float(created.get("rating") or 0),
             review_count=int(created.get("review_count") or 0),
@@ -627,7 +628,7 @@ async def test_failed_brief_retries_after_24_hours_or_refresh():
 async def test_basic_rules_store_skip_brief_without_model_call():
     env = _FakeEnv()
     db = Database(env.DB)
-    biz = await _biz(db, review_count=12)
+    biz = await _biz(db, business_status="CLOSED_PERMANENTLY")
     await BusinessesRepo(db).set_lifecycle_status(biz["id"], "qualified")
     result = await run_lead_brief(env, biz["id"])
     stored = await LeadBriefsRepo(db).get_by_business_id(biz["id"])
@@ -645,7 +646,7 @@ async def test_basic_rules_store_skip_brief_without_model_call():
 async def test_acted_lead_stays_acted_after_skip_brief():
     env = _FakeEnv()
     db = Database(env.DB)
-    biz = await _biz(db, review_count=12)
+    biz = await _biz(db, business_status="CLOSED_PERMANENTLY")
     await BusinessesRepo(db).set_lifecycle_status(biz["id"], "contacted")
     await run_lead_brief(env, biz["id"])
     refreshed = await BusinessesRepo(db).get(biz["id"])

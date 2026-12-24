@@ -346,6 +346,9 @@ async def _apply_score_if_brief_failed(db: Database, business_id: str) -> None:
     business = await BusinessesRepo(db).get(business_id)
     if business is None:
         return
+    research = await BusinessResearchRepo(db).get_by_business_id(business_id)
+    if (research or {}).get("research_status") == "failed":
+        return  # the old score describes a site we can no longer read
     score = await LeadScoresRepo(db).get_by_business_id(business_id)
     qualified = bool(score) and float(score.get("overall_score") or 0) >= QUALIFY_THRESHOLD
     previous = business.get("lifecycle_status") or ""

@@ -64,6 +64,7 @@ export type BriefAnalysis = {
   working: BriefClaim[];
   missing: BriefClaim[];
   unknown: string[];
+  first_job?: { offer: string; why: string; then: string; evidence: string[] };
 };
 
 export type BriefQualification = {

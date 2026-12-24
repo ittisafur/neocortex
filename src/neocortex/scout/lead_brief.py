@@ -249,6 +249,13 @@ class CheckSchema(TolerantModel):
     evidence: list[str] = Field(default_factory=list)
 
 
+class FirstJobSchema(TolerantModel):
+    offer: str = ""
+    why: str = ""
+    then: str = ""
+    evidence: list[str] = Field(default_factory=list)
+
+
 class AnalysisSchema(TolerantModel):
     what_they_do: ClaimSchema = Field(default_factory=ClaimSchema)
     who_they_serve: ClaimSchema = Field(default_factory=ClaimSchema)
@@ -256,6 +263,7 @@ class AnalysisSchema(TolerantModel):
     working: list[ClaimSchema] = Field(default_factory=list)
     missing: list[ClaimSchema] = Field(default_factory=list)
     unknown: list[str] = Field(default_factory=list)
+    first_job: FirstJobSchema = Field(default_factory=FirstJobSchema)
 
 
 class QualificationSchema(TolerantModel):
@@ -1073,7 +1081,10 @@ def suggest_services(facts: dict, profile: dict | None) -> list[dict]:
 
 
 def passes_basic_rules(business: dict, facts: dict, contacts: list[dict]) -> tuple[bool, str]:
-    """Hard skips a founder would make before spending time on a brief."""
+    """Hard skips a founder would make before spending time on a brief.
+
+    Size is not one of them: a shop with few reviews can start with a small job.
+    """
     business = business or {}
     facts = facts or {}
     contacts = contacts or []
@@ -1081,14 +1092,6 @@ def passes_basic_rules(business: dict, facts: dict, contacts: list[dict]) -> tup
     status = _s(business.get("business_status")) or _fact_value(facts, "listing.status")
     if _CLOSED_RE.search(status or ""):
         return False, "Business is permanently closed"
-
-    reviews = _int(business.get("review_count"))
-    fact_reviews = _fact_value(facts, "listing.reviews")
-    if reviews is None and fact_reviews.isdigit():
-        reviews = int(fact_reviews)
-    # 0 / missing is unknown and passes. Known count under 50 fails. No upper limit.
-    if reviews is not None and reviews > 0 and reviews < 50:
-        return False, f"Known Google review count is {reviews}, under 50"
 
     has_phone = _has_phone(business, contacts) or _fact_value(facts, "listing.phone_present") == "yes" or _fact_value(
         facts, "contact.has_phone"
@@ -1115,7 +1118,7 @@ def _canonical(value: Any) -> Any:
 
 
 # Bump when the brief prompt or the facts the model sees change.
-BRIEF_PROMPT_VERSION = "5"
+BRIEF_PROMPT_VERSION = "6"
 
 _SELLER_HASH_KEYS = (
     "name",
@@ -1733,7 +1736,7 @@ def _apply_verdict(
     if (
         rating("fit") == "good"
         and need_proven
-        and rating("ability_to_pay") in usable
+        and rating("ability_to_pay") != "poor"
         and rating("reachable") in usable
         and angle_count >= 2
     ):
@@ -1936,6 +1939,8 @@ def _collect_claims(brief: dict[str, Any]) -> list[dict[str, Any]]:
             add(f"analysis.{key}", _s(claim.get("text")), list(claim.get("evidence") or []))
     for i, claim in enumerate(analysis.get("working") or []):
         add(f"analysis.working.{i}", _s(claim.get("text")), list(claim.get("evidence") or []))
+    first_job = analysis.get("first_job") or {}
+    add("analysis.first_job", _s(first_job.get("why")), list(first_job.get("evidence") or []))
     for i, claim in enumerate(analysis.get("missing") or []):
         add(f"analysis.missing.{i}", _s(claim.get("text")), list(claim.get("evidence") or []))
     qual = brief.get("qualification") or {}
@@ -1981,6 +1986,8 @@ def _apply_fact_check(brief: dict[str, Any], unsupported: set[str]) -> dict[str,
         for i, c in enumerate(analysis.get("missing") or [])
         if f"analysis.missing.{i}" not in unsupported
     ]
+    if "analysis.first_job" in unsupported:
+        analysis["first_job"] = _no_first_job()
     brief["analysis"] = analysis
 
     qual = dict(brief.get("qualification") or {})
@@ -2025,7 +2032,31 @@ def _empty_analysis() -> dict[str, Any]:
         "working": [],
         "missing": [],
         "unknown": [],
+        "first_job": _no_first_job(),
     }
+
+
+def _no_first_job() -> dict[str, Any]:
+    return {"offer": "", "why": "", "then": "", "evidence": []}
+
+
+def _first_job(raw: Any, facts: dict[str, Fact], profile: dict | None) -> dict[str, Any]:
+    """One small paid job to earn trust, and what it can grow into."""
+    if not isinstance(raw, dict):
+        return _no_first_job()
+    offer, why, then = (plain_language(_s(raw.get(key))) for key in ("offer", "why", "then"))
+    evidence = _clean_evidence(raw.get("evidence"), facts)
+    text = f"{offer} {then}"
+    prices = _numbers_in(text) - _numbers_in(_s((profile or {}).get("pricing")))
+    if (
+        not offer
+        or not _text_supported(why, evidence, facts)
+        or _banned_left(f"{text} {why}")
+        or inferred_without_facts(why, facts)
+        or (prices and re.search(r"[$€£৳]|\b(?:usd|dollars?|taka|bdt)\b", text, re.I))
+    ):
+        return _no_first_job()
+    return {"offer": offer, "why": why, "then": then, "evidence": evidence}
 
 
 def parse_model_json(raw: str) -> dict:
@@ -2129,7 +2160,8 @@ def _skip_brief(
     reason: str,
     input_hash: str,
 ) -> dict[str, Any]:
-    headline = _clip_words(f"Not worth a call: {reason or 'this lead fails the basic rules.'}", 20)
+    why_not = f"Not checked. {reason or 'This lead fails the basic rules'}."
+    headline = _clip_words(f"Not analysed: {reason or 'this lead fails the basic rules.'}", 20)
     analysis = _empty_analysis()
     analysis["unknown"] = [
         "Years in business: unknown",
@@ -2138,7 +2170,9 @@ def _skip_brief(
     ]
     if not _site_was_read(facts):
         analysis["unknown"].append("Website details are unknown because the site was not read.")
-    qualification = {key: _unknown_check() for key in _CHECK_KEYS}
+    qualification = {
+        key: {"rating": "unknown", "reason": why_not, "evidence": []} for key in _CHECK_KEYS
+    }
     qualification["blockers"] = []
     qualification["questions"] = [
         "Is this still worth a conversation?",
@@ -2255,6 +2289,7 @@ async def generate_brief(
     unknown = analysis_raw.get("unknown") if isinstance(analysis_raw.get("unknown"), list) else []
     analysis["unknown"] = [plain_language(_s(u)) for u in unknown if _s(u)]
     analysis = _drop_unread_site_gaps(analysis, facts)
+    analysis["first_job"] = _first_job(analysis_raw.get("first_job"), facts, profile)
 
     qual_raw = payload.get("qualification") if isinstance(payload.get("qualification"), dict) else {}
     qualification: dict[str, Any] = {key: _check(qual_raw.get(key), facts) for key in _CHECK_KEYS}
@@ -2420,6 +2455,7 @@ def clean_model_brief(
     unknown = analysis_raw.get("unknown") if isinstance(analysis_raw.get("unknown"), list) else []
     analysis["unknown"] = [plain_language(_s(u)) for u in unknown if _s(u)]
     analysis = _drop_unread_site_gaps(analysis, facts)
+    analysis["first_job"] = _first_job(analysis_raw.get("first_job"), facts, profile)
     qual_raw = payload.get("qualification") if isinstance(payload.get("qualification"), dict) else {}
     qualification: dict[str, Any] = {key: _check(qual_raw.get(key), facts) for key in _CHECK_KEYS}
     blockers_raw = qual_raw.get("blockers")

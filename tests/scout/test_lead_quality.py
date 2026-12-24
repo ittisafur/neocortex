@@ -385,7 +385,7 @@ def test_analysis_and_icp_prompts_carry_the_new_rules():
     assert "Check each listed disqualifier against website_signals" in SYSTEM_PROMPT
     assert "Report a pain point only if a signal shows it." in SYSTEM_PROMPT
     assert "I didn't see" in SYSTEM_PROMPT
-    assert "under 50" in ICP_SYSTEM
+    assert "Never set a review minimum" in ICP_SYSTEM
     assert "no upper review limit" in ICP_SYSTEM
     assert "Never judge design or age" in ICP_SYSTEM
     assert "make no claim about the reader" in ICP_SYSTEM

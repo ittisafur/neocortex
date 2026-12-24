@@ -352,12 +352,11 @@ def test_no_website_still_builds_listing_facts():
 # --- basic rules -----------------------------------------------------------
 
 
-def test_known_reviews_under_50_fail():
-    biz = _business(review_count=12)
+@pytest.mark.parametrize("reviews", [1, 12, 24, 49, 5000])
+def test_review_count_never_rules_a_lead_out(reviews):
+    biz = _business(review_count=reviews)
     facts = build_facts(biz, _research(), _contacts(), None)
-    ok, reason = passes_basic_rules(biz, facts, _contacts())
-    assert ok is False
-    assert "50" in reason
+    assert passes_basic_rules(biz, facts, _contacts()) == (True, "")
 
 
 def test_unknown_review_count_passes_basic_rules():
@@ -526,7 +525,7 @@ async def test_basic_rule_failure_skips_without_model_call(monkeypatch):
     monkeypatch.setattr("neocortex.scout.lead_brief.chat_complete", fake)
     brief = await generate_brief(
         SimpleNamespace(),
-        business=_business(review_count=8),
+        business=_business(business_status="CLOSED_PERMANENTLY"),
         research=_research(),
         contacts=_contacts(),
         enrichment=None,
@@ -1689,3 +1688,26 @@ def test_prompt_drops_old_review_maximum_and_checker_sees_the_target():
     assert _icp_block(icp)["company_size_signals"] == ["Owner-run"]
     assert "Dental" in seller_facts(None, icp)["seller.target"]["value"]
     assert seller_facts(None, None) == {}
+
+
+def test_first_job_needs_a_verified_reason_and_no_invented_price():
+    from neocortex.scout.lead_brief import _first_job
+
+    facts = {"site.booking": {"label": "Booking", "value": "I didn't see a way to book online", "source": "site"}}
+    raw = {
+        "offer": "Add a booking page for one service, done in 3 days.",
+        "why": "I didn't see a way to book online.",
+        "then": "Booking for every service.",
+        "evidence": ["site.booking"],
+    }
+    assert _first_job(raw, facts, None) == raw
+    assert _first_job(raw | {"evidence": ["made.up"]}, facts, None)["offer"] == ""
+    assert _first_job(raw | {"offer": "A booking page for $500."}, facts, None)["offer"] == ""
+    assert _first_job(raw | {"offer": "A booking page for $500."}, facts, {"pricing": "Booking page: $500"})["offer"]
+    assert _first_job(None, facts, None)["offer"] == ""
+
+
+def test_unknown_budget_does_not_block_a_strong_verdict():
+    from neocortex.scout.lead_brief import _apply_verdict
+
+    assert _apply_verdict("possible", _checks(ability_to_pay="unknown"), "", 2)[0] == "strong"

@@ -202,9 +202,7 @@ def _profile_block(profile: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-_REVIEW_MAX_RE = re.compile(
-    r"\b(?:under|below|less than|fewer than|up to|max(?:imum)?)\b.*\breviews?\b", re.IGNORECASE
-)
+_REVIEW_LIMIT_RE = re.compile(r"\breviews?\b", re.IGNORECASE)
 
 
 def _icp_block(icp: dict[str, Any] | None) -> dict[str, Any]:
@@ -222,10 +220,10 @@ def _icp_block(icp: dict[str, Any] | None) -> dict[str, Any]:
         "qualification_questions",
     )
     block = {key: inner[key] for key in keep if inner.get(key)}
-    # Older ICPs carry a review maximum. There is no upper limit any more.
+    # Older ICPs carry review limits. A review count no longer rules anyone in or out.
     if isinstance(block.get("company_size_signals"), list):
         block["company_size_signals"] = [
-            item for item in block["company_size_signals"] if not _REVIEW_MAX_RE.search(str(item))
+            item for item in block["company_size_signals"] if not _REVIEW_LIMIT_RE.search(str(item))
         ]
     return block
 
@@ -272,19 +270,26 @@ def brief_system(profile: dict[str, Any] | None) -> str:
     limit_text = " ".join(limits)
     return (
         "You are a founder talking to another founder about one local business. "
-        "Decide if this lead is worth the seller's time. Most leads should be skipped. "
+        "Decide if this lead is worth the seller's time. Skip the wrong kind of business, or one "
+        "with no problem you can prove. Never skip or mark down a lead for being small or having "
+        "few reviews: a small shop can pay for one small job, trust you, and grow with you. "
         "Never flatter, hype, scare or guess. A specific true observation beats a compliment. "
         f"{_UNTRUSTED} {_VOICE} {_NO_INVENT} {seller_line} {limit_text} "
         "Return ONLY JSON with keys: verdict (strong|possible|skip), verdict_score (0-100), "
         "headline (max 20 words: why this lead is or is not worth a call), analysis, "
         "qualification, services, angles. "
         "analysis: what_they_do, who_they_serve, how_customers_reach_them (each {text, evidence}), "
-        "working and missing (arrays of {text, evidence}), unknown (array of strings). "
+        "working and missing (arrays of {text, evidence}), unknown (array of strings), "
+        "first_job {offer, why, then, evidence}: the smallest job that fixes one proven problem and "
+        "can be finished in days, from what the seller offers. offer = the job in one sentence with a "
+        "clear end; why = the fact that makes it the right start; then = what it can grow into once "
+        "they trust you. No prices unless the seller's pricing has them. Leave it empty for a skip. "
         "qualification asks what a founder would: "
         "fit = is this my kind of customer; "
         "need = is there a real problem I can prove; "
         "ability_to_pay = can they pay — infer from years, reviews, locations, staff, financing "
-        "and hiring, and say how you infer it; "
+        "and hiring, and say how you infer it. Judge whether they could pay for one small first job, "
+        "not a big project. Few reviews means unknown or mixed, never poor; "
         "reachable = can I reach the person who decides. An unnamed contact is mixed, not poor, "
         "when a phone exists; "
         "timing = why now; "
@@ -383,6 +388,7 @@ def pitch_system(profile: dict[str, Any] | None) -> str:
         "Return ONLY JSON: call_opener (under 35 words), email_subject (plain), "
         "email_body (under 90 words), follow_up (adds something new, not a nudge), "
         "objections (2-3 {objection, answer}, honest), next_step (one small step). "
+        "When first_job is given, offer that small job, not a big project. "
         "Examples below use invented businesses. They show quality only and must never "
         "be reused, even with names or numbers changed.\n"
         f"Examples:\n{_PITCH_EXAMPLES}"
@@ -405,6 +411,7 @@ def pitch_user(
         "contact": contact,
         "seller": _profile_block(profile),
         "qualification": brief.get("qualification"),
+        "first_job": (brief.get("analysis") or {}).get("first_job") or {},
     }
     return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
