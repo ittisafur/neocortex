@@ -1,3 +1,7 @@
+<p align="center">
+  <a href="https://neocortex.ittisafur.com"><img src="docs/assets/cover.jpg" alt="Neocortex: AI sales tool for freelancers. Finds leads, checks the facts and makes the call." width="100%" /></a>
+</p>
+
 # Neocortex: a GTM for freelancers
 
 Neocortex helps **freelancers, consultants and small agencies** find customers, decide who is worth the time, and reach them. It runs as one Cloudflare Python Worker plus a LiveKit voice agent.
